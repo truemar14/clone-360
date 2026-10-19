@@ -58,7 +58,7 @@ impl eframe::App for Clone360App {
             ui.horizontal(|ui| {
                 ui.strong(APP_NAME);
                 ui.separator();
-                ui.label(format!("{} features", self.document.timeline.len()));
+                ui.label(format!("{} features", self.document.timeline().len()));
             });
         });
         egui::CentralPanel::default()
