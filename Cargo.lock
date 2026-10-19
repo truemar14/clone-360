@@ -658,6 +658,8 @@ dependencies = [
  "egui",
  "egui-wgpu",
  "log",
+ "serde",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
