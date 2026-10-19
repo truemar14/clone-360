@@ -3,6 +3,7 @@
 use egui::{Color32, RichText, Vec2};
 
 use super::Shell;
+use crate::command::keymap::format_shortcut;
 use crate::command::{CommandSpec, RibbonTab, Workspace, registry};
 use crate::icons;
 use crate::selection::EntityKind;
@@ -152,15 +153,21 @@ fn command_button(
         .frame_when_inactive(active)
         .selected(active)
         .min_size(Vec2::new(30.0, 28.0));
-    let response = ui.add(button).on_hover_ui(|ui| tooltip(ui, spec));
+    let shortcut = shell.keymap.shortcut_for(spec.id);
+    let response = ui.add(button).on_hover_ui(|ui| tooltip(ui, spec, shortcut));
     if response.clicked() {
         let ctx = ui.ctx().clone();
         shell.run(&ctx, spec);
     }
 }
 
-fn tooltip(ui: &mut egui::Ui, spec: &CommandSpec) {
-    ui.strong(spec.name);
+fn tooltip(ui: &mut egui::Ui, spec: &CommandSpec, shortcut: Option<egui::KeyboardShortcut>) {
+    ui.horizontal(|ui| {
+        ui.strong(spec.name);
+        if let Some(shortcut) = shortcut {
+            ui.weak(format_shortcut(&shortcut));
+        }
+    });
     if !spec.tooltip.is_empty() {
         ui.label(spec.tooltip);
     }
@@ -184,9 +191,13 @@ fn group_menu(
                 RichText::new(spec.icon).color(color),
                 RichText::new(spec.name).color(palette.text),
             );
-            let response = ui
-                .add(egui::Button::new(atoms).frame_when_inactive(false))
-                .on_hover_ui(|ui| tooltip(ui, spec));
+            let shortcut = shell.keymap.shortcut_for(spec.id);
+            let mut button = egui::Button::new(atoms).frame_when_inactive(false);
+            if let Some(shortcut) = shortcut {
+                button = button
+                    .right_text(RichText::new(format_shortcut(&shortcut)).color(palette.text_weak));
+            }
+            let response = ui.add(button).on_hover_ui(|ui| tooltip(ui, spec, shortcut));
             if response.clicked() {
                 let ctx = ui.ctx().clone();
                 shell.run(&ctx, spec);

@@ -31,12 +31,14 @@ robust = "1"
 glam = { version = "0.34", features = ["bytemuck"] }
 thiserror = "2"
 serde = { version = "1", features = ["derive"] }
+toml = "1"
 log = "0.4"
 env_logger = "0.11"
 bytemuck = { version = "1", features = ["derive"] }
 eframe = { version = "0.37", default-features = false, features = [
     "accesskit",
     "default_fonts",
+    "persistence",
     "wayland",
     "wgpu",
     "x11",
