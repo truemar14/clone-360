@@ -120,15 +120,16 @@ impl Mesh {
 
     /// Weld vertices closer than `weld_tolerance`, drop triangles that become degenerate
     /// (repeated vertex, or area so small that the triangle has no meaningful normal), and
-    /// drop vertices no triangle uses. Per-vertex normals of merged vertices are kept from
+    /// drop vertices no triangle uses. Vertices with different per-vertex normals are never
+    /// merged, so flat-shaded and smooth-shaded meshes keep their shading.
     /// the surviving vertex.
     pub fn cleanup(&mut self, weld_tolerance: f64) -> CleanupReport {
         let mut report = CleanupReport::default();
 
         let remap = if weld_tolerance > 0.0 {
-            weld_map(&self.positions, weld_tolerance)
+            weld_map(&self.positions, &self.normals, weld_tolerance)
         } else {
-            exact_weld_map(&self.positions)
+            exact_weld_map(&self.positions, &self.normals)
         };
         report.merged_vertices = remap
             .iter()
@@ -201,19 +202,24 @@ pub fn triangle_normal(a: &Point3, b: &Point3, c: &Point3) -> Vector3 {
     }
 }
 
-/// Maps each vertex to the first earlier vertex with bit-identical coordinates.
-fn exact_weld_map(positions: &[Point3]) -> Vec<u32> {
-    let mut seen: HashMap<[u64; 3], u32> = HashMap::with_capacity(positions.len());
+/// Maps each vertex to the first earlier vertex with bit-identical coordinates (and normal,
+/// when `normals` is not empty).
+fn exact_weld_map(positions: &[Point3], normals: &[Vector3]) -> Vec<u32> {
+    let mut seen: HashMap<([u64; 3], [u64; 3]), u32> = HashMap::with_capacity(positions.len());
     positions
         .iter()
         .enumerate()
-        .map(|(i, p)| *seen.entry(point_key(p)).or_insert(i as u32))
+        .map(|(i, p)| {
+            let n = normals.get(i).map_or([0; 3], vector_key);
+            *seen.entry((point_key(p), n)).or_insert(i as u32)
+        })
         .collect()
 }
 
 /// Maps each vertex to the first earlier vertex within `tol`, using a uniform grid of cell
-/// size `tol` so each lookup checks the 27 neighbouring cells.
-fn weld_map(positions: &[Point3], tol: f64) -> Vec<u32> {
+/// size `tol` so each lookup checks the 27 neighbouring cells. Vertices whose normals differ
+/// by more than 1e-9 are kept apart.
+fn weld_map(positions: &[Point3], normals: &[Vector3], tol: f64) -> Vec<u32> {
     let cell = |p: &Point3| -> [i64; 3] { [p.x, p.y, p.z].map(|c| (c / tol).floor() as i64) };
     let tol2 = tol * tol;
     let mut grid: HashMap<[i64; 3], Vec<u32>> = HashMap::with_capacity(positions.len());
@@ -225,9 +231,12 @@ fn weld_map(positions: &[Point3], tol: f64) -> Vec<u32> {
             for dy in -1..=1 {
                 for dz in -1..=1 {
                     if let Some(bucket) = grid.get(&[c[0] + dx, c[1] + dy, c[2] + dz])
-                        && let Some(&j) = bucket
-                            .iter()
-                            .find(|&&j| (positions[j as usize] - p).norm_squared() <= tol2)
+                        && let Some(&j) = bucket.iter().find(|&&j| {
+                            (positions[j as usize] - p).norm_squared() <= tol2
+                                && normals.get(i).is_none_or(|n| {
+                                    (normals[j as usize] - n).norm_squared() <= 1e-18
+                                })
+                        })
                     {
                         found = Some(j);
                         break 'search;
@@ -248,7 +257,11 @@ fn weld_map(positions: &[Point3], tol: f64) -> Vec<u32> {
 
 /// Hash key for exact (bitwise) vertex identity; `-0.0` and `0.0` are treated as equal.
 fn point_key(p: &Point3) -> [u64; 3] {
-    [p.x, p.y, p.z].map(|c| if c == 0.0 { 0 } else { c.to_bits() })
+    vector_key(&p.coords)
+}
+
+fn vector_key(v: &Vector3) -> [u64; 3] {
+    [v.x, v.y, v.z].map(|c| if c == 0.0 { 0 } else { c.to_bits() })
 }
 
 /// Builds an indexed [`Mesh`] from a stream of triangle soup, as STL delivers it.
@@ -365,6 +378,23 @@ mod tests {
         let r = m.cleanup(0.0);
         assert_eq!(r.merged_vertices, 1);
         assert_eq!(m.positions.len(), 3);
+    }
+
+    #[test]
+    fn cleanup_keeps_vertices_with_different_normals() {
+        let mut m = Mesh {
+            positions: vec![p(0., 0., 0.), p(1., 0., 0.), p(0., 1., 0.), p(0., 0., 0.)],
+            normals: vec![Vector3::z(), Vector3::z(), Vector3::z(), Vector3::x()],
+            triangles: vec![[0, 1, 2], [3, 1, 2]],
+            ..Mesh::default()
+        };
+        for tol in [0.0, 1e-3] {
+            let mut m = m.clone();
+            assert_eq!(m.cleanup(tol).merged_vertices, 0);
+            assert_eq!(m.positions.len(), 4);
+        }
+        m.normals[3] = Vector3::z();
+        assert_eq!(m.cleanup(1e-3).merged_vertices, 1);
     }
 
     #[test]
