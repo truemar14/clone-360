@@ -1,0 +1,353 @@
+//! The command system: what toolbar buttons, shortcuts and the command palette run.
+//!
+//! Every user-visible operation is described by a static [`CommandSpec`] in the
+//! [`registry`]. A spec either runs an immediate [`Action`] (undo, open a dialog, toggle a
+//! panel) or starts an interactive [`Command`]: a state machine with
+//! [`begin`](Command::begin), per-frame [`update`](Command::update) (which draws the
+//! command dialog), and [`commit`](Command::commit) or [`cancel`](Command::cancel).
+//!
+//! Most modeling commands are [`DialogCommand`]s, driven by the declarative
+//! [`InputSpec`] list in their spec. Commands mutate the stub [`DesignView`]; the shell
+//! snapshots it before each commit so commits are undoable. Once `model` exists, commit
+//! will submit a model command instead.
+
+pub mod dialog;
+pub mod registry;
+
+pub use dialog::DialogCommand;
+
+use crate::design::{DesignView, FeatureKind};
+use crate::selection::{Selection, SelectionFilter};
+use crate::units::Dimension;
+
+/// Stable command identifier, e.g. `"extrude"`. Used for shortcuts and history.
+pub type CommandId = &'static str;
+
+/// Workspaces in the workspace selector. Only `Design` has commands so far.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Workspace {
+    /// Parametric modeling.
+    #[default]
+    Design,
+    /// CAM.
+    Manufacture,
+    /// FEA.
+    Simulation,
+    /// Rendering.
+    Render,
+    /// 2D drawings.
+    Drawing,
+}
+
+impl Workspace {
+    /// All workspaces, in selector order.
+    pub const ALL: [Self; 5] = [
+        Self::Design,
+        Self::Manufacture,
+        Self::Simulation,
+        Self::Render,
+        Self::Drawing,
+    ];
+
+    /// Upper-case label as shown in the selector.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Design => "DESIGN",
+            Self::Manufacture => "MANUFACTURE",
+            Self::Simulation => "SIMULATION",
+            Self::Render => "RENDER",
+            Self::Drawing => "DRAWING",
+        }
+    }
+
+    /// Whether the workspace is implemented.
+    pub fn available(self) -> bool {
+        self == Self::Design
+    }
+}
+
+/// Ribbon tabs of the Design workspace.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RibbonTab {
+    /// Solid modeling.
+    #[default]
+    Solid,
+    /// Surface modeling.
+    Surface,
+    /// Mesh editing.
+    Mesh,
+    /// Sheet metal.
+    SheetMetal,
+    /// Plastic part design.
+    Plastic,
+    /// Utilities (3D print, add-ins, preferences).
+    Utilities,
+    /// Contextual tab shown while a sketch is being edited.
+    Sketch,
+}
+
+impl RibbonTab {
+    /// Tabs that are always shown, in order.
+    pub const STANDARD: [Self; 6] = [
+        Self::Solid,
+        Self::Surface,
+        Self::Mesh,
+        Self::SheetMetal,
+        Self::Plastic,
+        Self::Utilities,
+    ];
+
+    /// Upper-case label.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Solid => "SOLID",
+            Self::Surface => "SURFACE",
+            Self::Mesh => "MESH",
+            Self::SheetMetal => "SHEET METAL",
+            Self::Plastic => "PLASTIC",
+            Self::Utilities => "UTILITIES",
+            Self::Sketch => "SKETCH",
+        }
+    }
+}
+
+/// An immediate operation handled by the shell itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    /// Undo the last commit.
+    Undo,
+    /// Redo the last undone commit.
+    Redo,
+    /// Open the command palette (Fusion's "S" shortcut box).
+    CommandPalette,
+    /// Toggle construction mode for selected sketch entities.
+    ToggleConstruction,
+    /// Leave the active sketch.
+    FinishSketch,
+    /// Open the Parameters dialog.
+    Parameters,
+    /// Save the design (stub).
+    Save,
+    /// Open the Preferences dialog.
+    Preferences,
+    /// Show the keyboard shortcut reference.
+    Shortcuts,
+    /// Delete the selection.
+    Delete,
+    /// Open the selection filter menu.
+    SelectionFilters,
+    /// Recompute the whole timeline (stub).
+    ComputeAll,
+    /// Fit the view to the model.
+    FitView,
+    /// A placeholder for features that are not built yet.
+    NotAvailable,
+}
+
+/// How a command runs.
+#[derive(Debug, Clone, Copy)]
+pub enum Behavior {
+    /// Run an [`Action`] immediately.
+    Action(Action),
+    /// Open a command dialog. On commit, add a timeline feature of `feature` kind
+    /// (or nothing, for inspection commands).
+    Dialog {
+        /// Timeline feature created on commit.
+        feature: Option<FeatureKind>,
+        /// Dialog fields.
+        inputs: &'static [InputSpec],
+    },
+    /// A sketch tool; needs an active sketch.
+    Sketch {
+        /// Dialog fields.
+        inputs: &'static [InputSpec],
+    },
+}
+
+/// One field in a command dialog.
+#[derive(Debug, Clone, Copy)]
+pub struct InputSpec {
+    /// Field label.
+    pub label: &'static str,
+    /// Field type and default.
+    pub kind: InputKind,
+}
+
+/// Field types for command dialogs.
+#[derive(Debug, Clone, Copy)]
+pub enum InputKind {
+    /// Pick entities in the viewport or browser.
+    Selection {
+        /// What may be picked.
+        filter: SelectionFilter,
+        /// Minimum number of picks for the command to be valid.
+        min: usize,
+        /// Maximum number of picks, if limited.
+        max: Option<usize>,
+    },
+    /// A typed value expression with units.
+    Value {
+        /// Quantity kind.
+        dimension: Dimension,
+        /// Default expression.
+        default: &'static str,
+    },
+    /// A drop-down.
+    Choice {
+        /// Options.
+        options: &'static [&'static str],
+        /// Index of the default option.
+        default: usize,
+    },
+    /// A check box.
+    Toggle {
+        /// Default state.
+        default: bool,
+    },
+    /// Free text.
+    Text {
+        /// Default text.
+        default: &'static str,
+    },
+}
+
+/// Static description of a command.
+#[derive(Debug, Clone, Copy)]
+pub struct CommandSpec {
+    /// Stable id.
+    pub id: CommandId,
+    /// Display name.
+    pub name: &'static str,
+    /// Icon glyph.
+    pub icon: &'static str,
+    /// One-line tooltip; empty means "same as name".
+    pub tooltip: &'static str,
+    /// Ribbon tabs listing the command.
+    pub tabs: &'static [RibbonTab],
+    /// Ribbon group within those tabs, e.g. "CREATE".
+    pub group: &'static str,
+    /// Shown as a toolbar button (otherwise only in the group's drop-down).
+    pub promoted: bool,
+    /// What running it does.
+    pub behavior: Behavior,
+}
+
+impl CommandSpec {
+    /// The `ribbon › group` path shown in the palette, e.g. "Solid › Create".
+    pub fn path(&self) -> String {
+        let tab = self.tabs.first().map_or("", |t| t.label());
+        format!("{} › {}", title_case(tab), title_case(self.group))
+    }
+}
+
+fn title_case(s: &str) -> String {
+    s.split(' ')
+        .map(|w| {
+            let mut c = w.chars();
+            match c.next() {
+                Some(first) => first.to_string() + &c.as_str().to_lowercase(),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Why a command could not commit.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum CommandError {
+    /// A required selection is missing.
+    #[error("{field}: select at least {min}")]
+    NeedsSelection {
+        /// Field label.
+        field: String,
+        /// Required count.
+        min: usize,
+    },
+    /// A value field does not evaluate.
+    #[error("{field}: {message}")]
+    InvalidValue {
+        /// Field label.
+        field: String,
+        /// Evaluation error.
+        message: String,
+    },
+    /// The command needs a state the design is not in.
+    #[error("{0}")]
+    Unavailable(String),
+}
+
+/// What a command may touch while it runs.
+#[derive(Debug)]
+pub struct CommandContext<'a> {
+    /// The design being edited.
+    pub design: &'a mut DesignView,
+    /// The shared selection.
+    pub selection: &'a mut Selection,
+    /// Message for the status bar after commit.
+    pub message: &'a mut Option<String>,
+}
+
+/// An interactive command.
+///
+/// The shell calls `begin` once, then `update` every frame while the command dialog is
+/// shown, then exactly one of `commit` (OK / Enter) or `cancel` (Cancel / Esc).
+/// A failed `commit` leaves the command running so the user can fix the input.
+pub trait Command: std::fmt::Debug {
+    /// The spec this command was started from.
+    fn spec(&self) -> &'static CommandSpec;
+
+    /// Called once when the command starts.
+    fn begin(&mut self, cx: &mut CommandContext<'_>);
+
+    /// Called every frame; draws the dialog body into `ui`.
+    fn update(&mut self, ui: &mut egui::Ui, cx: &mut CommandContext<'_>);
+
+    /// Status bar prompt for the current step, e.g. "Select a profile".
+    fn hint(&self) -> String;
+
+    /// Whether `commit` would succeed (enables the OK button).
+    fn validate(&self, design: &DesignView) -> Result<(), CommandError>;
+
+    /// Apply the command.
+    fn commit(&mut self, cx: &mut CommandContext<'_>) -> Result<(), CommandError>;
+
+    /// Abandon the command, undoing any preview state.
+    fn cancel(&mut self, cx: &mut CommandContext<'_>);
+}
+
+/// Start the command for `spec`, or return the action to run instead.
+pub fn instantiate(spec: &'static CommandSpec) -> Result<Box<dyn Command>, Action> {
+    match spec.behavior {
+        Behavior::Action(action) => Err(action),
+        Behavior::Dialog { .. } | Behavior::Sketch { .. } => Ok(Box::new(DialogCommand::new(spec))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paths_are_title_cased() {
+        let extrude = registry::find("extrude").unwrap();
+        assert_eq!(extrude.path(), "Solid › Create");
+        let flange = registry::find("flange").unwrap();
+        assert_eq!(flange.path(), "Sheet Metal › Create");
+    }
+
+    #[test]
+    fn instantiate_splits_actions_from_commands() {
+        assert_eq!(
+            instantiate(registry::find("undo").unwrap()).unwrap_err(),
+            Action::Undo
+        );
+        assert_eq!(
+            instantiate(registry::find("fillet").unwrap())
+                .unwrap()
+                .spec()
+                .id,
+            "fillet"
+        );
+    }
+}

@@ -1,0 +1,460 @@
+//! The Fusion-style application shell around the viewport.
+//!
+//! Layout, outside in:
+//!
+//! ```text
+//! ┌ app bar: data panel · file · save · undo/redo · document tab · search · theme · help ┐
+//! ├ toolbar: workspace selector │ ribbon tabs / command groups                          ┤
+//! ├ data ┬ browser ┬────────────── viewport (render crate) ─────────────┬ comments ┤
+//! │      │         │                    [command dialog]                 │          │
+//! │      │         │              [navigation bar]                       │          │
+//! ├ timeline: ⏮ ◀ ▶ ⏭ │ feature icons … rollback marker                        ⚙ ┤
+//! └ status bar: hint · selection · units · zoom                                      ┘
+//! ```
+//!
+//! [`Shell::show_panels`] draws everything that takes space from the viewport;
+//! [`Shell::show_overlays`] draws what floats over it, given the viewport rectangle.
+
+mod app_bar;
+mod browser;
+mod command_dialog;
+mod navbar;
+mod side_panels;
+mod status_bar;
+mod timeline;
+mod toolbar;
+pub mod widgets;
+
+use crate::command::{self, Action, Command, CommandContext, CommandSpec, RibbonTab, Workspace};
+use crate::design::DesignView;
+use crate::history::History;
+use crate::selection::Selection;
+use crate::theme::ThemeChoice;
+
+pub use navbar::{NavMode, ViewRequest, ViewSettings, VisualStyle};
+
+/// Which optional panels are open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Panels {
+    /// Left browser tree.
+    pub browser: bool,
+    /// Data panel (project files), left of the browser.
+    pub data: bool,
+    /// Comments panel on the right.
+    pub comments: bool,
+    /// Timeline strip.
+    pub timeline: bool,
+}
+
+impl Default for Panels {
+    fn default() -> Self {
+        Self {
+            browser: true,
+            data: false,
+            comments: false,
+            timeline: true,
+        }
+    }
+}
+
+/// A status-bar message with the time it was posted.
+#[derive(Debug, Clone)]
+struct Message {
+    text: String,
+    time: f64,
+}
+
+/// All UI state of the shell.
+#[derive(Debug)]
+pub struct Shell {
+    /// The design shown (stub data until `model` lands).
+    pub design: DesignView,
+    /// Snapshot undo history for `design`.
+    pub history: History<DesignView>,
+    /// Hover and selection, shared with the viewport.
+    pub selection: Selection,
+    /// Current workspace.
+    pub workspace: Workspace,
+    /// Current ribbon tab (ignored while a sketch is active).
+    pub tab: RibbonTab,
+    /// Open panels.
+    pub panels: Panels,
+    /// Viewport display settings set by the navigation bar.
+    pub view: ViewSettings,
+    /// Requests for the viewport (fit, look at), drained by the viewport each frame.
+    pub view_requests: Vec<ViewRequest>,
+    /// The user's theme choice.
+    pub theme: ThemeChoice,
+    active: Option<Box<dyn Command>>,
+    command_error: Option<String>,
+    message: Option<Message>,
+    browser: browser::BrowserState,
+    timeline: timeline::TimelineState,
+    side: side_panels::SidePanelState,
+    filter_menu_open: bool,
+}
+
+impl Default for Shell {
+    fn default() -> Self {
+        Self::new(DesignView::sample())
+    }
+}
+
+impl Shell {
+    /// A shell showing `design`.
+    pub fn new(design: DesignView) -> Self {
+        Self {
+            design,
+            history: History::default(),
+            selection: Selection::default(),
+            workspace: Workspace::Design,
+            tab: RibbonTab::Solid,
+            panels: Panels::default(),
+            view: ViewSettings::default(),
+            view_requests: Vec::new(),
+            theme: ThemeChoice::default(),
+            active: None,
+            command_error: None,
+            message: None,
+            browser: browser::BrowserState::default(),
+            timeline: timeline::TimelineState::default(),
+            side: side_panels::SidePanelState::default(),
+            filter_menu_open: false,
+        }
+    }
+
+    /// The running command, if any.
+    pub fn active_command(&self) -> Option<&dyn Command> {
+        self.active.as_deref()
+    }
+
+    /// The tab the ribbon shows: the contextual Sketch tab while sketching.
+    pub fn visible_tab(&self) -> RibbonTab {
+        if self.design.active_sketch.is_some() {
+            RibbonTab::Sketch
+        } else {
+            self.tab
+        }
+    }
+
+    /// Post a status bar message.
+    pub fn notify(&mut self, ctx: &egui::Context, text: impl Into<String>) {
+        let text = text.into();
+        log::info!("{text}");
+        self.message = Some(Message {
+            text,
+            time: ctx.input(|i| i.time),
+        });
+    }
+
+    /// Run a command by spec: start its dialog or perform its action.
+    pub fn run(&mut self, ctx: &egui::Context, spec: &'static CommandSpec) {
+        match command::instantiate(spec) {
+            Ok(cmd) => self.start(ctx, cmd),
+            Err(action) => self.run_action(ctx, action),
+        }
+    }
+
+    /// Run a command by id. Unknown ids are logged and ignored.
+    pub fn run_id(&mut self, ctx: &egui::Context, id: &str) {
+        match command::registry::find(id) {
+            Some(spec) => self.run(ctx, spec),
+            None => log::warn!("unknown command `{id}`"),
+        }
+    }
+
+    /// Start an interactive command, cancelling any running one.
+    pub fn start(&mut self, ctx: &egui::Context, mut cmd: Box<dyn Command>) {
+        self.cancel_active();
+        let mut message = None;
+        cmd.begin(&mut CommandContext {
+            design: &mut self.design,
+            selection: &mut self.selection,
+            message: &mut message,
+        });
+        if let Some(m) = message {
+            self.notify(ctx, m);
+        }
+        self.command_error = None;
+        self.active = Some(cmd);
+    }
+
+    /// Commit the running command. On failure it keeps running with the error shown.
+    pub fn commit_active(&mut self, ctx: &egui::Context) {
+        let Some(mut cmd) = self.active.take() else {
+            return;
+        };
+        let before = self.design.clone();
+        let mut message = None;
+        let result = cmd.commit(&mut CommandContext {
+            design: &mut self.design,
+            selection: &mut self.selection,
+            message: &mut message,
+        });
+        match result {
+            Ok(()) => {
+                if self.design != before {
+                    self.history.record(cmd.spec().name, before);
+                }
+                if let Some(m) = message {
+                    self.notify(ctx, m);
+                }
+                self.command_error = None;
+            }
+            Err(e) => {
+                self.command_error = Some(e.to_string());
+                self.active = Some(cmd);
+            }
+        }
+    }
+
+    /// Cancel the running command, if any.
+    pub fn cancel_active(&mut self) {
+        if let Some(mut cmd) = self.active.take() {
+            let mut message = None;
+            cmd.cancel(&mut CommandContext {
+                design: &mut self.design,
+                selection: &mut self.selection,
+                message: &mut message,
+            });
+        }
+        self.command_error = None;
+    }
+
+    /// Apply an edit outside a command (rename, delete, marker move) with undo.
+    pub fn edit(&mut self, label: &str, f: impl FnOnce(&mut DesignView)) {
+        let before = self.design.clone();
+        f(&mut self.design);
+        if self.design != before {
+            self.history.record(label, before);
+        }
+    }
+
+    /// Perform an immediate action.
+    pub fn run_action(&mut self, ctx: &egui::Context, action: Action) {
+        match action {
+            Action::Undo => {
+                self.cancel_active();
+                let text = match self.history.undo(&mut self.design) {
+                    Some(label) => format!("Undo {label}"),
+                    None => "Nothing to undo".to_owned(),
+                };
+                self.selection.clear();
+                self.notify(ctx, text);
+            }
+            Action::Redo => {
+                self.cancel_active();
+                let text = match self.history.redo(&mut self.design) {
+                    Some(label) => format!("Redo {label}"),
+                    None => "Nothing to redo".to_owned(),
+                };
+                self.selection.clear();
+                self.notify(ctx, text);
+            }
+            Action::FinishSketch => {
+                self.cancel_active();
+                self.design.active_sketch = None;
+                self.notify(ctx, "Sketch finished");
+            }
+            Action::Delete => self.delete_selection(ctx),
+            Action::SelectionFilters => self.filter_menu_open = true,
+            Action::FitView => self.view_requests.push(ViewRequest::FitAll),
+            Action::ComputeAll => self.notify(ctx, "Timeline recomputed"),
+            Action::Save => {
+                let name = self.design.name.clone();
+                self.notify(ctx, format!("Saved {name} (stub: no file format yet)"));
+            }
+            Action::ToggleConstruction => {
+                let text = if self.design.active_sketch.is_some() {
+                    "Toggled construction on selected sketch geometry"
+                } else {
+                    "Normal/Construction needs an active sketch"
+                };
+                self.notify(ctx, text);
+            }
+            Action::CommandPalette
+            | Action::Parameters
+            | Action::Preferences
+            | Action::Shortcuts
+            | Action::NotAvailable => {
+                self.notify(ctx, "Not available yet");
+            }
+        }
+    }
+
+    fn delete_selection(&mut self, ctx: &egui::Context) {
+        let targets: Vec<_> = self.selection.selected().to_vec();
+        if targets.is_empty() {
+            self.notify(ctx, "Select something to delete");
+            return;
+        }
+        let mut deleted = 0;
+        self.edit("Delete", |design| {
+            for entity in &targets {
+                if let Some(feature) = design.timeline.iter().find(|f| f.node == Some(entity.id)) {
+                    let id = feature.id;
+                    deleted += usize::from(design.delete_feature(id));
+                }
+            }
+        });
+        self.selection.clear();
+        self.notify(ctx, format!("Deleted {deleted} item(s)"));
+    }
+
+    /// Draw all panels that take space from the viewport. Call before the central panel.
+    pub fn show_panels(&mut self, ui: &mut egui::Ui) {
+        self.handle_dialog_keys(ui.ctx());
+        app_bar::show(self, ui);
+        toolbar::show(self, ui);
+        status_bar::show(self, ui);
+        if self.panels.timeline {
+            timeline::show(self, ui);
+        }
+        if self.panels.data {
+            side_panels::data_panel(self, ui);
+        }
+        if self.panels.browser {
+            browser::show(self, ui);
+        }
+        if self.panels.comments {
+            side_panels::comments_panel(self, ui);
+        }
+    }
+
+    /// Draw overlays on top of the viewport area `viewport`. Call after the central panel.
+    pub fn show_overlays(&mut self, ctx: &egui::Context, viewport: egui::Rect) {
+        if !self.panels.browser {
+            side_panels::collapsed_tab(self, ctx, viewport, side_panels::Side::Browser);
+        }
+        if !self.panels.comments {
+            side_panels::collapsed_tab(self, ctx, viewport, side_panels::Side::Comments);
+        }
+        navbar::show(self, ctx, viewport);
+        command_dialog::show(self, ctx, viewport);
+        if self.filter_menu_open {
+            toolbar::selection_filter_window(self, ctx, viewport);
+        }
+    }
+
+    fn handle_dialog_keys(&mut self, ctx: &egui::Context) {
+        if self.active.is_none() {
+            return;
+        }
+        let typing = ctx.text_edit_focused();
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            self.cancel_active();
+        } else if !typing
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
+        {
+            self.commit_active(ctx);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::selection::{EntityKind, EntityRef, PickMode};
+
+    #[test]
+    fn commit_is_undoable() {
+        let ctx = egui::Context::default();
+        let mut shell = Shell::default();
+        let before = shell.design.timeline.len();
+        shell.run_id(&ctx, "offset_plane");
+        assert!(shell.active_command().is_some());
+        shell
+            .selection
+            .pick(EntityRef::new(EntityKind::Construction, 15), PickMode::Add);
+        shell.commit_active(&ctx);
+        assert!(shell.active_command().is_none());
+        assert_eq!(shell.design.timeline.len(), before + 1);
+        shell.run_action(&ctx, Action::Undo);
+        assert_eq!(shell.design.timeline.len(), before);
+        shell.run_action(&ctx, Action::Redo);
+        assert_eq!(shell.design.timeline.len(), before + 1);
+    }
+
+    #[test]
+    fn failed_commit_keeps_command_open() {
+        let ctx = egui::Context::default();
+        let mut shell = Shell::default();
+        shell.run_id(&ctx, "fillet");
+        shell.commit_active(&ctx);
+        assert!(shell.active_command().is_some());
+        assert!(shell.command_error.as_deref().unwrap().contains("Edges"));
+        shell.cancel_active();
+        assert!(shell.active_command().is_none());
+        assert_eq!(
+            shell.selection.filter(),
+            crate::selection::SelectionFilter::ALL
+        );
+    }
+
+    #[test]
+    fn sketch_mode_switches_ribbon() {
+        let ctx = egui::Context::default();
+        let mut shell = Shell::default();
+        shell.run_id(&ctx, "create_sketch");
+        shell
+            .selection
+            .pick(EntityRef::new(EntityKind::Construction, 16), PickMode::Add);
+        shell.commit_active(&ctx);
+        assert_eq!(shell.visible_tab(), RibbonTab::Sketch);
+        shell.run_id(&ctx, "finish_sketch");
+        assert_eq!(shell.visible_tab(), RibbonTab::Solid);
+    }
+
+    #[test]
+    fn delete_removes_selected_feature_output() {
+        let ctx = egui::Context::default();
+        let mut shell = Shell::default();
+        let body = shell.design.timeline[1].node.unwrap();
+        shell
+            .selection
+            .pick(EntityRef::new(EntityKind::Body, body), PickMode::Replace);
+        shell.run_id(&ctx, "delete");
+        assert!(shell.design.root.find(body).is_none());
+        shell.run_action(&ctx, Action::Undo);
+        assert!(shell.design.root.find(body).is_some());
+    }
+
+    /// Draw the whole shell for a few frames without a GPU.
+    pub(crate) fn render_headless(shell: &mut Shell, ctx: &egui::Context, frames: usize) {
+        for _ in 0..frames {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 800.0),
+                )),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                shell.show_panels(ui);
+                let viewport = egui::CentralPanel::default().show(ui, |_| {}).response.rect;
+                shell.show_overlays(ui.ctx(), viewport);
+            });
+            // No renderer consumes the font atlas here.
+            output.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn renders_headless_in_both_themes() {
+        for choice in [ThemeChoice::Light, ThemeChoice::Dark] {
+            let ctx = egui::Context::default();
+            crate::theme::apply(&ctx, choice);
+            let mut shell = Shell::default();
+            shell.panels.data = true;
+            shell.panels.comments = true;
+            shell.filter_menu_open = true;
+            shell.run_id(&ctx, "extrude");
+            render_headless(&mut shell, &ctx, 3);
+            assert!(shell.active_command().is_some(), "dialog survives drawing");
+            shell.panels.browser = false;
+            shell.panels.comments = false;
+            shell.design.active_sketch = shell.design.timeline[0].node;
+            render_headless(&mut shell, &ctx, 2);
+        }
+    }
+}
