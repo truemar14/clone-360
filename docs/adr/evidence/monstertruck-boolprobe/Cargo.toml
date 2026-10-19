@@ -1,0 +1,19 @@
+# Port of ../truck-boolprobe to monstertruck, used as evidence for ADR 0001. Not a workspace member.
+# monstertruck's own git dependencies do not resolve through cargo's git fetch, so build against a clone that sits next to this repository:
+#   git clone https://github.com/virtualritz/monstertruck ../monstertruck
+#   git -C ../monstertruck checkout d2ad1ed
+#   cargo run --release --manifest-path docs/adr/evidence/monstertruck-boolprobe/Cargo.toml
+[package]
+name = "monstertruck-boolprobe"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+monstertruck-modeling = { path = "../../../../../monstertruck/monstertruck-modeling", features = ["fillet"] }
+monstertruck-solid = { path = "../../../../../monstertruck/monstertruck-solid" }
+monstertruck-meshing = { path = "../../../../../monstertruck/monstertruck-meshing" }
+monstertruck-topology = { path = "../../../../../monstertruck/monstertruck-topology" }
+monstertruck-io = { path = "../../../../../monstertruck/monstertruck-io", features = ["step"] }
