@@ -125,10 +125,10 @@ impl EulerCounts {
         let mut loops = 0;
         let faces = &solid.shell(shell).faces;
         for &f in faces {
+            edges.extend(solid.face_edges(f));
             for &l in &solid.face(f).loops {
                 loops += 1;
                 vertices.extend(solid.loop_vertices(l));
-                edges.extend(solid.face_edges(f));
             }
         }
         vertices.sort();
@@ -366,10 +366,7 @@ impl Solid {
     /// and the entities' own tolerances.
     pub fn check_geometry(&self, tol: &Tolerance) -> Vec<ValidityIssue> {
         let mut issues = Vec::new();
-        let opts = SamplingTolerance {
-            chord: f64::INFINITY,
-            angle: 0.3,
-        };
+        let opts = SamplingTolerance::new(f64::INFINITY, 0.3);
         for (eid, edge) in self.edges() {
             for (v, t) in [(edge.start, edge.t_start), (edge.end, edge.t_end)] {
                 let vt = self.vertex(v);

@@ -233,3 +233,100 @@ fn transform_moves_and_scales_with_stable_ids() {
         .volume;
     rel_close(v1, 8.0 * v0, 1e-9);
 }
+
+#[test]
+fn bounding_boxes_cover_curved_faces() {
+    let f = tilted();
+    let (sphere, _) = build(Primitive::Sphere {
+        frame: f,
+        radius: 2.0,
+    });
+    let b = sphere.bounding_box();
+    assert!(
+        (b.min - (f.origin - Vector3::repeat(2.0))).norm() < 1e-9,
+        "{b:?}"
+    );
+    assert!(
+        (b.max - (f.origin + Vector3::repeat(2.0))).norm() < 1e-9,
+        "{b:?}"
+    );
+
+    let (torus, _) = build(Primitive::Torus {
+        frame: Frame3::world(),
+        major_radius: 3.0,
+        minor_radius: 1.0,
+    });
+    let b = torus.bounding_box();
+    assert!(
+        (b.min - Point3::new(-4.0, -4.0, -1.0)).norm() < 1e-9,
+        "{b:?}"
+    );
+    assert!((b.max - Point3::new(4.0, 4.0, 1.0)).norm() < 1e-9, "{b:?}");
+
+    // For any primitive, a fine mesh lies inside the box and nearly fills it.
+    for p in [
+        Primitive::Cylinder {
+            frame: f,
+            radius: 1.5,
+            height: 2.0,
+        },
+        Primitive::Cone {
+            frame: f,
+            bottom_radius: 2.0,
+            top_radius: 0.5,
+            height: 3.0,
+        },
+        Primitive::Torus {
+            frame: f,
+            major_radius: 3.0,
+            minor_radius: 1.0,
+        },
+    ] {
+        let (s, _) = build(p);
+        let b = s.bounding_box();
+        let mesh = RustKernel
+            .tessellate(
+                &s,
+                &TessellationParams {
+                    chord_tolerance: 1e-4,
+                    angle_tolerance: 0.05,
+                },
+            )
+            .unwrap();
+        let (points, _) = mesh.welded();
+        let dense = c360_core_math::Aabb3::from_points(&points);
+        assert!(b.expanded(1e-9).contains(&dense.min) && b.expanded(1e-9).contains(&dense.max));
+        assert!(
+            (b.min - dense.min).norm() < 1e-3,
+            "{p:?}: {b:?} vs {dense:?}"
+        );
+        assert!(
+            (b.max - dense.max).norm() < 1e-3,
+            "{p:?}: {b:?} vs {dense:?}"
+        );
+    }
+}
+
+#[test]
+fn scaling_scales_tolerances() {
+    let (mut s, _) = build(Primitive::Sphere {
+        frame: Frame3::world(),
+        radius: 1.0,
+    });
+    let (v, _) = s.vertices().next().unwrap();
+    let (e, _) = s.edges().next().unwrap();
+    let (f, _) = s.faces().next().unwrap();
+    s.vertex_mut(v).tolerance = 0.01;
+    s.edge_mut(e).tolerance = 0.02;
+    s.face_mut(f).tolerance = 0.03;
+    let out = RustKernel
+        .transform(
+            &s,
+            &Similarity3::new(Vector3::zeros(), Vector3::zeros(), 1000.0),
+        )
+        .unwrap();
+    assert_valid(&out.solid);
+    rel_close(out.solid.vertex(v).tolerance, 10.0, 1e-12);
+    rel_close(out.solid.edge(e).tolerance, 20.0, 1e-12);
+    rel_close(out.solid.face(f).tolerance, 30.0, 1e-12);
+}

@@ -45,10 +45,8 @@ impl TessellationParams {
     /// ADR 0001 viewport defaults sized to a solid: chordal deviation of 0.01 mm or 0.1%
     /// of the bounding-box diagonal, whichever is larger, and 15°.
     pub fn for_solid(solid: &Solid) -> Self {
-        let diag = solid
-            .bounding_box()
-            .map(|(lo, hi)| (hi - lo).norm())
-            .unwrap_or(0.0);
+        let b = solid.bounding_box();
+        let diag = if b.is_empty() { 0.0 } else { b.diagonal() };
         Self {
             chord_tolerance: (0.001 * diag).max(0.01),
             ..Self::default()
@@ -56,10 +54,7 @@ impl TessellationParams {
     }
 
     fn sampling(&self) -> SamplingTolerance {
-        SamplingTolerance {
-            chord: self.chord_tolerance,
-            angle: self.angle_tolerance,
-        }
+        SamplingTolerance::new(self.chord_tolerance, self.angle_tolerance)
     }
 }
 
@@ -153,15 +148,22 @@ pub fn tessellate(solid: &Solid, params: &TessellationParams) -> Result<BodyMesh
             "tessellation tolerances must be positive".into(),
         ));
     }
-    let opts = params.sampling();
+    tessellate_with(solid, &params.sampling())
+}
+
+/// [`tessellate`] with explicit sampling (validated by the caller).
+pub(crate) fn tessellate_with(
+    solid: &Solid,
+    opts: &SamplingTolerance,
+) -> Result<BodyMesh, KernelError> {
     let mut mesh = BodyMesh::default();
     for (f, _) in solid.faces() {
-        mesh.faces.push(mesh_face(solid, f, &opts)?);
+        mesh.faces.push(mesh_face(solid, f, opts)?);
     }
     for (e, _) in solid.edges() {
         mesh.edges.push(EdgePolyline {
             edge: e,
-            points: solid.edge_polyline(e, &opts),
+            points: solid.edge_polyline(e, opts),
         });
     }
     Ok(mesh)
@@ -232,8 +234,12 @@ fn mesh_face(solid: &Solid, f: FaceId, opts: &SamplingTolerance) -> Result<FaceM
         }
         for i in 0..handles.len() {
             let (a, b) = (handles[i], handles[(i + 1) % handles.len()]);
-            if a != b {
-                cdt.try_add_constraint(a, b);
+            // An empty result means the segment crosses an earlier constraint; the flood
+            // fill would then leak across the gap, so fail instead of meshing wrongly.
+            if a != b && cdt.try_add_constraint(a, b).is_empty() {
+                return Err(failed(format!(
+                    "{f:?}: boundary segment crosses another boundary segment in parameter space"
+                )));
             }
         }
     }

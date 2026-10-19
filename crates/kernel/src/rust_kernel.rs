@@ -1,13 +1,16 @@
 //! The in-house kernel.
 
-use c360_core_math::{Point3, Similarity3, Tolerance};
+use c360_core_math::{Similarity3, Tolerance};
+use c360_topology::geom::SamplingTolerance;
 use c360_topology::{EntityRef, Solid, ValidityIssue};
 
+use crate::mass::{MeshIntegrals, mean_vertex};
 use crate::primitives::{self, Built};
+use crate::tessellate::tessellate_with;
 use crate::{
     Axis, BodyMesh, BooleanOp, Capabilities, Extent, InputRef, KernelError, MassProperties,
     ModelingKernel, OpOutput, OpResult, Primitive, Profile, ShapeHistory, TessellationParams,
-    mass_properties_of_mesh, sweep, tessellate,
+    sweep, tessellate,
 };
 
 /// Clone 360's own B-rep kernel (ADR 0001).
@@ -97,24 +100,25 @@ impl ModelingKernel for RustKernel {
         _tol: Tolerance,
     ) -> Result<MassProperties, KernelError> {
         // Polygonal approximation errors shrink with the square of the angular step, so
-        // two tessellations at h and h/2 combined as (4·q(h/2) − q(h)) / 3 cancel the
-        // leading error term (Richardson extrapolation). Planar solids are exact either
-        // way. Sampling is driven by angle alone so that halving it halves every step.
-        let at = |degrees: f64| -> Result<MassProperties, KernelError> {
-            let params = TessellationParams {
-                chord_tolerance: f64::INFINITY,
-                angle_tolerance: degrees.to_radians(),
-            };
-            Ok(mass_properties_of_mesh(&tessellate(body, &params)?))
+        // integrals from a tessellation q(h) and one with every segment split in half
+        // q(h/2) combine as (4·q(h/2) − q(h)) / 3 to cancel the leading error term
+        // (Richardson extrapolation). The halving is exact (`subdivisions = 2`), and the
+        // raw integrals are extrapolated before the centroid and inertia are derived from
+        // them, since those are not linear in the mesh. Planar solids are exact either way.
+        let coarse = SamplingTolerance::new(f64::INFINITY, 6f64.to_radians());
+        let fine = SamplingTolerance {
+            subdivisions: 2,
+            ..coarse
         };
-        let (coarse, fine) = (at(6.0)?, at(3.0)?);
-        let x = |c: f64, f: f64| (4.0 * f - c) / 3.0;
-        Ok(MassProperties {
-            volume: x(coarse.volume, fine.volume),
-            area: x(coarse.area, fine.area),
-            centroid: Point3::from((fine.centroid.coords * 4.0 - coarse.centroid.coords) / 3.0),
-            inertia: (fine.inertia * 4.0 - coarse.inertia) / 3.0,
-        })
+        let coarse = tessellate_with(body, &coarse)?;
+        let fine = tessellate_with(body, &fine)?;
+        let r = mean_vertex(&fine);
+        let q = MeshIntegrals::of(&fine, r).combine(
+            4.0 / 3.0,
+            &MeshIntegrals::of(&coarse, r),
+            -1.0 / 3.0,
+        );
+        Ok(q.properties(r))
     }
 
     fn check(&self, body: &Solid) -> Vec<ValidityIssue> {

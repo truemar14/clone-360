@@ -1,10 +1,11 @@
 //! B-rep entities, the [`Solid`] that owns them, and low-level construction.
 
-use c360_core_math::{Frame3, Point3, Similarity3, Tolerance, Vector3};
+use c360_core_math::{Aabb2, Aabb3, Interval, Point3, Similarity3, Tolerance, Vector3};
+use c360_geometry::{Surface, SurfaceDomain};
 
 use crate::TopologyError;
 use crate::arena::{Arena, Id};
-use crate::geom::{EdgeCurve, FaceSurface, PCurve, SamplingTolerance};
+use crate::geom::{EdgeCurve, FaceSurface, PCurve, polygon_plane};
 
 /// Identifies a vertex within a solid.
 pub type VertexId = Id<Vertex>;
@@ -337,21 +338,7 @@ impl Solid {
             .into_iter()
             .map(|v| self.vertices[v].point)
             .collect();
-        // Newell's method: robust plane normal of a (possibly non-convex) polygon.
-        let mut newell = Vector3::zeros();
-        let mut centroid = Vector3::zeros();
-        for (i, a) in pts.iter().enumerate() {
-            let b = pts[(i + 1) % pts.len()];
-            newell.x += (a.y - b.y) * (a.z + b.z);
-            newell.y += (a.z - b.z) * (a.x + b.x);
-            newell.z += (a.x - b.x) * (a.y + b.y);
-            centroid += a.coords;
-        }
-        let origin = Point3::from(centroid / pts.len().max(1) as f64);
-        let x_hint = pts.get(1).map(|p| p - pts[0]).unwrap_or_else(Vector3::x);
-        let frame =
-            Frame3::new(origin, newell, x_hint).or_else(|| Frame3::from_normal(origin, newell))?;
-        Some(FaceSurface::plane(frame))
+        Some(FaceSurface::plane(polygon_plane(&pts)?))
     }
 
     /// Outward unit normal of a face at the surface point closest to `p`.
@@ -360,29 +347,46 @@ impl Solid {
         Some(if self.faces[f].same_sense { n } else { -n })
     }
 
-    /// Axis-aligned bounding box of all vertices and edge samples, or `None` if empty.
-    pub fn bounding_box(&self) -> Option<(Point3, Point3)> {
-        let opts = SamplingTolerance {
-            chord: f64::INFINITY,
-            angle: 0.2,
-        };
-        let mut lo = Point3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
-        let mut hi = Point3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
-        let mut any = false;
-        let mut add = |p: Point3| {
-            lo = lo.inf(&p);
-            hi = hi.sup(&p);
-            any = true;
-        };
+    /// Axis-aligned bounding box of the solid: its vertices, edges and the parts of curved
+    /// surfaces its faces span ([`Aabb3::EMPTY`] for an empty solid). Exact for the
+    /// analytic geometry topology carries, except that a curved face is bounded over the
+    /// `(u, v)` rectangle around its boundary rather than its exact trimmed region.
+    pub fn bounding_box(&self) -> Aabb3 {
+        let mut b = Aabb3::EMPTY;
         for (_, v) in self.vertices.iter() {
-            add(v.point);
+            b.include(&v.point);
         }
         for (_, e) in self.edges.iter() {
-            for t in e.curve.sample_params(e.t_start, e.t_end, &opts) {
-                add(e.curve.point_at(t));
+            b = b.union(&e.curve.bounding_box(e.t_start, e.t_end));
+        }
+        for (_, face) in self.faces.iter() {
+            let Some(surface) = face.surface.filter(|s| !s.is_planar()) else {
+                continue;
+            };
+            // P-curves are affine in the edge parameter, so their end points bound them.
+            let mut uv = Aabb2::EMPTY;
+            let mut complete = true;
+            for &l in &face.loops {
+                for c in self.loop_coedges(l) {
+                    let co = &self.coedges[c];
+                    let Some(pc) = co.pcurve else {
+                        complete = false;
+                        continue;
+                    };
+                    let e = &self.edges[co.edge];
+                    uv.include(&pc.uv_at(e.t_start));
+                    uv.include(&pc.uv_at(e.t_end));
+                }
+            }
+            if complete && !uv.is_empty() {
+                let domain = SurfaceDomain::new(
+                    Interval::new(uv.min.x, uv.max.x),
+                    Interval::new(uv.min.y, uv.max.y),
+                );
+                b = b.union(&Surface::bounding_box(&surface, domain));
             }
         }
-        any.then_some((lo, hi))
+        b
     }
 
     // ----- construction ---------------------------------------------------------------
@@ -527,13 +531,17 @@ impl Solid {
                 "scale factor {s} must be positive"
             )));
         }
+        // Tolerances are lengths, so they scale with the geometry.
         for (_, v) in self.vertices.iter_mut() {
             v.point = t.transform_point(&v.point);
+            v.tolerance *= s;
         }
         for (_, e) in self.edges.iter_mut() {
             e.curve = e.curve.transformed(t);
+            e.tolerance *= s;
         }
         for (_, f) in self.faces.iter_mut() {
+            f.tolerance *= s;
             let Some(surface) = f.surface else { continue };
             f.surface = Some(surface.transformed(t));
             let (su, sv) = surface.param_scale(s);

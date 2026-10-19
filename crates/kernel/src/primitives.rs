@@ -9,7 +9,9 @@ use std::f64::consts::{FRAC_PI_2, TAU};
 
 use c360_core_math::{Frame3, Point2, Point3, Tolerance, Vector2, Vector3};
 use c360_geometry::Circle3;
-use c360_topology::geom::{Cone, Cylinder, EdgeCurve, FaceSurface, PCurve, Sphere, Torus};
+use c360_topology::geom::{
+    Cone, Cylinder, EdgeCurve, FaceSurface, PCurve, Sphere, Torus, polygon_plane,
+};
 use c360_topology::{CoedgeSpec, EdgeId, EntityRef, FaceId, ShellId, Solid, VertexId};
 
 use crate::{KernelError, Origin, Primitive, ShapeHistory};
@@ -121,7 +123,8 @@ pub(crate) fn add_polyhedron(
         let outer = loops
             .first()
             .ok_or_else(|| KernelError::InvalidInput("polyhedron face without loops".into()))?;
-        let frame = polygon_frame(outer.iter().map(|&i| points[i]))
+        let outer_points: Vec<Point3> = outer.iter().map(|&i| points[i]).collect();
+        let frame = polygon_plane(&outer_points)
             .ok_or_else(|| KernelError::InvalidInput("degenerate polyhedron face".into()))?;
         let mut specs = Vec::with_capacity(loops.len());
         for lp in loops {
@@ -144,26 +147,6 @@ pub(crate) fn add_polyhedron(
         face_ids.push(solid.add_face(shell, FaceSurface::plane(frame), true, &specs)?);
     }
     Ok(face_ids)
-}
-
-/// A frame on the plane of a polygon, with `z` along its Newell normal (so the polygon is
-/// counter-clockwise about `z`) and `x` along its first edge.
-pub(crate) fn polygon_frame(points: impl Iterator<Item = Point3>) -> Option<Frame3> {
-    let pts: Vec<Point3> = points.collect();
-    let mut n = Vector3::zeros();
-    for (i, a) in pts.iter().enumerate() {
-        let b = pts[(i + 1) % pts.len()];
-        n.x += (a.y - b.y) * (a.z + b.z);
-        n.y += (a.z - b.z) * (a.x + b.x);
-        n.z += (a.x - b.x) * (a.y + b.y);
-    }
-    let origin = *pts.first()?;
-    let x_hint = pts
-        .iter()
-        .map(|p| p - origin)
-        .find(|d| d.norm() > 0.0)
-        .unwrap_or_else(Vector3::x);
-    Frame3::new(origin, n, x_hint).or_else(|| Frame3::from_normal(origin, n))
 }
 
 fn make_box(frame: &Frame3, size: Vector3) -> Result<Built, KernelError> {
@@ -275,10 +258,9 @@ fn make_frustum(frame: &Frame3, r1: f64, r2: f64, h: f64) -> Result<Built, Kerne
     if let Some(e) = bottom {
         let cap = Frame3 {
             origin: o,
-            x: frame.x,
-            y: -frame.y,
-            z: -frame.z,
-        };
+            ..*frame
+        }
+        .flipped();
         let f = b.solid.add_face(
             shell,
             FaceSurface::plane(cap),

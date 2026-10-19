@@ -5,8 +5,8 @@
 
 use std::f64::consts::TAU;
 
-use c360_core_math::{Frame3, Point2, Point3, Vector2};
-use c360_geometry::Circle2;
+use c360_core_math::{Frame3, Point2, Point3, UnitVector2, Vector2};
+use c360_geometry::{Circle2, Curve2};
 
 use crate::SourceTag;
 
@@ -20,8 +20,8 @@ pub enum ProfileSegment {
         /// End point.
         end: Point2,
     },
-    /// A circular arc from `start_angle` turning by `sweep` radians (positive is
-    /// counter-clockwise); `sweep = ±2π` is a full circle.
+    /// A circular arc from `start_angle` (measured from the circle's `x_axis`) turning by
+    /// `sweep` radians (positive is counter-clockwise); `sweep = ±2π` is a full circle.
     Arc {
         /// The supporting circle.
         circle: Circle2,
@@ -41,10 +41,7 @@ impl ProfileSegment {
                 circle,
                 start_angle,
                 sweep,
-            } => {
-                let a = start_angle + sweep * s;
-                circle.center + Vector2::new(a.cos(), a.sin()) * circle.radius
-            }
+            } => circle.point_at(start_angle + sweep * s),
         }
     }
 
@@ -195,7 +192,11 @@ fn polygon_loop(points: &[Point2], first_tag: u64) -> Vec<ProfileCurve> {
 fn circle_curve(center: Point2, radius: f64, tag: u64) -> ProfileCurve {
     ProfileCurve {
         segment: ProfileSegment::Arc {
-            circle: Circle2 { center, radius },
+            circle: Circle2 {
+                center,
+                radius,
+                x_axis: UnitVector2::new_unchecked(Vector2::x()),
+            },
             start_angle: 0.0,
             sweep: TAU,
         },

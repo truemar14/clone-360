@@ -39,45 +39,84 @@ impl MassProperties {
 pub fn mass_properties_of_mesh(mesh: &BodyMesh) -> MassProperties {
     // Use the mean vertex as the reference point to keep the sums well conditioned far from
     // the origin.
-    let mut reference = Vector3::zeros();
+    let r = mean_vertex(mesh);
+    MeshIntegrals::of(mesh, r).properties(r)
+}
+
+/// The mean of a mesh's vertex positions (the origin for an empty mesh).
+pub(crate) fn mean_vertex(mesh: &BodyMesh) -> Point3 {
+    let mut sum = Vector3::zeros();
     let mut count = 0usize;
     for f in &mesh.faces {
         for p in &f.positions {
-            reference += p.coords;
+            sum += p.coords;
             count += 1;
         }
     }
-    if count > 0 {
-        reference /= count as f64;
-    }
-    let r = Point3::from(reference);
+    Point3::from(if count > 0 { sum / count as f64 } else { sum })
+}
 
-    let mut volume = 0.0;
-    let mut area = 0.0;
-    let mut first = Vector3::zeros();
-    let mut second = Matrix3::zeros();
-    for [p0, p1, p2] in mesh.triangles() {
-        let (a, b, c) = (p0 - r, p1 - r, p2 - r);
-        area += 0.5 * (b - a).cross(&(c - a)).norm();
-        let det = a.dot(&b.cross(&c));
-        volume += det / 6.0;
-        let s = a + b + c;
-        first += s * (det / 24.0);
-        second += (a * a.transpose() + b * b.transpose() + c * c.transpose() + s * s.transpose())
-            * (det / 120.0);
+/// The raw integrals behind [`MassProperties`], taken about a reference point. They are
+/// linear in the mesh, so integrals of different meshes can be combined (Richardson
+/// extrapolation) before deriving the centroid and inertia.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct MeshIntegrals {
+    pub volume: f64,
+    pub area: f64,
+    /// `∫ x dV`, relative to the reference point.
+    pub first: Vector3,
+    /// `∫ x xᵀ dV`, relative to the reference point.
+    pub second: Matrix3,
+}
+
+impl MeshIntegrals {
+    /// Integrals over the region enclosed by `mesh`, about `r`.
+    pub fn of(mesh: &BodyMesh, r: Point3) -> Self {
+        let mut out = Self {
+            volume: 0.0,
+            area: 0.0,
+            first: Vector3::zeros(),
+            second: Matrix3::zeros(),
+        };
+        for [p0, p1, p2] in mesh.triangles() {
+            let (a, b, c) = (p0 - r, p1 - r, p2 - r);
+            out.area += 0.5 * (b - a).cross(&(c - a)).norm();
+            let det = a.dot(&b.cross(&c));
+            out.volume += det / 6.0;
+            let s = a + b + c;
+            out.first += s * (det / 24.0);
+            out.second +=
+                (a * a.transpose() + b * b.transpose() + c * c.transpose() + s * s.transpose())
+                    * (det / 120.0);
+        }
+        out
     }
-    let rel = if volume.abs() > 0.0 {
-        first / volume
-    } else {
-        Vector3::zeros()
-    };
-    // Covariance about the centroid, then I = tr(C)·1 − C.
-    let cov = second - rel * rel.transpose() * volume;
-    let inertia = Matrix3::identity() * cov.trace() - cov;
-    MassProperties {
-        volume,
-        area,
-        centroid: r + rel,
-        inertia,
+
+    /// `w0·self + w1·other`, term by term.
+    pub fn combine(&self, w0: f64, other: &Self, w1: f64) -> Self {
+        Self {
+            volume: w0 * self.volume + w1 * other.volume,
+            area: w0 * self.area + w1 * other.area,
+            first: self.first * w0 + other.first * w1,
+            second: self.second * w0 + other.second * w1,
+        }
+    }
+
+    /// Mass properties from integrals taken about `r`.
+    pub fn properties(&self, r: Point3) -> MassProperties {
+        let rel = if self.volume.abs() > 0.0 {
+            self.first / self.volume
+        } else {
+            Vector3::zeros()
+        };
+        // Covariance about the centroid, then I = tr(C)·1 − C.
+        let cov = self.second - rel * rel.transpose() * self.volume;
+        let inertia = Matrix3::identity() * cov.trace() - cov;
+        MassProperties {
+            volume: self.volume,
+            area: self.area,
+            centroid: r + rel,
+            inertia,
+        }
     }
 }

@@ -30,8 +30,13 @@ impl Solid {
     /// The edge as a polyline from its start vertex to its end vertex. The end points are
     /// the vertices' exact positions.
     pub fn edge_polyline(&self, e: EdgeId, opts: &SamplingTolerance) -> Vec<Point3> {
+        self.edge_points(e, &self.edge_params(e, opts))
+    }
+
+    /// Points of edge `e` at parameters `ts` (as returned by [`Self::edge_params`]), with
+    /// the first and last replaced by the exact vertex positions.
+    fn edge_points(&self, e: EdgeId, ts: &[f64]) -> Vec<Point3> {
         let edge = self.edge(e);
-        let ts = self.edge_params(e, opts);
         let last = ts.len() - 1;
         ts.iter()
             .enumerate()
@@ -56,7 +61,7 @@ impl Solid {
         for c in self.loop_coedges(l) {
             let co = self.coedge(c);
             let mut ts = self.edge_params(co.edge, opts);
-            let mut pts = self.edge_polyline(co.edge, opts);
+            let mut pts = self.edge_points(co.edge, &ts);
             if !co.forward {
                 ts.reverse();
                 pts.reverse();
