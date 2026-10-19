@@ -57,7 +57,8 @@ with builds and probes run in a Linux container (4 cores, 15 GB RAM):
 |---|---|---|
 | truck (ricosjp/truck) | `78d699b`, committed 2026-10-19 | Apache-2.0 |
 | Fornjot (hannobraun/fornjot) | `7e85668`, committed 2026-06-19 | 0BSD |
-| opencascade-rs (bschwind/opencascade-rs) | OCCT_REV_PLACEHOLDER | LGPL-2.1 (the OCCT part) |
+| monstertruck (virtualritz/monstertruck) | `d2ad1ed`, committed 2026-10-07 | Apache-2.0 |
+| opencascade-rs (bschwind/opencascade-rs), vendoring OCCT 7.8.1 through `occt-sys` | `32758df`, committed 2026-08-24 | LGPL-2.1 (the bindings) and LGPL-2.1 with the Open CASCADE Exception (OCCT) |
 
 ## Options
 
@@ -242,7 +243,97 @@ studying for `c360-topology`.
 
 ### Option 4: OpenCASCADE via opencascade-rs
 
-OCCT_SECTION_PLACEHOLDER
+OCCT is the only open-source kernel with production-grade booleans,
+fillets, offsets, healing and STEP. FreeCAD, KiCad's 3D export, CadQuery
+and build123d all use it. opencascade-rs is the most complete Rust binding
+for it.
+
+**Bindings.** There are 41 hand-written `cxx::bridge` modules
+(`crates/opencascade-sys/src/*.rs`), covering about 127 OCCT types and 415
+functions, with an ergonomic layer of about 3.7k lines in
+`crates/opencascade`.
+
+- **Bound:** Fuse, Cut and Common; constant and variable fillets; chamfer;
+  offset and thick solid; loft (`ThruSections`); pipe sweeps; prism and
+  revolve; `UnifySameDomain`; STEP and IGES read and write; STL write;
+  `BRepMesh`; mass properties.
+- **Not bound:**
+  - XDE/XCAF (assemblies, colours, names; no `STEPCAFControl`) and
+    OCAF/`TNaming`.
+  - `ShapeFix`, sewing and `BRepCheck`.
+  - The boolean fuzzy value and parallel mode, `BOPAlgo_Splitter`, draft
+    and most of `BRepFeat`.
+  - STL import and progress/cancel callbacks.
+- **Shape history is effectively absent.** The only binding is
+  `BRepAlgoAPI_Cut::Generated` (`src/b_rep_algo_api.rs:37`). There is no
+  `Modified`/`IsDeleted` for fillet, chamfer, prism, revolve, pipe or loft,
+  so persistent naming would need new bindings.
+- **C++ exceptions abort the process.** Only 2 of the 415 functions return
+  `Result`. A 20 mm fillet on a 10 mm box printed `terminate called after
+  throwing an instance of 'StdFail_NotDone'` and exited with code 134, and
+  `catch_unwind` cannot intercept it. For an interactive CAD app, where users
+  type impossible radii all the time, that alone rules out using these
+  bindings as they are.
+
+**Build, measured on this container** (4 cores, rustc 1.97, g++ 13.3,
+cmake 3.28):
+
+- `occt-sys` 7.8.1 vendors the OCCT 7.8.1 source (121 MB, 5,709 `.cxx`
+  files) and builds it with cmake as static libraries. Visualization and
+  Draw are stripped out, but DataExchange still pulls in 47 toolkits.
+- **A cold `cargo build --release` took 2,739 s (about 46 minutes)**,
+  almost all of it compiling OCCT. Later crates reuse the built OCCT, and
+  rebuilding one dependent crate took 70 s.
+- The first build failed at the very end. `opencascade-sys` reported 143
+  errors, with its `cxx::bridge` macros unexpanded. An identical re-run
+  passed, and the cause was not found.
+- The target directory peaked at 2.0 GB (the OCCT build tree alone is
+  1.2 GB).
+- The `write_model` example binary is **40.6 MB, or 33.1 MB stripped**, and
+  depends only on libstdc++ and libc.
+- The examples ran correctly and wrote valid AP214 STEP files. The bottle
+  example took 2.5 s.
+- Upstream CI runs only on `ubuntu-latest`; Windows and macOS are never
+  built there. Using it on Windows and macOS means owning that
+  cross-platform C++ build ourselves.
+
+**Licence.**
+
+- OCCT is LGPL-2.1 with the Open CASCADE Exception 1.0 (checked against
+  `LICENSE_LGPL_21.txt` and `OCCT_LGPL_EXCEPTION.txt` in the vendored
+  source). The exception covers only code instantiated from OCCT headers
+  (templates and inlines). It does not lift LGPL §6 for the library
+  itself.
+- `occt-sys` hard-codes static linking. Shipping a statically linked binary
+  under any licence means also providing object files or source so users
+  can relink against a modified OCCT, plus the notices.
+- The `--no-default-features` path links a system OCCT dynamically, which
+  is the usual compliant route. But that means shipping our own shared
+  OCCT builds on Windows and macOS.
+- The binding crates themselves are also LGPL-2.1.
+
+**Maintenance.** opencascade-rs is a spare-time project ("API is still in
+flux"), last committed 2026-08-24, still on OCCT 7.8. Its README is partly
+stale.
+
+**Fit with the goal.** With OCCT, the kernel (the part of a CAD application
+that determines what it can do) is C++, and the Rust code is a front end.
+That contradicts the user's request for a Rust port. It is the fastest route
+to features, but it pays for that with a C++ build on every developer
+machine and CI runner, a much larger binary, LGPL compliance work, abort on
+error unless we write our own exception-safe bindings, and no history API
+for persistent naming unless we bind it ourselves.
+
+**For the oracle we bind OCCT ourselves.** `c360-kernel-occt` uses `occt-sys`
+for the C++ build, but has its own small `cxx` bridge with these
+properties:
+- Every call is wrapped in `try`/`catch` and returns a `Result`.
+- It exposes exactly what parity testing needs: booleans with fuzzy value,
+  fillet, chamfer, shell, draft, `BRepCheck_Analyzer`, `GProp`, `BRepMesh`,
+  `STEPCAFControl_Reader`, and the history maps of each operation.
+- B-rep conversion goes to and from `c360_topology::Solid`.
+
+That is a few thousand lines of our code, built only under `occt-oracle`.
 
 ### Option 5: Hybrid, an in-house kernel behind a trait with OCCT as an oracle
 
@@ -273,9 +364,10 @@ What the oracle buys:
 
 Costs: the adapter needs a converter between our B-rep and `TopoDS_Shape` in
 both directions. It is a few thousand lines and doubles as a test of our
-geometry coverage. It also needs bindings beyond what opencascade-rs
-exposes (see option 4), and a CI job that builds OCCT, cached and run on
-Linux only.
+geometry coverage. It also needs our own exception-safe bindings, because
+opencascade-rs aborts on OCCT errors and has no history API (see option 4).
+And it needs a CI job that builds OCCT, which took 46 minutes cold here.
+That job is cached and runs on Linux only.
 
 ## Cross-cutting design
 
@@ -422,7 +514,7 @@ and the evidence confirms it rather than overturning it:
   we port its geometry algorithms instead of forking.
 - Option 3 is shut down and never had booleans or NURBS.
 - Option 4 is the most capable by far, but it makes the core of the product
-  C++. It brings LGPL obligations, OCCT_COST_PLACEHOLDER. It goes against
+  C++. It brings LGPL obligations, a 46-minute C++ build and a 33 MB binary. It goes against
   what the user asked for. Its strengths (mature booleans, fillets and STEP)
   are exactly what an oracle needs, so it gets that job.
 
