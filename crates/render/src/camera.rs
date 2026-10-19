@@ -355,7 +355,10 @@ impl Camera {
         let pitch = DQuat::from_axis_angle(self.right(), angle);
         let turn = (yaw * pitch).normalize();
         let eye = pivot + turn * (self.eye() - pivot);
-        let rotation = (turn * self.rotation).normalize();
+        let mut rotation = (turn * self.rotation).normalize();
+        if self.orbit_mode == OrbitMode::Constrained {
+            rotation = level(rotation, world_up);
+        }
         let target = eye + (rotation * DVec3::NEG_Z) * self.distance;
         self.apply(Pose {
             target,
@@ -540,6 +543,20 @@ impl Camera {
     }
 }
 
+/// Remove roll: turn `rotation` about its view axis so screen-right lies in the ground
+/// plane. Leaves it unchanged when looking straight along `up`, where roll is undefined.
+fn level(rotation: DQuat, up: DVec3) -> DQuat {
+    let back = rotation * DVec3::Z;
+    let horizontal = up.cross(back);
+    if horizontal.length_squared() < 1e-12 {
+        return rotation;
+    }
+    // The horizontal direction perpendicular to the view, on the side of the current right.
+    let right = horizontal.normalize() * horizontal.dot(rotation * DVec3::X).signum();
+    let screen_up = back.cross(right);
+    DQuat::from_mat3(&DMat3::from_cols(right, screen_up, back)).normalize()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -681,6 +698,26 @@ mod tests {
         }
         assert!(c.forward().dot(DVec3::Y).abs() <= 1.0);
         assert!(c.up().dot(DVec3::Y) > -1e-6, "camera flipped over the pole");
+    }
+
+    #[test]
+    fn constrained_orbit_removes_roll_left_by_free_orbit() {
+        let mut c = Camera::new();
+        c.orbit_mode = OrbitMode::Free;
+        for _ in 0..5 {
+            c.orbit(DVec2::new(60.0, 45.0), VP);
+        }
+        assert!(
+            c.right().y.abs() > 1e-3,
+            "free orbit should have rolled the view"
+        );
+        c.orbit_mode = OrbitMode::Constrained;
+        c.orbit(DVec2::new(5.0, 0.0), VP);
+        assert!(
+            c.right().y.abs() < 1e-9,
+            "horizon still tilted: {}",
+            c.right()
+        );
     }
 
     #[test]

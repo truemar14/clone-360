@@ -452,6 +452,7 @@ pub(crate) struct CurveSetEntry {
 #[derive(Debug, Default, Clone)]
 pub struct Scene {
     next_id: u64,
+    revision: u64,
     pub(crate) meshes: BTreeMap<MeshId, Arc<MeshGeometry>>,
     pub(crate) instances: BTreeMap<InstanceId, Instance>,
     pub(crate) curve_sets: BTreeMap<CurveSetId, CurveSetEntry>,
@@ -470,8 +471,19 @@ impl Scene {
         self.next_id
     }
 
+    /// A counter that changes whenever geometry, instances or curve sets may have changed
+    /// (not on selection changes). Callers use it to cache work such as hover picking.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    fn touch(&mut self) {
+        self.revision += 1;
+    }
+
     /// Add tessellated geometry. It is not drawn until an instance references it.
     pub fn add_mesh(&mut self, mesh: &MeshData) -> Result<MeshId, SceneError> {
+        self.touch();
         let geometry = Arc::new(MeshGeometry::new(mesh)?);
         let id = MeshId(self.next());
         self.meshes.insert(id, geometry);
@@ -481,6 +493,7 @@ impl Scene {
     /// Replace a mesh's geometry in place (e.g. after a feature edit); every instance of
     /// it updates.
     pub fn replace_mesh(&mut self, id: MeshId, mesh: &MeshData) -> Result<(), SceneError> {
+        self.touch();
         let slot = self
             .meshes
             .get_mut(&id)
@@ -491,6 +504,7 @@ impl Scene {
 
     /// Remove a mesh and every instance of it.
     pub fn remove_mesh(&mut self, id: MeshId) {
+        self.touch();
         self.meshes.remove(&id);
         let gone: Vec<_> = self
             .instances
@@ -515,6 +529,7 @@ impl Scene {
         transform: Transform3,
         style: BodyStyle,
     ) -> Result<InstanceId, SceneError> {
+        self.touch();
         if !self.meshes.contains_key(&mesh) {
             return Err(SceneError::UnknownMesh(mesh));
         }
@@ -543,6 +558,7 @@ impl Scene {
 
     /// A placed body, for changing its transform or style.
     pub fn instance_mut(&mut self, id: InstanceId) -> Option<&mut Instance> {
+        self.touch();
         self.instances.get_mut(&id)
     }
 
@@ -553,6 +569,7 @@ impl Scene {
 
     /// Remove a placed body (its mesh stays). Selection entries for it are dropped.
     pub fn remove_instance(&mut self, id: InstanceId) {
+        self.touch();
         self.instances.remove(&id);
         let refers = |item: &SceneItem| match *item {
             SceneItem::Body(i)
@@ -569,6 +586,7 @@ impl Scene {
 
     /// Add a set of curves.
     pub fn add_curves(&mut self, set: &CurveSet) -> Result<CurveSetId, SceneError> {
+        self.touch();
         let entry = CurveSetEntry {
             color: set.color,
             width: set.width,
@@ -582,6 +600,7 @@ impl Scene {
 
     /// Show or hide a curve set.
     pub fn set_curves_visible(&mut self, id: CurveSetId, visible: bool) {
+        self.touch();
         if let Some(entry) = self.curve_sets.get_mut(&id) {
             entry.visible = visible;
         }
@@ -589,6 +608,7 @@ impl Scene {
 
     /// Remove a curve set.
     pub fn remove_curves(&mut self, id: CurveSetId) {
+        self.touch();
         self.curve_sets.remove(&id);
         let refers = |item: &SceneItem| matches!(*item, SceneItem::Curve { set, .. } if set == id);
         self.selection.selected.retain(|item| !refers(item));
@@ -599,9 +619,10 @@ impl Scene {
 
     /// Remove everything.
     pub fn clear(&mut self) {
-        let next_id = self.next_id;
+        let (next_id, revision) = (self.next_id, self.revision);
         *self = Self::default();
         self.next_id = next_id;
+        self.revision = revision + 1;
     }
 
     /// Bounds of all visible bodies and curves in model space, or `None` if nothing is
@@ -693,7 +714,9 @@ mod tests {
         let b = scene.bounds().unwrap();
         assert!((b.min - DVec3::splat(9.0)).length() < 1e-9);
         assert!((b.max - DVec3::new(111.0, 11.0, 11.0)).length() < 1e-9);
+        let before = scene.revision();
         scene.instance_mut(a).unwrap().style.visible = false;
+        assert!(scene.revision() > before);
         assert!((scene.bounds().unwrap().min.x - 109.0).abs() < 1e-9);
     }
 

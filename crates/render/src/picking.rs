@@ -135,10 +135,11 @@ pub fn pick(
         viewport,
     };
 
-    // Nearest face along the ray.
+    // Nearest face along the ray. Needed even when faces are filtered out, because it
+    // decides which edges, vertices and curves are hidden.
     let mut face: Option<Candidate> = None;
     for (id, inst) in scene.instances() {
-        if !inst.style.visible || !options.faces && !options.edges && !options.vertices {
+        if !inst.style.visible {
             continue;
         }
         let Some((m, mesh)) = scene.instance_matrix(inst) else {
@@ -482,6 +483,37 @@ mod tests {
                 curve: 9
             }
         );
+    }
+
+    #[test]
+    fn curves_behind_a_body_stay_hidden_with_faces_filtered_out() {
+        let (mut scene, _) = scene_with_box();
+        let set = scene
+            .add_curves(&CurveSet {
+                curves: vec![Curve {
+                    id: 1,
+                    points: vec![Point3::new(-5.0, 0.0, -20.0), Point3::new(5.0, 0.0, -20.0)],
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+        let cam = front_camera(Projection::Perspective);
+        let at = cam
+            .world_to_screen(DVec3::new(0.0, 0.0, -20.0), VP)
+            .unwrap()
+            .truncate();
+        let curves_only = PickOptions {
+            faces: false,
+            edges: false,
+            vertices: false,
+            ..Default::default()
+        };
+        assert_eq!(pick(&scene, &cam, at, VP, &curves_only), None);
+        // Without the box in the way the curve is found.
+        let id = scene.instances().next().unwrap().0;
+        scene.remove_instance(id);
+        let hit = pick(&scene, &cam, at, VP, &curves_only).unwrap();
+        assert_eq!(hit.item, SceneItem::Curve { set, curve: 1 });
     }
 
     #[test]

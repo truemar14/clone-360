@@ -55,9 +55,10 @@ struct Body {
 @group(0) @binding(0) var<uniform> frame: Frame;
 @group(1) @binding(0) var<uniform> body: Body;
 
-const FLAG_SELECTED: u32 = 1u;
-const FLAG_HOVERED: u32 = 2u;
+// Instance flags. Selection and hover tints of whole bodies are baked into the instance
+// colour on the CPU; the flags are kept for future effects.
 const FLAG_HIGHLIGHT: u32 = 4u;
+const FLAG_MIRRORED: u32 = 8u;
 
 fn is_ortho() -> bool {
     return frame.viewport.w > 0.5;
@@ -152,13 +153,9 @@ fn fs_mesh(in: MeshOut, @builtin(front_facing) front: bool) -> @location(0) vec4
         // Face highlight overlay: a translucent tint over the shaded face.
         return in.color;
     }
-    var base = in.color.rgb;
-    if (in.flags & FLAG_SELECTED) != 0u {
-        base = mix(base, vec3<f32>(0.02, 0.28, 0.85), 0.55);
-    } else if (in.flags & FLAG_HOVERED) != 0u {
-        base = mix(base, vec3<f32>(0.20, 0.50, 0.95), 0.35);
-    }
-    let lit = shade(base, in.normal, in.view_pos, front);
+    // Mirrored instances flip the winding, so the rasteriser's notion of front is inverted.
+    let outward = front != ((in.flags & FLAG_MIRRORED) != 0u);
+    let lit = shade(in.color.rgb, in.normal, in.view_pos, outward);
     return vec4<f32>(lit, in.color.a);
 }
 
@@ -380,11 +377,28 @@ fn encode_srgb(c: vec3<f32>) -> vec3<f32> {
     return select(hi, lo, c <= vec3<f32>(0.0031308));
 }
 
+fn resolved_pixel(ndc: vec2<f32>) -> vec2<i32> {
+    let size = vec2<f32>(textureDimensions(resolved));
+    let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    return vec2<i32>(clamp(uv * size, vec2<f32>(0.0), size - 1.0));
+}
+
+fn output(color: vec3<f32>) -> vec4<f32> {
+    if ENCODE_SRGB {
+        return vec4<f32>(encode_srgb(color), 1.0);
+    }
+    return vec4<f32>(color, 1.0);
+}
+
+// Composite without silhouettes, for backends that cannot read depth textures (OpenGL).
+@fragment
+fn fs_composite_flat(in: FullscreenOut) -> @location(0) vec4<f32> {
+    return output(textureLoad(resolved, resolved_pixel(in.ndc), 0).rgb);
+}
+
 @fragment
 fn fs_composite(in: FullscreenOut) -> @location(0) vec4<f32> {
-    let size = vec2<f32>(textureDimensions(resolved));
-    let uv = vec2<f32>(in.ndc.x * 0.5 + 0.5, 0.5 - in.ndc.y * 0.5);
-    let p = vec2<i32>(clamp(uv * size, vec2<f32>(0.0), size - 1.0));
+    let p = resolved_pixel(in.ndc);
     var color = textureLoad(resolved, p, 0).rgb;
     if frame.silhouette.a > 0.0 {
         let d = depth_at(p);
@@ -409,8 +423,5 @@ fn fs_composite(in: FullscreenOut) -> @location(0) vec4<f32> {
         }
         color = mix(color, frame.silhouette.rgb, edge * frame.silhouette.a);
     }
-    if ENCODE_SRGB {
-        color = encode_srgb(color);
-    }
-    return vec4<f32>(color, 1.0);
+    return output(color);
 }

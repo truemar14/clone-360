@@ -19,9 +19,8 @@ const W: u32 = 320;
 const H: u32 = 240;
 
 /// A headless renderer, or `None` to skip. The reference images come from Mesa's
-/// lavapipe; on other adapters only the driver-independent content checks run.
+/// lavapipe on Vulkan; on other adapters only the driver-independent content checks run.
 fn renderer() -> Option<(HeadlessRenderer, bool)> {
-    let required = std::env::var_os("C360_REQUIRE_GPU").is_some();
     match HeadlessRenderer::new() {
         Ok(r) => {
             let info = r.adapter_info().clone();
@@ -29,13 +28,12 @@ fn renderer() -> Option<(HeadlessRenderer, bool)> {
                 "adapter: {} ({:?}, {})",
                 info.name, info.backend, info.driver
             );
-            if info.backend == c360_render::wgpu::Backend::Gl && !required {
-                eprintln!("skipping GPU snapshot test on the OpenGL fallback backend");
-                return None;
-            }
-            Some((r, info.name.contains("llvmpipe")))
+            // The OpenGL fallback draws no silhouettes, so it is not compared either.
+            let reference = info.name.contains("llvmpipe")
+                && info.backend == c360_render::wgpu::Backend::Vulkan;
+            Some((r, reference))
         }
-        Err(err) if required => {
+        Err(err) if std::env::var_os("C360_REQUIRE_GPU").is_some() => {
             panic!("C360_REQUIRE_GPU is set but no adapter is available: {err}")
         }
         Err(err) => {
@@ -86,6 +84,9 @@ fn compare(name: &str, image: &Image, reference_adapter: bool) {
     }
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/snapshots");
     let reference = dir.join(format!("{name}.png"));
+    if !reference.exists() && std::env::var_os("C360_REQUIRE_GPU").is_some() {
+        panic!("{name}: reference {} is missing", reference.display());
+    }
     if std::env::var_os("C360_UPDATE_SNAPSHOTS").is_some() || !reference.exists() {
         image.write_png(&reference).unwrap();
         eprintln!("wrote reference {}", reference.display());
@@ -198,4 +199,47 @@ fn orthographic_wireframe_and_transparency() {
     // Wireframe leaves the centre of a face showing the background.
     assert!(is_background(wire.pixel(W / 2 - 25, H / 2 + 10)));
     compare("wireframe_ortho", &wire, reference);
+}
+
+#[test]
+fn mirrored_bodies_are_lit_like_their_originals_and_wire_bodies_render() {
+    use c360_core_math::{Matrix4, Transform3};
+    use c360_render::{BodyStyle, EdgePolyline};
+
+    let Some((mut renderer, _)) = renderer() else {
+        return;
+    };
+    let (mut scene, camera) = cube_scene();
+    let options = ViewOptions {
+        show_grid: false,
+        show_view_cube: false,
+        ..Default::default()
+    };
+    let plain = render(&mut renderer, &scene, &camera, &options);
+    // The same cube mirrored through the plane x = 0 occupies the same space.
+    let id = scene.instances().next().unwrap().0;
+    let mirror = Matrix4::new_nonuniform_scaling(&[-1.0, 1.0, 1.0].into());
+    scene.instance_mut(id).unwrap().transform = Transform3::from_matrix_unchecked(mirror);
+    // An edge-only body (no triangles) must draw its edges without breaking the frame.
+    let wire = MeshData {
+        edges: vec![EdgePolyline {
+            id: 0,
+            points: vec![Point3::new(-15.0, 0.0, 15.0), Point3::new(15.0, 0.0, 15.0)],
+        }],
+        ..Default::default()
+    };
+    let wire_mesh = scene.add_mesh(&wire).unwrap();
+    scene
+        .add_instance(wire_mesh, Transform3::identity(), BodyStyle::default())
+        .unwrap();
+    let mirrored = render(&mut renderer, &scene, &camera, &options);
+    let probe = (W / 2, (f64::from(H) * 0.3) as u32);
+    let (a, b) = (
+        plain.pixel(probe.0, probe.1),
+        mirrored.pixel(probe.0, probe.1),
+    );
+    assert!(
+        a.iter().zip(b).all(|(x, y)| x.abs_diff(y) <= 6),
+        "mirrored top face shaded differently: {a:?} vs {b:?}"
+    );
 }

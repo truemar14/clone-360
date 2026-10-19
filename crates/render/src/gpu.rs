@@ -123,6 +123,10 @@ fn linear(c: [f32; 3]) -> [f32; 3] {
     c.map(srgb_to_linear)
 }
 
+fn mix(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t)
+}
+
 fn rgba(c: [f32; 3], a: f32) -> [f32; 4] {
     [c[0], c[1], c[2], a]
 }
@@ -176,6 +180,7 @@ struct InstanceRaw {
 const FLAG_SELECTED: u32 = 1;
 const FLAG_HOVERED: u32 = 2;
 const FLAG_HIGHLIGHT: u32 = 4;
+const FLAG_MIRRORED: u32 = 8;
 
 #[derive(Debug)]
 struct GpuMesh {
@@ -290,6 +295,7 @@ pub struct ViewportRenderer {
     body_buffer: GrowBuffer,
     body_bind_group: wgpu::BindGroup,
     composite_layout: wgpu::BindGroupLayout,
+    silhouettes_supported: bool,
     background: wgpu::RenderPipeline,
     mesh_opaque: wgpu::RenderPipeline,
     mesh_transparent: wgpu::RenderPipeline,
@@ -344,31 +350,37 @@ impl ViewportRenderer {
             label: Some("c360 body layout"),
             entries: &[uniform_entry(0, true)],
         });
+        // OpenGL cannot read depth textures in shaders (naga's GLSL backend rejects it), so
+        // there the composite step runs without silhouettes.
+        let silhouettes_supported = device.adapter_info().backend != wgpu::Backend::Gl;
+        let mut composite_entries = vec![
+            uniform_entry(0, false),
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+        ];
+        if silhouettes_supported {
+            composite_entries.push(wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Depth,
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: true,
+                },
+                count: None,
+            });
+        }
         let composite_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("c360 composite layout"),
-            entries: &[
-                uniform_entry(0, false),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Depth,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: true,
-                    },
-                    count: None,
-                },
-            ],
+            entries: &composite_entries,
         });
         let frame_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("c360 frame uniforms"),
@@ -571,7 +583,11 @@ impl ViewportRenderer {
             },
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
-                entry_point: Some("fs_composite"),
+                entry_point: Some(if silhouettes_supported {
+                    "fs_composite"
+                } else {
+                    "fs_composite_flat"
+                }),
                 compilation_options: wgpu::PipelineCompilationOptions {
                     constants: &[("ENCODE_SRGB", encode)],
                     ..Default::default()
@@ -590,6 +606,7 @@ impl ViewportRenderer {
             body_buffer,
             body_bind_group,
             composite_layout,
+            silhouettes_supported,
             background,
             mesh_opaque,
             mesh_transparent,
@@ -678,30 +695,33 @@ impl ViewportRenderer {
         let attach = wgpu::TextureUsages::RENDER_ATTACHMENT;
         let sampled = wgpu::TextureUsages::TEXTURE_BINDING;
         let color = texture("c360 msaa color", COLOR_FORMAT, MSAA_SAMPLES, attach);
-        let depth = texture(
-            "c360 msaa depth",
-            DEPTH_FORMAT,
-            MSAA_SAMPLES,
-            attach | sampled,
-        );
+        let depth_usage = if self.silhouettes_supported {
+            attach | sampled
+        } else {
+            attach
+        };
+        let depth = texture("c360 msaa depth", DEPTH_FORMAT, MSAA_SAMPLES, depth_usage);
         let resolved = texture("c360 resolved color", COLOR_FORMAT, 1, attach | sampled);
+        let mut entries = vec![
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: self.frame_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(&resolved),
+            },
+        ];
+        if self.silhouettes_supported {
+            entries.push(wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::TextureView(&depth),
+            });
+        }
         let composite = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("c360 composite bind group"),
             layout: &self.composite_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.frame_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&resolved),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(&depth),
-                },
-            ],
+            entries: &entries,
         });
         self.targets = Some(Targets {
             size,
@@ -719,11 +739,15 @@ impl ViewportRenderer {
             uploaded += data.len() as u64;
             let buffer = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
-                size: (data.len() as u64).next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT),
+                size: (data.len() as u64)
+                    .next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT)
+                    .max(16),
                 usage: usage | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
-            queue.write_buffer(&buffer, 0, data);
+            if !data.is_empty() {
+                queue.write_buffer(&buffer, 0, data);
+            }
             buffer
         };
         self.meshes.retain(|id, gpu| {
@@ -873,7 +897,7 @@ impl ViewportRenderer {
                     indices,
                     instances,
                 } => {
-                    let Some(gpu) = self.meshes.get(mesh) else {
+                    let Some(gpu) = self.meshes.get(mesh).filter(|_| !indices.is_empty()) else {
                         continue;
                     };
                     pass.set_pipeline(match pipe {
@@ -1000,7 +1024,15 @@ impl Built {
 }
 
 fn instance_raw(model_view: DMat4, color: [f32; 4], flags: u32) -> InstanceRaw {
-    let normal = DMat3::from_mat4(model_view).inverse().transpose();
+    let linear_part = DMat3::from_mat4(model_view);
+    let normal = linear_part.inverse().transpose();
+    // A mirroring transform flips triangle winding; tell the shader so its two-sided
+    // lighting does not mistake outward faces for back faces.
+    let flags = if linear_part.determinant() < 0.0 {
+        flags | FLAG_MIRRORED
+    } else {
+        flags
+    };
     let col = |v: DVec3| [v.x as f32, v.y as f32, v.z as f32, 0.0];
     InstanceRaw {
         model_view: mat(model_view),
@@ -1051,8 +1083,7 @@ impl<'a> FrameBuilder<'a> {
             + v * (on_plane.dot(v) / snap).round() * snap;
         let origin_view = self.view.transform_point3(origin);
         let rot = |d: DVec3| self.view.transform_vector3(d).normalize();
-        let grid_visible =
-            opts.show_grid && opts.visual_style != VisualStyle::Wireframe || opts.show_grid;
+        let grid_visible = opts.show_grid;
         let fade_radius = camera.focal_height() * 2.5;
         let grid_color = linear([0.45, 0.48, 0.52]);
         let major_color = linear([0.32, 0.35, 0.40]);
@@ -1146,8 +1177,17 @@ impl<'a> FrameBuilder<'a> {
         }
 
         let shaded = opts.visual_style != VisualStyle::Wireframe;
-        let body_color =
-            |v: &Visible<'_>| rgba(linear(v.style.color), v.style.opacity.clamp(0.0, 1.0));
+        // Whole-body selection and hover tint the body colour towards the highlight colour.
+        let (select_tint, hover_tint) = (linear(opts.selection_color), linear(opts.hover_color));
+        let body_color = |v: &Visible<'_>| {
+            let base = linear(v.style.color);
+            let color = match state(SceneItem::Body(v.id)) {
+                Some(FLAG_SELECTED) => mix(base, select_tint, 0.55),
+                Some(_) => mix(base, hover_tint, 0.35),
+                None => base,
+            };
+            rgba(color, v.style.opacity.clamp(0.0, 1.0))
+        };
         let body_flags = |v: &Visible<'_>| state(SceneItem::Body(v.id)).unwrap_or(0);
 
         // Opaque bodies: one instanced draw per mesh.
@@ -1164,6 +1204,11 @@ impl<'a> FrameBuilder<'a> {
                 let start = out.instances.len() as u32;
                 out.instances.extend(raws);
                 let count = meshes[&mesh].source.indices.len() as u32;
+                if count == 0 {
+                    // Edge-only geometry (e.g. a wire body) has nothing to shade.
+                    out.instances.truncate(start as usize);
+                    continue;
+                }
                 out.mesh(
                     MeshPipe::Opaque,
                     mesh,
@@ -1220,6 +1265,9 @@ impl<'a> FrameBuilder<'a> {
                 visible.iter().filter(|v| v.style.opacity < 0.999).collect();
             transparent.sort_by(|a, b| b.depth.total_cmp(&a.depth));
             for v in transparent {
+                if meshes[&v.mesh].source.indices.is_empty() {
+                    continue;
+                }
                 let start = out.instances.len() as u32;
                 out.instances
                     .push(instance_raw(v.model_view, body_color(v), body_flags(v)));

@@ -45,8 +45,19 @@ pub struct ViewportPanel {
     /// Picking tolerances and filters.
     pub pick_options: PickOptions,
     hovered: Option<PickHit>,
+    hover_key: Option<HoverKey>,
+    hover_cache: Option<PickHit>,
     cube_drag: bool,
     fitted: bool,
+}
+
+/// Inputs of the last hover pick.
+#[derive(Debug, Clone, PartialEq)]
+struct HoverKey {
+    cursor: DVec2,
+    camera: Camera,
+    revision: u64,
+    options: PickOptions,
 }
 
 impl ViewportPanel {
@@ -77,6 +88,8 @@ impl ViewportPanel {
             options: ViewOptions::default(),
             pick_options: PickOptions::default(),
             hovered: None,
+            hover_key: None,
+            hover_cache: None,
             cube_drag: false,
             fitted: false,
         }
@@ -167,7 +180,9 @@ impl ViewportPanel {
         ]
         .into_iter()
         .find(|(b, _)| response.drag_started_by(*b));
-        if let (Some((_, button)), Some(start)) = (button, cursor) {
+        // A second button pressed during a navigation drag must not cancel it.
+        let idle = self.navigation.active_drag().is_none();
+        if let (true, Some((_, button)), Some(start)) = (idle, button, cursor) {
             if button == PointerButton::Primary && cube_region.is_some() {
                 self.navigation
                     .drag_start_action(NavAction::Orbit, start, None);
@@ -246,7 +261,20 @@ impl ViewportPanel {
         let navigating = self.navigation.active_drag().is_some() || self.camera.is_animating();
         self.hovered = match cursor {
             Some(c) if !navigating && cube_region.is_none() && response.hovered() => {
-                pick(&self.scene(), &self.camera, c, viewport, &self.pick_options)
+                // Re-pick only when something that affects the answer changed; egui repaints
+                // for many reasons and a pick scans every edge in the scene.
+                let key = HoverKey {
+                    cursor: c,
+                    camera: self.camera.clone(),
+                    revision: self.scene().revision(),
+                    options: self.pick_options,
+                };
+                if self.hover_key.as_ref() != Some(&key) {
+                    let hit = pick(&self.scene(), &self.camera, c, viewport, &self.pick_options);
+                    self.hover_cache = hit;
+                    self.hover_key = Some(key);
+                }
+                self.hover_cache
             }
             _ => None,
         };
