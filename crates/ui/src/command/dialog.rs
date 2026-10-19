@@ -194,6 +194,8 @@ impl DialogCommand {
         match self.active {
             Some(i) => {
                 let (filter, _, _) = self.selection_bounds(i).expect("checked above");
+                // Install the field's filter first so its own picks pass it.
+                cx.selection.set_command_filter(Some(filter));
                 if !keep_current {
                     cx.selection.clear();
                     if let FieldValue::Selection { picked, .. } = &self.fields[i].value {
@@ -202,7 +204,6 @@ impl DialogCommand {
                         }
                     }
                 }
-                cx.selection.set_command_filter(Some(filter));
             }
             None => cx
                 .selection

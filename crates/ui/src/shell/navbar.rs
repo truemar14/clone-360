@@ -166,7 +166,7 @@ fn navigation(shell: &mut Shell, ui: &mut egui::Ui, palette: &Palette) {
         "Constrained Orbit",
     );
     if icon_button(ui, icons::CUBE_FOCUS, 16.0, palette.text, "Look At").clicked() {
-        shell.view_requests.push(ViewRequest::LookAtSelection);
+        shell.request_view(ViewRequest::LookAtSelection);
     }
     mode_button(shell, ui, NavMode::Pan, icons::HAND, "Pan (middle drag)");
     mode_button(
@@ -177,7 +177,7 @@ fn navigation(shell: &mut Shell, ui: &mut egui::Ui, palette: &Palette) {
         "Zoom (scroll)",
     );
     if icon_button(ui, icons::CORNERS_OUT, 16.0, palette.text, "Fit (F6)").clicked() {
-        shell.view_requests.push(ViewRequest::FitAll);
+        shell.request_view(ViewRequest::FitAll);
     }
 }
 

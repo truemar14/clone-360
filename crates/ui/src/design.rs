@@ -342,13 +342,13 @@ impl DesignView {
         d.add_user_parameter("thickness", "4 mm", "");
         d.add_user_parameter("hole_dia", "6.5 mm", "M6 clearance");
         let steps: [(FeatureKind, &str, &[(&str, &str)]); 10] = [
-            (FeatureKind::Sketch, "sketch", &[("Plane", "XY")]),
+            (FeatureKind::Sketch, "create_sketch", &[("Plane", "XY")]),
             (
                 FeatureKind::Extrude,
                 "extrude",
                 &[("Distance", "thickness")],
             ),
-            (FeatureKind::Sketch, "sketch", &[("Plane", "XZ")]),
+            (FeatureKind::Sketch, "create_sketch", &[("Plane", "XZ")]),
             (FeatureKind::Extrude, "extrude", &[("Distance", "height")]),
             (FeatureKind::Fillet, "fillet", &[("Radius", "2 mm")]),
             (FeatureKind::Hole, "hole", &[("Diameter", "hole_dia")]),
@@ -363,7 +363,7 @@ impl DesignView {
                 "offset_plane",
                 &[("Distance", "20 mm")],
             ),
-            (FeatureKind::Sketch, "sketch", &[("Plane", "Plane1")]),
+            (FeatureKind::Sketch, "create_sketch", &[("Plane", "Plane1")]),
         ];
         for (kind, command, inputs) in steps {
             let inputs = inputs
@@ -382,7 +382,8 @@ impl DesignView {
         let mut bolt = BrowserNode::new(d.alloc_id(), NodeKind::Component, "M6 Bolt:1");
         let bolt_bodies = d.alloc_id();
         let bolt_body = d.alloc_id();
-        bolt.children = vec![origin_folder(d.alloc_id()), {
+        let bolt_origin = d.alloc_ids(ORIGIN_IDS);
+        bolt.children = vec![origin_folder(bolt_origin), {
             let mut f = BrowserNode::new(bolt_bodies, NodeKind::Folder, "Bodies");
             f.children
                 .push(BrowserNode::new(bolt_body, NodeKind::Body, "Bolt"));
@@ -397,18 +398,28 @@ impl DesignView {
     }
 
     fn alloc_id(&mut self) -> u64 {
-        self.next_id += 1;
-        self.next_id
+        self.alloc_ids(1)
+    }
+
+    /// Reserve `n` consecutive ids and return the first.
+    fn alloc_ids(&mut self, n: u64) -> u64 {
+        let first = self.next_id + 1;
+        self.next_id += n;
+        first
     }
 
     fn next_name(&self, prefix: &str) -> String {
-        let n = self
-            .timeline
-            .iter()
-            .filter(|f| f.name.starts_with(prefix))
-            .count()
-            + 1;
+        let n = next_index(self.timeline.iter().map(|f| f.name.as_str()), prefix);
         format!("{prefix}{n}")
+    }
+
+    fn next_body_name(&self) -> String {
+        let mut names = Vec::new();
+        collect_names(&self.root, NodeKind::Body, &mut names);
+        format!(
+            "Body{}",
+            next_index(names.iter().map(String::as_str), "Body")
+        )
     }
 
     /// Insert a feature at the rollback marker and create its browser node.
@@ -452,15 +463,7 @@ impl DesignView {
             | FeatureKind::Sweep
             | FeatureKind::Loft
             | FeatureKind::Primitive => {
-                let bodies = self
-                    .root
-                    .find(folder::BODIES)
-                    .map_or(0, |f| f.children.len());
-                Some((
-                    folder::BODIES,
-                    NodeKind::Body,
-                    format!("Body{}", bodies + 1),
-                ))
+                Some((folder::BODIES, NodeKind::Body, self.next_body_name()))
             }
             _ => None,
         };
@@ -517,9 +520,13 @@ impl DesignView {
         }
         if let Some(node) = feature.node {
             self.root.remove(node);
+            if self.active_sketch == Some(node) {
+                self.active_sketch = None;
+            }
         }
         self.parameters
             .retain(|p| p.feature.as_deref() != Some(feature.name.as_str()));
+        self.recompute_parameters();
         true
     }
 
@@ -577,21 +584,22 @@ impl DesignView {
     }
 
     fn add_model_parameters(&mut self, feature: &str) {
-        let index = self
-            .parameters
-            .iter()
-            .filter(|p| p.source == ParameterSource::Model)
-            .count();
+        let index = next_index(self.parameters.iter().map(|p| p.name.as_str()), "d");
+        // The feature's first input that evaluates as a length becomes its dimension.
+        let lookup = |name: &str| self.parameter_value(name);
         let expression = self
             .timeline
             .iter()
             .find(|f| f.name == feature)
-            .and_then(|f| f.inputs.first())
+            .and_then(|f| {
+                f.inputs.iter().find(|(_, v)| {
+                    units::evaluate(v, Dimension::Length, self.units, &lookup).is_ok()
+                })
+            })
             .map(|(_, v)| v.clone())
-            .filter(|v| v.chars().any(|c| c.is_ascii_digit() || c.is_alphabetic()))
             .unwrap_or_else(|| "10 mm".to_owned());
         self.parameters.push(Parameter {
-            name: format!("d{}", index + 1),
+            name: format!("d{index}"),
             dimension: Dimension::Length,
             expression,
             value: Err(String::new()),
@@ -643,6 +651,28 @@ impl DesignView {
     }
 }
 
+/// Ids used by [`origin_folder`]: the folder plus its seven children.
+const ORIGIN_IDS: u64 = 8;
+
+/// One more than the largest `n` among names of the form `{prefix}{n}`.
+fn next_index<'a>(names: impl Iterator<Item = &'a str>, prefix: &str) -> u64 {
+    names
+        .filter_map(|n| n.strip_prefix(prefix)?.parse::<u64>().ok())
+        .max()
+        .unwrap_or(0)
+        + 1
+}
+
+fn collect_names(node: &BrowserNode, kind: NodeKind, out: &mut Vec<String>) {
+    if node.kind == kind {
+        out.push(node.name.clone());
+    }
+    for child in &node.children {
+        collect_names(child, kind, out);
+    }
+}
+
+/// The origin folder at `id` with its point, axes and planes at `id + 1 ..= id + 7`.
 fn origin_folder(id: NodeId) -> BrowserNode {
     let mut origin = BrowserNode::new(id, NodeKind::Origin, "Origin");
     origin.visible = false;
@@ -738,6 +768,57 @@ mod tests {
         d.add_user_parameter("e", "c + 1 mm", "");
         assert!(d.parameters[2].value.is_err());
         assert!(d.parameters[3].value.is_err());
+    }
+
+    #[test]
+    fn ids_and_names_stay_unique_after_deletes() {
+        let mut d = DesignView::sample();
+        let mut ids = Vec::new();
+        fn walk(n: &BrowserNode, ids: &mut Vec<NodeId>) {
+            ids.push(n.id);
+            n.children.iter().for_each(|c| walk(c, ids));
+        }
+        walk(&d.root, &mut ids);
+        let count = ids.len();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), count, "duplicate node ids in the sample");
+
+        let first_extrude = d.timeline[1].id;
+        d.delete_feature(first_extrude);
+        let id = d.add_feature(
+            FeatureKind::Extrude,
+            "extrude",
+            vec![
+                ("Profile".into(), "Sketch1".into()),
+                ("Distance".into(), "thickness * 3".into()),
+            ],
+        );
+        let f = d.timeline.iter().find(|f| f.id == id).unwrap();
+        assert_eq!(f.name, "Extrude3");
+        let body = d.root.find(f.node.unwrap()).unwrap();
+        assert_eq!(body.name, "Body3");
+        let param = d.parameters.last().unwrap();
+        assert_eq!(
+            param.expression, "thickness * 3",
+            "selection inputs are skipped"
+        );
+        assert_eq!(param.value, Ok(12.0));
+        let mut names: Vec<_> = d.parameters.iter().map(|p| p.name.clone()).collect();
+        names.sort();
+        let n = names.len();
+        names.dedup();
+        assert_eq!(names.len(), n, "duplicate parameter names");
+    }
+
+    #[test]
+    fn deleting_the_active_sketch_leaves_sketch_mode() {
+        let mut d = DesignView::sample();
+        let id = d.add_feature(FeatureKind::Sketch, "create_sketch", vec![]);
+        let node = d.timeline.iter().find(|f| f.id == id).unwrap().node;
+        d.active_sketch = node;
+        d.delete_feature(id);
+        assert_eq!(d.active_sketch, None);
     }
 
     #[test]

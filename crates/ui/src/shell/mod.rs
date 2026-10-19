@@ -258,7 +258,7 @@ impl Shell {
             }
             Action::Delete => self.delete_selection(ctx),
             Action::SelectionFilters => self.filter_menu_open = true,
-            Action::FitView => self.view_requests.push(ViewRequest::FitAll),
+            Action::FitView => self.request_view(ViewRequest::FitAll),
             Action::ComputeAll => self.notify(ctx, "Timeline recomputed"),
             Action::Save => {
                 let name = self.design.name.clone();
@@ -282,7 +282,19 @@ impl Shell {
         }
     }
 
+    /// Queue a camera request for the viewport. Repeats of a pending request are dropped,
+    /// so the queue stays bounded until the viewport drains it.
+    pub fn request_view(&mut self, request: ViewRequest) {
+        if !self.view_requests.contains(&request) {
+            self.view_requests.push(request);
+        }
+    }
+
     fn delete_selection(&mut self, ctx: &egui::Context) {
+        if self.active.is_some() {
+            self.notify(ctx, "Finish or cancel the current command before deleting");
+            return;
+        }
         let targets: Vec<_> = self.selection.selected().to_vec();
         if targets.is_empty() {
             self.notify(ctx, "Select something to delete");
@@ -291,7 +303,13 @@ impl Shell {
         let mut deleted = 0;
         self.edit("Delete", |design| {
             for entity in &targets {
-                if let Some(feature) = design.timeline.iter().find(|f| f.node == Some(entity.id)) {
+                let produced_by = |f: &&crate::design::Feature| {
+                    f.node
+                        .and_then(|n| design.root.find(n))
+                        .and_then(|n| n.entity())
+                        == Some(*entity)
+                };
+                if let Some(feature) = design.timeline.iter().find(produced_by) {
                     let id = feature.id;
                     deleted += usize::from(design.delete_feature(id));
                 }
