@@ -163,7 +163,7 @@ impl SparseLdl {
         let scale = self.d.iter().copied().fold(0.0, f64::max);
         for k in 0..n {
             let dk = self.d[k];
-            if !(dk > 1e-14 * scale) {
+            if dk.is_nan() || dk <= 1e-14 * scale {
                 return false;
             }
             let (start, end) = (self.col_ptr[k], self.col_ptr[k + 1]);
@@ -194,8 +194,8 @@ impl SparseLdl {
                 y[self.rows[p]] -= self.l_val[p] * yk;
             }
         }
-        for k in 0..n {
-            y[k] /= self.d[k];
+        for (yk, dk) in y.iter_mut().zip(&self.d) {
+            *yk /= dk;
         }
         for k in (0..n).rev() {
             let mut s = y[k];
