@@ -56,19 +56,22 @@ FreeCAD PlaneGCS's subsystem decomposition and Levenberg–Marquardt damping.
    and gives their variables a tiny step weight `W`, so the minimum-norm step satisfies the
    constraints by moving everything else first. The solve is warm-started from the previous
    frame's geometry and skips analysis, so it typically converges in 1–3 iterations.
-7. **Analysis.** After a full solve (or any failed solve), the sketch is rebuilt *without*
+7. **Analysis.** After every full solve, failed or not, the sketch is rebuilt *without*
    substitution at the solved values, so substitution constraints become rows too, and the
-   Jacobian is reduced to sparse row echelon form with rows taken in creation order (internal
-   equations first). A row that reduces to zero depends on earlier rows, so the *newest*
-   constraint of a dependent set is reported. A constraint is `redundant` when all its rows
-   hold and are dependent or fixed-only (one trivially satisfied row, like a collinear
-   line's shared endpoint, does not make it redundant). It is `conflicting` when a fixed-only
-   row is violated, or a dependent row is violated and the iteration stalled at a
-   least-squares minimum; running out of iterations proves nothing and is reported as
-   `Failed`. `dof = variables − rank`. A variable is determined when its
-   unit vector lies in the row space (its pivot row has no free-column entries); entities
-   with an undetermined parameter are listed in `under_constrained` (Fusion's blue vs black
-   geometry).
+   augmented Jacobian `[J | f]` is reduced to sparse row echelon form with rows taken in
+   creation order (internal equations first). A row that reduces to zero depends on earlier
+   rows, so the *newest* constraint of a dependent set is reported. A constraint is
+   `redundant` when all its rows hold and are dependent or fixed-only (one trivially
+   satisfied row, like a collinear line's shared endpoint, does not make it redundant). After
+   a failed solve it is `conflicting` when a fixed-only row is violated, or when a dependent
+   row's residual does not reduce to zero with it: the linearised equations it depends on
+   have no common solution, which is what a least-squares minimum with nonzero residual
+   looks like. Components that ran out of iterations prove nothing and blame nobody; the
+   report says `Failed`. `dof = variables − rank`. A variable is determined when its unit
+   vector lies in the row space (its pivot row has no free-column entries); entities with an
+   undetermined parameter are listed in `under_constrained` (Fusion's blue vs black geometry).
+   Degenerate geometry (a zero-length line) has no direction; its residuals use a floored
+   length, so constraints on that direction hold vacuously rather than producing NaN.
 8. **Failure handling.** If the solve does not converge the sketch is left unchanged and the
    report says why (`OverConstrained` with the conflicting constraints, or `Failed`).
    Constraints that cannot be applied (unresolved expression, tangency between curves that
@@ -110,7 +113,7 @@ Not yet implemented; see the follow-up commits on this PR.
 ## Performance
 
 `cargo bench -p c360-sketch` runs criterion benchmarks on two 500-constraint sketches
-(`benches/scenarios.rs`), solving from a perturbed drawing. Target: under 16 ms (one frame at
+(`benches/scenarios/mod.rs`), solving from a perturbed drawing. Target: under 16 ms (one frame at
 60 Hz). On a cloud VM core:
 
 | Sketch | Solve | Solve + analysis | Drag frame |

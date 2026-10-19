@@ -620,3 +620,105 @@ fn fixed_geometry_tolerance_is_consistent() {
         assert_eq!(r.redundant, vec![c]);
     }
 }
+
+#[test]
+fn conflict_through_a_merged_fixed_point_blames_the_newest_constraint() {
+    for distance_first in [false, true] {
+        let mut s = Sketch::default();
+        let f = s.add_point(p(0.0, 0.0));
+        let g = s.add_point(p(5.0, 0.0));
+        s.set_fixed(f, true).unwrap();
+        s.set_fixed(g, true).unwrap();
+        let q = s.add_point(p(1.0, 1.0));
+        let (first, second) = if distance_first {
+            let d = add(
+                &mut s,
+                Constraint::Distance {
+                    a: q,
+                    b: g,
+                    value: 10.0.into(),
+                },
+            );
+            (d, add(&mut s, Constraint::Coincident(q, f)))
+        } else {
+            let c = add(&mut s, Constraint::Coincident(q, f));
+            (
+                c,
+                add(
+                    &mut s,
+                    Constraint::Distance {
+                        a: q,
+                        b: g,
+                        value: 10.0.into(),
+                    },
+                ),
+            )
+        };
+        let r = solve(&mut s);
+        assert_eq!(r.status, SolveStatus::OverConstrained, "{r:?}");
+        assert_eq!(r.conflicting, vec![second], "first was {first:?}");
+    }
+}
+
+#[test]
+fn conflicting_substitution_is_blamed_not_marked_redundant() {
+    let mut s = Sketch::default();
+    let l1 = s.add_line_between(p(0.0, 0.0), p(3.0, 0.2));
+    let l2 = s.add_line_between(p(0.0, 2.0), p(3.0, 3.0));
+    add(
+        &mut s,
+        Constraint::Angle {
+            a: l1,
+            b: l2,
+            value: 0.5.into(),
+        },
+    );
+    add(&mut s, Constraint::Horizontal(l1));
+    let newest = add(&mut s, Constraint::Horizontal(l2));
+    let r = solve(&mut s);
+    assert_eq!(r.status, SolveStatus::OverConstrained, "{r:?}");
+    assert_eq!(r.conflicting, vec![newest]);
+    assert!(r.redundant.is_empty());
+}
+
+#[test]
+fn tolerance_close_fixed_points_are_not_moved() {
+    let mut s = Sketch::default();
+    let a = s.add_point(p(0.0, 0.0));
+    let b = s.add_point(p(5e-10, 0.0));
+    s.set_fixed(a, true).unwrap();
+    s.set_fixed(b, true).unwrap();
+    add(&mut s, Constraint::Coincident(a, b));
+    assert_eq!(solve(&mut s).status, SolveStatus::Solved);
+    assert_eq!(pt(&s, b), p(5e-10, 0.0));
+}
+
+#[test]
+fn failed_drag_frame_is_rejected_without_analysis() {
+    let mut s = Sketch::default();
+    let a = s.add_point(p(0.0, 0.0));
+    let b = s.add_point(p(3.0, 0.0));
+    s.set_fixed(a, true).unwrap();
+    s.set_fixed(b, true).unwrap();
+    let q = s.add_point(p(1.0, 1.0));
+    add(
+        &mut s,
+        Constraint::Distance {
+            a: q,
+            b: a,
+            value: 1.0.into(),
+        },
+    );
+    add(
+        &mut s,
+        Constraint::Distance {
+            a: q,
+            b,
+            value: 1.0.into(),
+        },
+    ); // unreachable
+    let r = Solver::default().solve(&mut s, &SolveRequest::drag(&[(q, p(1.5, 0.5))]));
+    assert_ne!(r.status, SolveStatus::Solved);
+    assert_eq!(r.dof, None);
+    assert_eq!(pt(&s, q), p(1.0, 1.0));
+}

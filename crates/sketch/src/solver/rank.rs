@@ -5,6 +5,9 @@
 //! order) and reduced against the rows accepted so far, keeping the accepted set in reduced
 //! row echelon form. A row that reduces to (numerically) zero depends on earlier rows, so the
 //! *later* constraint is the one reported, which is what a user who just added it expects.
+//! Each row carries its residual through the same elimination (the augmented matrix
+//! `[J | f]`): when a dependent row's residual does not reduce to zero too, the linearised
+//! equations it depends on contradict each other.
 //! Everything stays sparse; sketch Jacobians have a handful of entries per row and little
 //! fill-in.
 
@@ -21,8 +24,9 @@ const DROP: f64 = 1e-14;
 pub(crate) struct Rank {
     /// Rank of the Jacobian.
     pub rank: usize,
-    /// Indices of equations that depend on earlier ones.
-    pub dependent: Vec<usize>,
+    /// Equations that depend on earlier ones, with their reduced residual: the amount by
+    /// which they contradict the equations they depend on (zero when consistent).
+    pub dependent: Vec<(usize, f64)>,
     /// Per variable: whether the constraints pin it down locally.
     pub determined: Vec<bool>,
 }
@@ -70,6 +74,7 @@ pub(crate) fn analyze(sys: &System) -> Rank {
     let n = sys.var_count();
     let mut ev = Evaluator::new();
     let mut basis: Vec<Row> = Vec::new();
+    let mut basis_rhs: Vec<f64> = Vec::new();
     let mut pivot_of_col: Vec<Option<usize>> = vec![None; n];
     let mut pivot_cols: Vec<u32> = Vec::new();
     // Per column: basis rows that may have an entry there (a superset; checked on use).
@@ -81,14 +86,16 @@ pub(crate) fn analyze(sys: &System) -> Rank {
         ev.gradient(eq, &sys.vars, &mut r);
         r.retain(|e| e.1 != 0.0);
         r.sort_unstable_by_key(|e| e.0);
+        let mut rhs = ev.value(eq, &sys.vars);
         let norm = r.iter().map(|e| e.1 * e.1).sum::<f64>().sqrt();
         if norm < 1e-12 {
-            dependent.push(index);
+            dependent.push((index, rhs));
             continue;
         }
         for e in &mut r {
             e.1 /= norm;
         }
+        rhs /= norm;
         // Eliminate existing pivots. Basis rows are zero in every other pivot column, so the
         // pivots present now are all that need eliminating.
         let present: Vec<(usize, f64)> = r
@@ -97,18 +104,20 @@ pub(crate) fn analyze(sys: &System) -> Rank {
             .collect();
         for (k, v) in present {
             r = axpy(&r, -v, &basis[k]);
+            rhs -= v * basis_rhs[k];
         }
         let Some(&(pc, pv)) = r.iter().max_by(|a, b| a.1.abs().total_cmp(&b.1.abs())) else {
-            dependent.push(index);
+            dependent.push((index, rhs));
             continue;
         };
         if pv.abs() < DEPENDENT {
-            dependent.push(index);
+            dependent.push((index, rhs));
             continue;
         }
         for e in &mut r {
             e.1 /= pv;
         }
+        rhs /= pv;
         let mut touched = std::mem::take(&mut col_rows[pc as usize]);
         touched.sort_unstable();
         touched.dedup();
@@ -116,6 +125,7 @@ pub(crate) fn analyze(sys: &System) -> Rank {
             let v = get(&basis[k], pc);
             if v != 0.0 {
                 basis[k] = axpy(&basis[k], -v, &r);
+                basis_rhs[k] -= v * rhs;
                 for &(c, _) in &r {
                     if c != pc {
                         col_rows[c as usize].push(k);
@@ -130,6 +140,7 @@ pub(crate) fn analyze(sys: &System) -> Rank {
         pivot_of_col[pc as usize] = Some(k);
         pivot_cols.push(pc);
         basis.push(r);
+        basis_rhs.push(rhs);
     }
 
     // In reduced row echelon form, e_c lies in the row space exactly when the pivot row of

@@ -126,7 +126,7 @@ pub(crate) fn solve(sys: &mut System, config: &SolverConfig) -> Outcome {
     };
     let mut ev = Evaluator::new();
     sys.residuals = vec![0.0; sys.equations.len()];
-    sys.stalled = vec![false; sys.equations.len()];
+    sys.exhausted = vec![false; sys.vars.len()];
     for eqs in &comps {
         let o = solve_component(sys, eqs, config, &mut ev);
         outcome.iterations = outcome.iterations.max(o.iterations);
@@ -293,7 +293,9 @@ fn solve_component(
 
     for (i, &e) in eqs.iter().enumerate() {
         sys.residuals[e] = f[i];
-        sys.stalled[e] = stalled && !converged;
+    }
+    for &v in &vars {
+        sys.exhausted[v as usize] = !converged && !stalled;
     }
     Outcome {
         iterations,

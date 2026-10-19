@@ -42,8 +42,9 @@ pub struct SolveRequest<'a> {
     /// Points being dragged and where the cursor wants them. The solver satisfies every
     /// constraint while keeping these points as close to their targets as it can.
     pub drag: &'a [(EntityId, Point2)],
-    /// Run degree-of-freedom and redundancy analysis after solving. It is skipped for drag
-    /// frames by default; it always runs when the solve fails, to explain why.
+    /// Run degree-of-freedom, redundancy and conflict analysis after solving. Drag frames
+    /// skip it (a failed frame is just rejected); without it a failed solve reports `Failed`
+    /// (or `OverConstrained` for contradictions with fixed geometry) and blames nothing.
     pub analyze: bool,
 }
 
@@ -178,8 +179,10 @@ impl ConstraintSolver for Solver {
         let mut conflicting = Vec::new();
         let mut dof = None;
         let mut under_constrained = Vec::new();
-        if request.analyze || !solved {
-            let analysis = self.analyze(sketch, request, &sys);
+        // Drag frames skip analysis even when they fail: the frame is simply rejected and the
+        // next full solve explains it.
+        if request.analyze {
+            let analysis = self.analyze(sketch, request, &sys, solved);
             redundant = analysis.redundant;
             conflicting = analysis.conflicting;
             dof = Some(analysis.dof);
@@ -189,7 +192,7 @@ impl ConstraintSolver for Solver {
         let status = if solved {
             sys.write_back(sketch);
             SolveStatus::Solved
-        } else if !conflicting.is_empty() || !inconsistent.is_empty() {
+        } else if !conflicting.is_empty() || !inconsistent.is_empty() || sys.has_fixed_conflict() {
             SolveStatus::OverConstrained
         } else {
             SolveStatus::Failed
@@ -217,42 +220,43 @@ struct Analysis {
 }
 
 impl Solver {
-    /// Rank analysis at the solved (or last) values of `solved`, on the sketch rebuilt
-    /// without substitution so every constraint's rows appear in creation order.
+    /// Rank analysis on the sketch rebuilt without substitution, so every constraint's rows
+    /// appear in creation order, at the values of `solved`.
     ///
     /// A constraint is redundant when every one of its rows holds and is either fixed-only or
-    /// dependent on earlier rows. It conflicts when a fixed-only row is violated, or when a
-    /// dependent row is violated and its component stalled at a least-squares minimum (an
-    /// unconverged solve that merely ran out of iterations blames nothing).
+    /// dependent on earlier rows. If the solve failed, a constraint conflicts when one of its
+    /// fixed-only rows is violated, or when one of its rows depends on earlier rows that its
+    /// residual contradicts (the linearised equations have no solution). Variables whose
+    /// component merely ran out of iterations blame nothing.
     fn analyze(
         &self,
         sketch: &Sketch,
         request: &SolveRequest<'_>,
         solved: &build::System,
+        success: bool,
     ) -> Analysis {
         let values = solved.raw_values();
         let sys = build::build(sketch, request, &self.config, build::Mode::Analyze(&values));
+        let exhausted = sys.var_flags(&solved.raw_flags(&solved.exhausted));
         let rank = rank::analyze(&sys);
         let tolerance = self.config.tolerance.max(1e-9);
 
-        let mut stalled = vec![false; sketch.constraint_capacity()];
-        for (eq, &s) in solved.equations.iter().zip(&solved.stalled) {
-            if let Some(cid) = eq.constraint {
-                stalled[cid.index()] |= s;
-            }
-        }
         let mut dependent_holding = vec![0u32; sketch.constraint_capacity()];
         let mut violated: Vec<bool> = sys.rows.iter().map(|r| r.violated).collect();
         let mut ev = lm::Evaluator::new();
-        for &i in &rank.dependent {
+        for &(i, contradiction) in &rank.dependent {
             let eq = &sys.equations[i];
             let Some(cid) = eq.constraint else {
                 continue;
             };
-            if ev.value(eq, &sys.vars).abs() <= tolerance {
-                dependent_holding[cid.index()] += 1;
-            } else if stalled[cid.index()] {
+            let settled = eq.slots.iter().all(|s| match s {
+                build::Slot::Var(v) => !exhausted[*v as usize],
+                build::Slot::Const(_) => true,
+            });
+            if !success && settled && contradiction.abs() > 100.0 * tolerance {
                 violated[cid.index()] = true;
+            } else if ev.value(eq, &sys.vars).abs() <= tolerance {
+                dependent_holding[cid.index()] += 1;
             }
         }
 

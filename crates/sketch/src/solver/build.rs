@@ -62,6 +62,9 @@ pub(crate) struct System {
     raw_owner: Vec<(EntityId, u8)>,
     /// Per raw parameter: its class.
     raw_class: Vec<u32>,
+    /// Per raw parameter: whether it is fixed (never written back, even when merged with a
+    /// tolerance-close fixed value).
+    raw_fixed: Vec<bool>,
     /// Per class: the solver variable, or `None` when fixed.
     class_var: Vec<Option<u32>>,
     /// Per class: the starting (or fixed) value.
@@ -82,9 +85,9 @@ pub(crate) struct System {
     pub inconsistent: Vec<EntityId>,
     /// Final residual of each equation, filled by the iteration.
     pub residuals: Vec<f64>,
-    /// Per equation: whether its component stopped at a point where no step reduced the
-    /// residual (a least-squares minimum), as opposed to running out of iterations.
-    pub stalled: Vec<bool>,
+    /// Per variable: whether its component ran out of iterations, as opposed to converging
+    /// or stopping at a point where no step reduced the residual (a least-squares minimum).
+    pub exhausted: Vec<bool>,
 }
 
 impl System {
@@ -109,9 +112,28 @@ impl System {
             .collect()
     }
 
+    /// Per raw parameter: the flag of its variable (`false` for fixed parameters).
+    pub fn raw_flags(&self, var_flags: &[bool]) -> Vec<bool> {
+        self.raw_class
+            .iter()
+            .map(|&class| self.class_var[class as usize].is_some_and(|v| var_flags[v as usize]))
+            .collect()
+    }
+
+    /// Per variable: whether any raw parameter merged into it has its flag set.
+    pub fn var_flags(&self, raw_flags: &[bool]) -> Vec<bool> {
+        let mut out = vec![false; self.vars.len()];
+        for (&class, &flag) in self.raw_class.iter().zip(raw_flags) {
+            if let Some(v) = self.class_var[class as usize] {
+                out[v as usize] |= flag;
+            }
+        }
+        out
+    }
+
     /// The variables of an entity's own parameters and of its defining points.
     pub fn entity_vars(&self, sketch: &Sketch, id: EntityId) -> Vec<u32> {
-        let mut raws = own_raws(sketch, &self.entity_first, id);
+        let mut raws: Vec<u32> = own_raws(sketch, &self.entity_first, id).collect();
         if let Some(e) = sketch.entity(id) {
             for p in e.kind.defining_points() {
                 raws.extend(own_raws(sketch, &self.entity_first, p));
@@ -124,7 +146,11 @@ impl System {
 
     /// Copy the solved values back into the sketch.
     pub fn write_back(&self, sketch: &mut Sketch) {
-        for (&(id, which), v) in self.raw_owner.iter().zip(self.raw_values()) {
+        let values = self.raw_values();
+        for ((&(id, which), v), &fixed) in self.raw_owner.iter().zip(values).zip(&self.raw_fixed) {
+            if fixed {
+                continue;
+            }
             let Some(e) = sketch.entity_mut(id) else {
                 continue;
             };
@@ -156,12 +182,22 @@ fn own_values(kind: &EntityKind) -> Vec<f64> {
     }
 }
 
+/// Number of raw scalars an entity owns (the length of [`own_values`]).
+fn own_count(kind: &EntityKind) -> u32 {
+    match kind {
+        EntityKind::Point { .. } => 2,
+        EntityKind::Circle { .. } => 1,
+        EntityKind::Ellipse { .. } => 3,
+        EntityKind::Line { .. } | EntityKind::Arc { .. } | EntityKind::Spline { .. } => 0,
+    }
+}
+
 /// Raw parameter indices an entity owns.
-fn own_raws(sketch: &Sketch, entity_first: &[u32], id: EntityId) -> Vec<u32> {
+fn own_raws(sketch: &Sketch, entity_first: &[u32], id: EntityId) -> std::ops::Range<u32> {
     let first = entity_first.get(id.index()).copied().unwrap_or(u32::MAX);
     match sketch.entity(id) {
-        Some(e) if first != u32::MAX => (first..first + own_values(&e.kind).len() as u32).collect(),
-        _ => Vec::new(),
+        Some(e) if first != u32::MAX => first..first + own_count(&e.kind),
+        _ => 0..0,
     }
 }
 
@@ -253,10 +289,10 @@ pub(crate) fn build(
                 continue;
             }
             let r = own_raws(sketch, &entity_first, id);
-            if fixed[r[0] as usize] {
+            if fixed[r.start as usize] {
                 continue;
             }
-            for (raw, v) in r.into_iter().zip([target.x, target.y]) {
+            for (raw, v) in r.zip([target.x, target.y]) {
                 raw_values[raw as usize] = v;
                 dragged[raw as usize] = true;
             }
@@ -277,6 +313,7 @@ pub(crate) fn build(
         sys: System {
             raw_owner,
             raw_class: Vec::new(),
+            raw_fixed: Vec::new(),
             class_var: Vec::new(),
             class_value: Vec::new(),
             entity_first,
@@ -287,21 +324,26 @@ pub(crate) fn build(
             skipped: Vec::new(),
             inconsistent: Vec::new(),
             residuals: Vec::new(),
-            stalled: Vec::new(),
+            exhausted: Vec::new(),
         },
         valid,
     };
-    let applicable: Vec<(ConstraintId, &Constraint, bool)> = sketch
+    // Per constraint: whether it can be applied, and its parameter pairs if it is a pure
+    // substitution.
+    type Prepared<'c> = (ConstraintId, &'c Constraint, bool, Option<Vec<(u32, u32)>>);
+    let constraints: Vec<Prepared<'_>> = sketch
         .constraints()
-        .map(|(cid, c)| (cid, c, b.applicable(c)))
+        .map(|(cid, c)| {
+            let ok = b.applicable(c);
+            let pairs = if ok { b.substitution_pairs(c) } else { None };
+            (cid, c, ok, pairs)
+        })
         .collect();
 
     // Pass 1: substitutions.
-    for &(cid, c, ok) in &applicable {
-        if ok && let Some(pairs) = b.substitution_pairs(c) {
-            for (x, y) in pairs {
-                b.merge(cid, x, y);
-            }
+    for (cid, _, _, pairs) in &constraints {
+        for &(x, y) in pairs.iter().flatten() {
+            b.merge(*cid, x, y);
         }
     }
 
@@ -355,6 +397,7 @@ pub(crate) fn build(
         }
     }
     b.sys.raw_class = raw_class;
+    b.sys.raw_fixed = fixed;
 
     // Pass 2: equations. Internal arc equations first, so rank analysis blames constraints.
     for (id, e) in sketch.entities() {
@@ -367,12 +410,13 @@ pub(crate) fn build(
             }
         }
     }
-    for &(cid, c, ok) in &applicable {
+    for (cid, c, ok, pairs) in &constraints {
+        let cid = *cid;
         let result = if !ok {
             Err(SkipReason::InvalidReference)
-        } else if let Some(pairs) = b.substitution_pairs(c) {
+        } else if let Some(pairs) = pairs {
             if !b.substitute {
-                for (x, y) in pairs {
+                for &(x, y) in pairs {
                     b.push(Some(cid), EqKind::Diff { target: 0.0 }, &[x, y]);
                 }
             }

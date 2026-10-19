@@ -125,7 +125,13 @@ impl Real for Dual {
     }
     fn atan2(self, x: Self) -> Self {
         let r2 = self.v * self.v + x.v * x.v;
-        Self::new(self.v.atan2(x.v), (x.v * self.d - self.v * x.d) / r2)
+        // At the origin the angle is undefined; report no sensitivity rather than NaN.
+        let d = if r2 > 0.0 {
+            (x.v * self.d - self.v * x.d) / r2
+        } else {
+            0.0
+        };
+        Self::new(self.v.atan2(x.v), d)
     }
 }
 
