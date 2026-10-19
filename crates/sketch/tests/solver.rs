@@ -722,3 +722,120 @@ fn failed_drag_frame_is_rejected_without_analysis() {
     assert_eq!(r.dof, None);
     assert_eq!(pt(&s, q), p(1.0, 1.0));
 }
+
+#[test]
+fn unreachable_distances_conflict_at_a_degenerate_minimum() {
+    let mut s = Sketch::default();
+    let a = s.add_point(p(0.0, 0.0));
+    let b = s.add_point(p(3.0, 0.0));
+    s.set_fixed(a, true).unwrap();
+    s.set_fixed(b, true).unwrap();
+    let q = s.add_point(p(1.0, 1.0));
+    add(
+        &mut s,
+        Constraint::Distance {
+            a: q,
+            b: a,
+            value: 1.0.into(),
+        },
+    );
+    let newest = add(
+        &mut s,
+        Constraint::Distance {
+            a: q,
+            b,
+            value: 1.0.into(),
+        },
+    );
+    let r = solve(&mut s);
+    assert_eq!(r.status, SolveStatus::OverConstrained, "{r:?}");
+    assert_eq!(r.conflicting, vec![newest]);
+    assert_eq!(pt(&s, q), p(1.0, 1.0));
+}
+
+#[test]
+fn triangle_inequality_violation_conflicts() {
+    let mut s = Sketch::default();
+    let lines = s.add_polyline(&[p(0.0, 0.0), p(4.0, 0.0), p(1.0, 2.0)], true);
+    let (corner, _) = line_pts(&s, lines[0]);
+    s.set_fixed(corner, true).unwrap();
+    add(
+        &mut s,
+        Constraint::Length {
+            line: lines[0],
+            value: 5.0.into(),
+        },
+    );
+    add(
+        &mut s,
+        Constraint::Length {
+            line: lines[1],
+            value: 1.0.into(),
+        },
+    );
+    let newest = add(
+        &mut s,
+        Constraint::Length {
+            line: lines[2],
+            value: 1.0.into(),
+        },
+    );
+    let r = solve(&mut s);
+    assert_eq!(r.status, SolveStatus::OverConstrained, "{r:?}");
+    assert_eq!(r.conflicting, vec![newest]);
+}
+
+#[test]
+fn dimension_on_degenerate_geometry_solves() {
+    let mut s = Sketch::default();
+    let a = s.add_point(p(1.0, 1.0));
+    let b = s.add_point(p(1.0, 1.0));
+    add(
+        &mut s,
+        Constraint::Distance {
+            a,
+            b,
+            value: 5.0.into(),
+        },
+    );
+    let line = s.add_line_between(p(2.0, 2.0), p(2.0, 2.0));
+    add(
+        &mut s,
+        Constraint::Length {
+            line,
+            value: 3.0.into(),
+        },
+    );
+    let r = solve(&mut s);
+    assert_eq!(r.status, SolveStatus::Solved, "{r:?}");
+    assert!(((pt(&s, b) - pt(&s, a)).norm() - 5.0).abs() < EPS);
+    assert!((len(&s, line) - 3.0).abs() < EPS);
+    assert!(r.conflicting.is_empty());
+}
+
+#[test]
+fn sketch_far_from_the_origin_solves() {
+    for offset in [1e6, 1e7] {
+        let mut s = Sketch::default();
+        let lines = s.add_rectangle(p(offset, offset), p(offset + 8.7, offset + 4.4));
+        add(
+            &mut s,
+            Constraint::Length {
+                line: lines[0],
+                value: 10.0.into(),
+            },
+        );
+        add(
+            &mut s,
+            Constraint::Length {
+                line: lines[1],
+                value: 5.0.into(),
+            },
+        );
+        let r = solve(&mut s);
+        assert_eq!(r.status, SolveStatus::Solved, "offset {offset}: {r:?}");
+        assert_eq!(r.dof, Some(2));
+        assert!(r.redundant.is_empty(), "{r:?}");
+        assert!((len(&s, lines[0]) - 10.0).abs() < 1e-6);
+    }
+}

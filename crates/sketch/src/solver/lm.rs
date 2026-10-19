@@ -136,6 +136,34 @@ pub(crate) fn solve(sys: &mut System, config: &SolverConfig) -> Outcome {
     outcome
 }
 
+/// Move the variables of violated rows whose gradient vanishes (a distance between two
+/// coincident points, the length of a zero-length line) by a tiny deterministic offset, so
+/// the iteration can leave the degenerate configuration. Returns whether anything moved.
+fn nudge(sys: &mut System, eqs: &[usize], f: &[f64], ev: &mut Evaluator) -> bool {
+    let mut grad = Vec::new();
+    let mut moved = false;
+    for (&e, fi) in eqs.iter().zip(f) {
+        if fi.abs() <= sys.tolerance {
+            continue;
+        }
+        grad.clear();
+        ev.gradient(&sys.equations[e], &sys.vars, &mut grad);
+        if grad.iter().any(|g| g.1 != 0.0) {
+            continue;
+        }
+        for s in &sys.equations[e].slots {
+            if let Slot::Var(v) = *s {
+                // Distinct, well-spread offsets per variable (golden-ratio sequence).
+                let h = ((f64::from(v) + 1.0) * 0.618_033_988_749_895).fract() - 0.5;
+                let h = h + 0.25f64.copysign(h);
+                sys.vars[v as usize] += 1e-6 * sys.extent * h;
+                moved = true;
+            }
+        }
+    }
+    moved
+}
+
 fn residuals(sys: &System, eqs: &[usize], ev: &mut Evaluator, f: &mut [f64]) {
     for (fi, &e) in f.iter_mut().zip(eqs) {
         *fi = ev.value(&sys.equations[e], &sys.vars);
@@ -209,9 +237,21 @@ fn solve_component(
     let mut lambda: f64 = 0.0;
     let mut iterations = 0;
     let mut stalled = false;
+    let mut nudged = false;
+    // Take the current `sys.vars` as the new accepted point.
+    macro_rules! restart {
+        () => {
+            for (k, &v) in vars.iter().enumerate() {
+                base[k] = sys.vars[v as usize];
+            }
+            residuals(sys, eqs, ev, &mut f);
+            err = norm_squared(&f);
+            lambda = 0.0;
+        };
+    }
 
     let converged = loop {
-        if max_abs(&f) <= config.tolerance {
+        if max_abs(&f) <= sys.tolerance {
             break true;
         }
         if iterations >= config.max_iterations {
@@ -241,7 +281,13 @@ fn solve_component(
         }
         let max_diag = ldl.max_diagonal();
         if max_diag <= 0.0 {
-            // All gradients vanish: nothing can reduce the residual.
+            // All gradients vanish: nothing can reduce the residual, unless the vanishing is
+            // an artefact of degenerate geometry.
+            if !nudged && nudge(sys, eqs, &f, ev) {
+                nudged = true;
+                restart!();
+                continue;
+            }
             stalled = true;
             break false;
         }
@@ -286,8 +332,13 @@ fn solve_component(
             sys.vars[v as usize] = base[k];
         }
         if !accepted {
+            if !nudged && nudge(sys, eqs, &f, ev) {
+                nudged = true;
+                restart!();
+                continue;
+            }
             stalled = true;
-            break max_abs(&f) <= config.tolerance;
+            break max_abs(&f) <= sys.tolerance;
         }
     };
 

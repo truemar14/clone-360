@@ -70,7 +70,12 @@ fn get(r: &Row, c: u32) -> f64 {
 }
 
 /// Analyse the Jacobian of `sys` at its current variable values.
-pub(crate) fn analyze(sys: &System) -> Rank {
+///
+/// With `step_limit`, a row also counts as dependent when satisfying its linearisation would
+/// take a step longer than the limit (its reduced residual over its pivot). That is how a
+/// failed solve stopped just short of a degenerate least-squares minimum looks: two distance
+/// circles that cannot meet, a triangle with an impossible side.
+pub(crate) fn analyze(sys: &System, step_limit: Option<f64>) -> Rank {
     let n = sys.var_count();
     let mut ev = Evaluator::new();
     let mut basis: Vec<Row> = Vec::new();
@@ -110,7 +115,7 @@ pub(crate) fn analyze(sys: &System) -> Rank {
             dependent.push((index, rhs));
             continue;
         };
-        if pv.abs() < DEPENDENT {
+        if pv.abs() < DEPENDENT || step_limit.is_some_and(|l| rhs.abs() > l * pv.abs()) {
             dependent.push((index, rhs));
             continue;
         }

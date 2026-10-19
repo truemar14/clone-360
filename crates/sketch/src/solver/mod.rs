@@ -238,8 +238,8 @@ impl Solver {
         let values = solved.raw_values();
         let sys = build::build(sketch, request, &self.config, build::Mode::Analyze(&values));
         let exhausted = sys.var_flags(&solved.raw_flags(&solved.exhausted));
-        let rank = rank::analyze(&sys);
-        let tolerance = self.config.tolerance.max(1e-9);
+        let rank = rank::analyze(&sys, (!success).then_some(1e3 * sys.extent));
+        let tolerance = sys.tolerance.max(1e-9);
 
         let mut dependent_holding = vec![0u32; sketch.constraint_capacity()];
         let mut violated: Vec<bool> = sys.rows.iter().map(|r| r.violated).collect();

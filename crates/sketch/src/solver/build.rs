@@ -88,6 +88,12 @@ pub(crate) struct System {
     /// Per variable: whether its component ran out of iterations, as opposed to converging
     /// or stopping at a point where no step reduced the residual (a least-squares minimum).
     pub exhausted: Vec<bool>,
+    /// Convergence tolerance on residuals: the configured one, or a few ulps of the largest
+    /// parameter if that is larger.
+    pub tolerance: f64,
+    /// Spread of the parameter values (at least 1): the sketch's size, for scale-relative
+    /// tests.
+    pub extent: f64,
 }
 
 impl System {
@@ -299,10 +305,21 @@ pub(crate) fn build(
         }
     }
 
+    // Far from the origin a coordinate's rounding error exceeds the absolute tolerance, so
+    // the tolerance grows to a few ulps of the largest parameter.
+    let magnitude = raw_values.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+    let tolerance = config.tolerance.max(16.0 * f64::EPSILON * magnitude);
+    let (lo, hi) = raw_values
+        .iter()
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &v| {
+            (lo.min(v), hi.max(v))
+        });
+    let extent = (hi - lo).max(1.0);
+
     let mut b = Builder {
         sketch,
         request,
-        fixed_tolerance: config.tolerance.max(1e-9),
+        fixed_tolerance: tolerance.max(1e-9),
         substitute: matches!(mode, Mode::Solve),
         dsu: Dsu {
             parent: (0..n_raw as u32).collect(),
@@ -325,6 +342,8 @@ pub(crate) fn build(
             inconsistent: Vec::new(),
             residuals: Vec::new(),
             exhausted: Vec::new(),
+            tolerance,
+            extent,
         },
         valid,
     };
