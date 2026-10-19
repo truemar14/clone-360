@@ -839,3 +839,82 @@ fn sketch_far_from_the_origin_solves() {
         assert!((len(&s, lines[0]) - 10.0).abs() < 1e-6);
     }
 }
+
+#[test]
+fn scale_tests_ignore_distance_from_origin_and_unrelated_geometry() {
+    for (offset, big_circle) in [(1e5, false), (0.0, true), (1e6, true)] {
+        let mut s = Sketch::default();
+        if big_circle {
+            s.add_circle(p(-5e6, 0.0), 1e6);
+        }
+        let a = s.add_point(p(offset, 0.0));
+        let b = s.add_point(p(offset + 3.0, 0.0));
+        s.set_fixed(a, true).unwrap();
+        s.set_fixed(b, true).unwrap();
+        let q = s.add_point(p(offset + 1.0, 1.0));
+        add(
+            &mut s,
+            Constraint::Distance {
+                a: q,
+                b: a,
+                value: 1.0.into(),
+            },
+        );
+        let newest = add(
+            &mut s,
+            Constraint::Distance {
+                a: q,
+                b,
+                value: 1.0.into(),
+            },
+        );
+        let r = solve(&mut s);
+        assert_eq!(
+            r.status,
+            SolveStatus::OverConstrained,
+            "{offset} {big_circle}: {r:?}"
+        );
+        assert_eq!(r.conflicting, vec![newest]);
+    }
+}
+
+#[test]
+fn unrelated_huge_values_keep_angles_precise() {
+    let mut s = Sketch::default();
+    s.add_circle(p(0.0, 0.0), 1e8);
+    let l1 = s.add_line_between(p(0.0, 0.0), p(3.0, 0.1));
+    let l2 = s.add_line_between(p(0.0, 1.0), p(2.0, 3.0));
+    add(
+        &mut s,
+        Constraint::Angle {
+            a: l1,
+            b: l2,
+            value: 0.7.into(),
+        },
+    );
+    assert_eq!(solve(&mut s).status, SolveStatus::Solved);
+    let ((a0, a1), (b0, b1)) = (line_vec(&s, l1), line_vec(&s, l2));
+    let (u, v) = (a1 - a0, b1 - b0);
+    let angle = (u.x * v.y - u.y * v.x).atan2(u.dot(&v));
+    assert!((angle - 0.7).abs() < 1e-9, "{angle}");
+}
+
+#[test]
+fn degenerate_drag_far_from_origin_stays_on_the_cursor() {
+    let mut s = Sketch::default();
+    let a = s.add_point(p(1e5, 0.0));
+    let b = s.add_point(p(1e5 + 5.0, 0.0));
+    add(
+        &mut s,
+        Constraint::Distance {
+            a,
+            b,
+            value: 5.0.into(),
+        },
+    );
+    let target = p(1e5 + 5.0, 0.0);
+    let r = Solver::default().solve(&mut s, &SolveRequest::drag(&[(a, target)]));
+    assert_eq!(r.status, SolveStatus::Solved, "{r:?}");
+    assert!((pt(&s, a) - target).norm() < 1e-4);
+    assert!(((pt(&s, b) - pt(&s, a)).norm() - 5.0).abs() < EPS);
+}

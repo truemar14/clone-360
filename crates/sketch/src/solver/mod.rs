@@ -238,8 +238,23 @@ impl Solver {
         let values = solved.raw_values();
         let sys = build::build(sketch, request, &self.config, build::Mode::Analyze(&values));
         let exhausted = sys.var_flags(&solved.raw_flags(&solved.exhausted));
-        let rank = rank::analyze(&sys, (!success).then_some(1e3 * sys.extent));
-        let tolerance = sys.tolerance.max(1e-9);
+        // A failed solve stops short of degenerate minima; a row whose linearisation needs a
+        // step of over 1000 times the size of its component counts as dependent.
+        let mut step_limits = vec![0.0; sys.equations.len()];
+        if !success {
+            for eqs in lm::components(&sys) {
+                let vars = eqs.iter().flat_map(|&e| &sys.equations[e].slots);
+                let extent = sys.extent(vars.filter_map(|s| match *s {
+                    build::Slot::Var(v) => Some(v),
+                    build::Slot::Const(_) => None,
+                }));
+                for e in eqs {
+                    step_limits[e] = 1e3 * extent;
+                }
+            }
+        }
+        let rank = rank::analyze(&sys, (!success).then_some(&step_limits[..]));
+        let tolerance = |eq: &build::Equation| eq.tolerance(sys.tolerance.max(1e-9), &sys.vars);
 
         let mut dependent_holding = vec![0u32; sketch.constraint_capacity()];
         let mut violated: Vec<bool> = sys.rows.iter().map(|r| r.violated).collect();
@@ -253,9 +268,9 @@ impl Solver {
                 build::Slot::Var(v) => !exhausted[*v as usize],
                 build::Slot::Const(_) => true,
             });
-            if !success && settled && contradiction.abs() > 100.0 * tolerance {
+            if !success && settled && contradiction.abs() > 100.0 * tolerance(eq) {
                 violated[cid.index()] = true;
-            } else if ev.value(eq, &sys.vars).abs() <= tolerance {
+            } else if ev.value(eq, &sys.vars).abs() <= tolerance(eq) {
                 dependent_holding[cid.index()] += 1;
             }
         }

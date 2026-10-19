@@ -72,8 +72,9 @@ impl Evaluator {
     }
 }
 
-/// Solve the system in place.
-pub(crate) fn solve(sys: &mut System, config: &SolverConfig) -> Outcome {
+/// Equation indices of each independent component: equations connected through shared
+/// variables.
+pub(crate) fn components(sys: &System) -> Vec<Vec<usize>> {
     let n = sys.var_count();
     // Union–find of variables over shared equations.
     let mut parent: Vec<u32> = (0..n as u32).collect();
@@ -118,7 +119,12 @@ pub(crate) fn solve(sys: &mut System, config: &SolverConfig) -> Outcome {
         }
         comps[comp_of_root[root] as usize].push(i);
     }
+    comps
+}
 
+/// Solve the system in place.
+pub(crate) fn solve(sys: &mut System, config: &SolverConfig) -> Outcome {
+    let comps = components(sys);
     let mut outcome = Outcome {
         iterations: 0,
         max_residual: 0.0,
@@ -139,29 +145,42 @@ pub(crate) fn solve(sys: &mut System, config: &SolverConfig) -> Outcome {
 /// Move the variables of violated rows whose gradient vanishes (a distance between two
 /// coincident points, the length of a zero-length line) by a tiny deterministic offset, so
 /// the iteration can leave the degenerate configuration. Returns whether anything moved.
-fn nudge(sys: &mut System, eqs: &[usize], f: &[f64], ev: &mut Evaluator) -> bool {
+fn nudge(sys: &mut System, eqs: &[usize], extent: f64, f: &[f64], ev: &mut Evaluator) -> bool {
     let mut grad = Vec::new();
     let mut moved = false;
     for (&e, fi) in eqs.iter().zip(f) {
-        if fi.abs() <= sys.tolerance {
+        let eq = &sys.equations[e];
+        if fi.abs() <= eq.tolerance(sys.tolerance, &sys.vars) {
             continue;
         }
         grad.clear();
-        ev.gradient(&sys.equations[e], &sys.vars, &mut grad);
+        ev.gradient(eq, &sys.vars, &mut grad);
         if grad.iter().any(|g| g.1 != 0.0) {
             continue;
         }
+        // Dragged points stay on the cursor unless nothing else can move.
+        let dragged = |v: u32| sys.weights[v as usize] < 1.0;
+        let all_dragged = grad.iter().all(|g| dragged(g.0));
         for s in &sys.equations[e].slots {
-            if let Slot::Var(v) = *s {
+            if let Slot::Var(v) = *s
+                && (all_dragged || !dragged(v))
+            {
                 // Distinct, well-spread offsets per variable (golden-ratio sequence).
                 let h = ((f64::from(v) + 1.0) * 0.618_033_988_749_895).fract() - 0.5;
                 let h = h + 0.25f64.copysign(h);
-                sys.vars[v as usize] += 1e-6 * sys.extent * h;
+                sys.vars[v as usize] += 1e-6 * extent * h;
                 moved = true;
             }
         }
     }
     moved
+}
+
+/// Whether every residual is within its equation's tolerance.
+fn within(sys: &System, eqs: &[usize], f: &[f64]) -> bool {
+    eqs.iter()
+        .zip(f)
+        .all(|(&e, fi)| fi.abs() <= sys.equations[e].tolerance(sys.tolerance, &sys.vars))
 }
 
 fn residuals(sys: &System, eqs: &[usize], ev: &mut Evaluator, f: &mut [f64]) {
@@ -225,6 +244,7 @@ fn solve_component(
     // The iterate lives in `sys.vars` (only this component's entries change); `base` holds
     // the accepted values so a rejected trial step can be undone.
     let mut base: Vec<f64> = vars.iter().map(|&v| sys.vars[v as usize]).collect();
+    let extent = sys.extent(vars.iter().copied());
     let mut f = vec![0.0; m];
     residuals(sys, eqs, ev, &mut f);
     let mut err = norm_squared(&f);
@@ -251,7 +271,7 @@ fn solve_component(
     }
 
     let converged = loop {
-        if max_abs(&f) <= sys.tolerance {
+        if within(sys, eqs, &f) {
             break true;
         }
         if iterations >= config.max_iterations {
@@ -283,7 +303,7 @@ fn solve_component(
         if max_diag <= 0.0 {
             // All gradients vanish: nothing can reduce the residual, unless the vanishing is
             // an artefact of degenerate geometry.
-            if !nudged && nudge(sys, eqs, &f, ev) {
+            if !nudged && nudge(sys, eqs, extent, &f, ev) {
                 nudged = true;
                 restart!();
                 continue;
@@ -332,13 +352,13 @@ fn solve_component(
             sys.vars[v as usize] = base[k];
         }
         if !accepted {
-            if !nudged && nudge(sys, eqs, &f, ev) {
+            if !nudged && nudge(sys, eqs, extent, &f, ev) {
                 nudged = true;
                 restart!();
                 continue;
             }
             stalled = true;
-            break max_abs(&f) <= sys.tolerance;
+            break within(sys, eqs, &f);
         }
     };
 

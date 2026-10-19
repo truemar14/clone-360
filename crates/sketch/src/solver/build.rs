@@ -35,6 +35,24 @@ pub(crate) struct Equation {
     pub slots: Vec<Slot>,
 }
 
+impl Equation {
+    /// The residual tolerance of this equation at `x`: `base`, or a few ulps of its largest
+    /// input when that is larger. Far from the origin a coordinate's rounding error exceeds
+    /// any fixed absolute tolerance.
+    pub fn tolerance(&self, base: f64, x: &[f64]) -> f64 {
+        let magnitude = self.slots.iter().fold(0.0f64, |m, s| match *s {
+            Slot::Var(v) => m.max(x[v as usize].abs()),
+            Slot::Const(c) => m.max(c.abs()),
+        });
+        base.max(ulps(magnitude))
+    }
+}
+
+/// A few ulps of `magnitude`: the rounding noise of arithmetic on values that large.
+pub(crate) fn ulps(magnitude: f64) -> f64 {
+    16.0 * f64::EPSILON * magnitude
+}
+
 /// How a system is built.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Mode<'a> {
@@ -88,12 +106,10 @@ pub(crate) struct System {
     /// Per variable: whether its component ran out of iterations, as opposed to converging
     /// or stopping at a point where no step reduced the residual (a least-squares minimum).
     pub exhausted: Vec<bool>,
-    /// Convergence tolerance on residuals: the configured one, or a few ulps of the largest
-    /// parameter if that is larger.
+    /// The configured residual tolerance (see [`Equation::tolerance`]).
     pub tolerance: f64,
-    /// Spread of the parameter values (at least 1): the sketch's size, for scale-relative
-    /// tests.
-    pub extent: f64,
+    /// Per variable: `Some(0)` / `Some(1)` when it is a point's x / y coordinate.
+    var_axis: Vec<Option<u8>>,
 }
 
 impl System {
@@ -116,6 +132,27 @@ impl System {
                 None => self.class_value[class as usize],
             })
             .collect()
+    }
+
+    /// Bounding-box diagonal (at least 1) of the point coordinates among `vars`: the size of
+    /// that part of the sketch, for scale-relative tests. Independent of how far it is from
+    /// the origin or how large unrelated geometry is.
+    pub fn extent(&self, vars: impl IntoIterator<Item = u32>) -> f64 {
+        let mut b = [
+            f64::INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NEG_INFINITY,
+        ];
+        for v in vars {
+            if let Some(axis) = self.var_axis[v as usize] {
+                let (axis, x) = (axis as usize, self.vars[v as usize]);
+                b[axis] = b[axis].min(x);
+                b[axis + 2] = b[axis + 2].max(x);
+            }
+        }
+        let w = |lo: f64, hi: f64| if hi >= lo { hi - lo } else { 0.0 };
+        w(b[0], b[2]).hypot(w(b[1], b[3])).max(1.0)
     }
 
     /// Per raw parameter: the flag of its variable (`false` for fixed parameters).
@@ -305,21 +342,10 @@ pub(crate) fn build(
         }
     }
 
-    // Far from the origin a coordinate's rounding error exceeds the absolute tolerance, so
-    // the tolerance grows to a few ulps of the largest parameter.
-    let magnitude = raw_values.iter().fold(0.0f64, |m, v| m.max(v.abs()));
-    let tolerance = config.tolerance.max(16.0 * f64::EPSILON * magnitude);
-    let (lo, hi) = raw_values
-        .iter()
-        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &v| {
-            (lo.min(v), hi.max(v))
-        });
-    let extent = (hi - lo).max(1.0);
-
     let mut b = Builder {
         sketch,
         request,
-        fixed_tolerance: tolerance.max(1e-9),
+        fixed_tolerance: config.tolerance.max(1e-9),
         substitute: matches!(mode, Mode::Solve),
         dsu: Dsu {
             parent: (0..n_raw as u32).collect(),
@@ -342,8 +368,8 @@ pub(crate) fn build(
             inconsistent: Vec::new(),
             residuals: Vec::new(),
             exhausted: Vec::new(),
-            tolerance,
-            extent,
+            tolerance: config.tolerance,
+            var_axis: Vec::new(),
         },
         valid,
     };
@@ -373,6 +399,8 @@ pub(crate) fn build(
     // (sum, count, dragged sum, dragged count, fixed value)
     let mut sums: Vec<(f64, u32, f64, u32, Option<f64>)> = Vec::new();
     let mut raw_class = vec![0u32; n_raw];
+    // Per class: its first raw parameter.
+    let mut representative: Vec<u32> = Vec::new();
     for r in 0..n_raw {
         let root = if b.substitute {
             b.dsu.find(r as u32) as usize
@@ -381,6 +409,7 @@ pub(crate) fn build(
         };
         if class_of_root[root] == u32::MAX {
             class_of_root[root] = sums.len() as u32;
+            representative.push(r as u32);
             let fixed_value = if b.substitute {
                 b.dsu.fixed[root]
             } else {
@@ -398,7 +427,7 @@ pub(crate) fn build(
             s.3 += 1;
         }
     }
-    for &(sum, count, dsum, dcount, fixed_value) in &sums {
+    for (c, &(sum, count, dsum, dcount, fixed_value)) in sums.iter().enumerate() {
         let value = match fixed_value {
             Some(v) => v,
             None if dcount > 0 => dsum / f64::from(dcount),
@@ -410,6 +439,9 @@ pub(crate) fn build(
         } else {
             b.sys.class_var.push(Some(b.sys.vars.len() as u32));
             b.sys.vars.push(value);
+            let (owner, which) = b.sys.raw_owner[representative[c] as usize];
+            let is_point = sketch.entity(owner).is_some_and(|e| e.kind.is_point());
+            b.sys.var_axis.push(is_point.then_some(which));
             b.sys
                 .weights
                 .push(if dcount > 0 { config.drag_weight } else { 1.0 });
@@ -475,7 +507,7 @@ impl Builder<'_> {
         }
         let (fa, fb) = (self.dsu.fixed[ra as usize], self.dsu.fixed[rb as usize]);
         if let (Some(x), Some(y)) = (fa, fb)
-            && (x - y).abs() > self.fixed_tolerance
+            && (x - y).abs() > self.fixed_tolerance.max(ulps(x.abs().max(y.abs())))
         {
             // Left unmerged so the solve can proceed; the analysis build reports it.
             self.sys.rows[cid.index()].violated = true;
@@ -570,7 +602,11 @@ impl Builder<'_> {
         }
         if slots.iter().all(|s| matches!(s, Slot::Const(_))) {
             // Nothing can move: the equation either already holds or contradicts fixed geometry.
-            let holds = self.eval(&kind, raws).abs() <= self.fixed_tolerance;
+            let magnitude = slots.iter().fold(0.0f64, |m, s| match s {
+                Slot::Const(c) => m.max(c.abs()),
+                Slot::Var(_) => m,
+            });
+            let holds = self.eval(&kind, raws).abs() <= self.fixed_tolerance.max(ulps(magnitude));
             if let Some(cid) = constraint {
                 let rows = &mut self.sys.rows[cid.index()];
                 if holds {

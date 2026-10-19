@@ -51,8 +51,8 @@ FreeCAD PlaneGCS's subsystem decomposition and Levenberg–Marquardt damping.
    Sketches are nearly always under-constrained, and the minimum-norm step moves geometry as
    little as possible, so unconstrained entities stay where the user drew them. `λ` follows
    Levenberg–Marquardt (shrink on success, grow on failure); it also keeps the step defined
-   when equations are redundant. Convergence is `max |f| ≤ 1e-10`, or a few ulps of the
-   largest coordinate for sketches far from the origin. If the iteration stalls because a
+   when equations are redundant. Convergence is `|f| ≤ 1e-10` per equation, or a few ulps of
+   the equation's largest input when that is larger (sketches far from the origin). If the iteration stalls because a
    violated row's gradient vanishes on degenerate geometry (a distance between coincident
    points, the length of a zero-length line), its variables are nudged by a tiny
    deterministic offset once and the iteration continues.
@@ -72,7 +72,9 @@ FreeCAD PlaneGCS's subsystem decomposition and Levenberg–Marquardt damping.
    have no common solution, which is what a least-squares minimum with nonzero residual
    looks like. Because a stall at a degenerate minimum (two distance circles that cannot
    meet) stops just short of exact dependence, a failed solve also treats a row as dependent
-   when satisfying it would take a step over 1000 sketch sizes. Components that ran out of iterations prove nothing and blame nobody; the
+   when satisfying it would take a step over 1000 times the size of its component. A row
+   whose gradient vanishes outright (a distance between points other constraints force
+   together) is reported itself, even if those constraints are newer. Components that ran out of iterations prove nothing and blame nobody; the
    report says `Failed`. `dof = variables − rank`. A variable is determined when its unit
    vector lies in the row space (its pivot row has no free-column entries); entities with an
    undetermined parameter are listed in `under_constrained` (Fusion's blue vs black geometry).
