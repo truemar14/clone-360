@@ -4,6 +4,7 @@ mod build;
 mod lm;
 mod rank;
 pub(crate) mod residual;
+mod sparse;
 
 use c360_core_math::Point2;
 

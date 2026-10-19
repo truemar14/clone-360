@@ -10,10 +10,9 @@
 //! The system is split into independent components (variables connected through
 //! equations) first, and each is solved on its own.
 
-use c360_core_math::nalgebra::{DMatrix, DVector};
-
 use super::SolverConfig;
 use super::build::{Equation, Slot, System};
+use super::sparse::SparseLdl;
 use crate::dual::Dual;
 
 /// Result of the iteration.
@@ -135,13 +134,13 @@ pub(crate) fn solve(sys: &mut System, config: &SolverConfig) -> Outcome {
     outcome
 }
 
-fn residuals(sys: &System, eqs: &[usize], x: &[f64], ev: &mut Evaluator, f: &mut DVector<f64>) {
-    for (i, &e) in eqs.iter().enumerate() {
-        f[i] = ev.value(&sys.equations[e], x);
+fn residuals(sys: &System, eqs: &[usize], x: &[f64], ev: &mut Evaluator, f: &mut [f64]) {
+    for (fi, &e) in f.iter_mut().zip(eqs) {
+        *fi = ev.value(&sys.equations[e], x);
     }
 }
 
-fn max_abs(f: &DVector<f64>) -> f64 {
+fn max_abs(f: &[f64]) -> f64 {
     f.iter().fold(0.0, |m, v| {
         if v.is_nan() {
             f64::INFINITY
@@ -151,6 +150,10 @@ fn max_abs(f: &DVector<f64>) -> f64 {
     })
 }
 
+fn norm_squared(f: &[f64]) -> f64 {
+    f.iter().map(|v| v * v).sum()
+}
+
 fn solve_component(
     sys: &mut System,
     eqs: &[usize],
@@ -158,15 +161,48 @@ fn solve_component(
     ev: &mut Evaluator,
 ) -> Outcome {
     let m = eqs.len();
-    let mut x = sys.vars.clone();
-    let mut f = DVector::zeros(m);
-    residuals(sys, eqs, &x, ev, &mut f);
-    let mut err = f.norm_squared();
+    // Local numbering of the component's variables, and which rows use each.
+    let mut vars: Vec<u32> = eqs
+        .iter()
+        .flat_map(|&e| sys.equations[e].slots.iter())
+        .filter_map(|s| match *s {
+            Slot::Var(v) => Some(v),
+            Slot::Const(_) => None,
+        })
+        .collect();
+    vars.sort_unstable();
+    vars.dedup();
+    let local = |v: u32| vars.binary_search(&v).expect("variable of this component");
+    let mut var_rows: Vec<Vec<usize>> = vec![Vec::new(); vars.len()];
+    for (i, &e) in eqs.iter().enumerate() {
+        for s in &sys.equations[e].slots {
+            if let Slot::Var(v) = *s {
+                let rows = &mut var_rows[local(v)];
+                if rows.last() != Some(&i) {
+                    rows.push(i);
+                }
+            }
+        }
+    }
+    let mut ldl = SparseLdl::new(
+        m,
+        var_rows.iter().flat_map(|rows| {
+            rows.iter()
+                .flat_map(move |&i| rows.iter().map(move |&j| (i, j)))
+        }),
+    );
 
-    let mut rows: Vec<Vec<(u32, f64)>> = vec![Vec::new(); m];
-    let mut a = DMatrix::<f64>::zeros(m, m);
+    let mut x = sys.vars.clone();
+    let mut f = vec![0.0; m];
+    residuals(sys, eqs, &x, ev, &mut f);
+    let mut err = norm_squared(&f);
+
+    let mut grad: Vec<(u32, f64)> = Vec::new();
+    // Per local variable: (row, ∂f_row/∂var) for the current Jacobian.
+    let mut cols: Vec<Vec<(usize, f64)>> = vec![Vec::new(); vars.len()];
     let mut x_new = x.clone();
-    let mut f_new = DVector::zeros(m);
+    let mut f_new = vec![0.0; m];
+    let mut y = vec![0.0; m];
     let mut lambda: f64 = 0.0;
     let mut iterations = 0;
 
@@ -179,28 +215,27 @@ fn solve_component(
         }
         iterations += 1;
 
-        // Jacobian rows, then A = J W Jᵀ, accumulated column by column of J.
-        let mut cols: std::collections::HashMap<u32, Vec<(usize, f64)>> =
-            std::collections::HashMap::new();
+        // Jacobian by columns, then A = J W Jᵀ.
+        for c in &mut cols {
+            c.clear();
+        }
         for (i, &e) in eqs.iter().enumerate() {
-            rows[i].clear();
-            ev.gradient(&sys.equations[e], &x, &mut rows[i]);
-            for &(v, d) in &rows[i] {
-                if d != 0.0 {
-                    cols.entry(v).or_default().push((i, d));
+            grad.clear();
+            ev.gradient(&sys.equations[e], &x, &mut grad);
+            for &(v, d) in &grad {
+                cols[local(v)].push((i, d));
+            }
+        }
+        ldl.clear();
+        for (k, col) in cols.iter().enumerate() {
+            let w = sys.weights[vars[k] as usize];
+            for (a, &(i, di)) in col.iter().enumerate() {
+                for &(j, dj) in &col[..=a] {
+                    ldl.add(i, j, di * w * dj);
                 }
             }
         }
-        a.fill(0.0);
-        for (&v, col) in &cols {
-            let w = sys.weights[v as usize];
-            for &(i, di) in col {
-                for &(j, dj) in col {
-                    a[(i, j)] += di * w * dj;
-                }
-            }
-        }
-        let max_diag = (0..m).map(|i| a[(i, i)]).fold(0.0, f64::max);
+        let max_diag = ldl.max_diagonal();
         if max_diag <= 0.0 {
             break false; // all gradients vanish: nothing can reduce the residual
         }
@@ -208,25 +243,25 @@ fn solve_component(
         lambda = lambda.max(lambda_min);
 
         let accepted = loop {
-            let mut damped = a.clone();
-            for i in 0..m {
-                damped[(i, i)] += lambda;
-            }
-            let Some(chol) = damped.cholesky() else {
+            if !ldl.factor(lambda) {
                 lambda *= 10.0;
                 if lambda > 1e10 * max_diag {
                     break false;
                 }
                 continue;
-            };
-            let y = chol.solve(&(-&f));
+            }
+            for (yi, fi) in y.iter_mut().zip(&f) {
+                *yi = -fi;
+            }
+            ldl.solve(&mut y);
             x_new.copy_from_slice(&x);
-            for (&v, col) in &cols {
+            for (k, col) in cols.iter().enumerate() {
+                let v = vars[k] as usize;
                 let step: f64 = col.iter().map(|&(i, d)| d * y[i]).sum();
-                x_new[v as usize] += sys.weights[v as usize] * step;
+                x_new[v] += sys.weights[v] * step;
             }
             residuals(sys, eqs, &x_new, ev, &mut f_new);
-            let err_new = f_new.norm_squared();
+            let err_new = norm_squared(&f_new);
             if err_new.is_finite() && err_new < err {
                 std::mem::swap(&mut x, &mut x_new);
                 std::mem::swap(&mut f, &mut f_new);
@@ -244,13 +279,8 @@ fn solve_component(
         }
     };
 
-    // Only this component's variables changed; copy them back.
-    for &e in eqs {
-        for s in &sys.equations[e].slots {
-            if let Slot::Var(v) = *s {
-                sys.vars[v as usize] = x[v as usize];
-            }
-        }
+    for &v in &vars {
+        sys.vars[v as usize] = x[v as usize];
     }
     Outcome {
         iterations,
