@@ -1,0 +1,2035 @@
+//! Every command in the Design workspace, laid out like Fusion 360's toolbar.
+//!
+//! Order matters: within a tab and group, commands appear in the toolbar and drop-down
+//! menus in table order.
+
+use super::{Action, Behavior, CommandSpec, InputKind, InputSpec, RibbonTab};
+use crate::design::FeatureKind;
+use crate::icons as i;
+use crate::selection::EntityKind as K;
+use crate::selection::SelectionFilter;
+use crate::units::Dimension;
+
+use RibbonTab::{Mesh, Plastic, SheetMetal, Sketch, Solid, Surface, Utilities};
+
+const SOLID: &[RibbonTab] = &[Solid];
+const SOLID_SURFACE: &[RibbonTab] = &[Solid, Surface];
+const SURFACE: &[RibbonTab] = &[Surface];
+const MESH: &[RibbonTab] = &[Mesh];
+const SHEET: &[RibbonTab] = &[SheetMetal];
+const PLASTIC: &[RibbonTab] = &[Plastic];
+const UTIL: &[RibbonTab] = &[Utilities];
+const SKETCH: &[RibbonTab] = &[Sketch];
+/// Groups Fusion repeats on every modeling tab.
+const SHARED: &[RibbonTab] = &[Solid, Surface, Mesh, SheetMetal, Plastic];
+
+const fn sel(label: &'static str, kinds: &[K], min: usize, max: Option<usize>) -> InputSpec {
+    InputSpec {
+        label,
+        kind: InputKind::Selection {
+            filter: SelectionFilter::of(kinds),
+            min,
+            max,
+        },
+    }
+}
+
+const fn one(label: &'static str, kinds: &[K]) -> InputSpec {
+    sel(label, kinds, 1, Some(1))
+}
+
+const fn many(label: &'static str, kinds: &[K]) -> InputSpec {
+    sel(label, kinds, 1, None)
+}
+
+const fn len(label: &'static str, default: &'static str) -> InputSpec {
+    InputSpec {
+        label,
+        kind: InputKind::Value {
+            dimension: Dimension::Length,
+            default,
+        },
+    }
+}
+
+const fn ang(label: &'static str, default: &'static str) -> InputSpec {
+    InputSpec {
+        label,
+        kind: InputKind::Value {
+            dimension: Dimension::Angle,
+            default,
+        },
+    }
+}
+
+const fn num(label: &'static str, default: &'static str) -> InputSpec {
+    InputSpec {
+        label,
+        kind: InputKind::Value {
+            dimension: Dimension::Scalar,
+            default,
+        },
+    }
+}
+
+const fn choice(
+    label: &'static str,
+    options: &'static [&'static str],
+    default: usize,
+) -> InputSpec {
+    InputSpec {
+        label,
+        kind: InputKind::Choice { options, default },
+    }
+}
+
+const fn toggle(label: &'static str, default: bool) -> InputSpec {
+    InputSpec {
+        label,
+        kind: InputKind::Toggle { default },
+    }
+}
+
+const fn text(label: &'static str, default: &'static str) -> InputSpec {
+    InputSpec {
+        label,
+        kind: InputKind::Text { default },
+    }
+}
+
+const PROFILE: &[K] = &[K::SketchProfile, K::Sketch, K::Face];
+const PLANE: &[K] = &[K::Construction, K::Face];
+const AXIS: &[K] = &[K::Edge, K::Construction, K::SketchEntity];
+const POINT: &[K] = &[K::Vertex, K::Construction, K::SketchEntity];
+const OBJECTS: &[K] = &[K::Body, K::Component, K::Face];
+const SKETCH_GEOM: &[K] = &[K::SketchEntity, K::Vertex];
+const OPERATION: InputSpec = choice(
+    "Operation",
+    &["Join", "Cut", "Intersect", "New Body", "New Component"],
+    3,
+);
+const DIRECTION: InputSpec = choice("Direction", &["One Side", "Two Sides", "Symmetric"], 0);
+
+struct Builder(CommandSpec);
+
+impl Builder {
+    const fn promoted(self) -> Self {
+        Self(CommandSpec {
+            promoted: true,
+            ..self.0
+        })
+    }
+
+    const fn tip(self, tooltip: &'static str) -> Self {
+        Self(CommandSpec { tooltip, ..self.0 })
+    }
+}
+
+const fn spec(
+    id: &'static str,
+    name: &'static str,
+    icon: &'static str,
+    tabs: &'static [RibbonTab],
+    group: &'static str,
+    behavior: Behavior,
+) -> Builder {
+    Builder(CommandSpec {
+        id,
+        name,
+        icon,
+        tooltip: "",
+        tabs,
+        group,
+        promoted: false,
+        behavior,
+    })
+}
+
+const fn feature(kind: FeatureKind, inputs: &'static [InputSpec]) -> Behavior {
+    Behavior::Dialog {
+        feature: Some(kind),
+        inputs,
+    }
+}
+
+const fn inspect(inputs: &'static [InputSpec]) -> Behavior {
+    Behavior::Dialog {
+        feature: None,
+        inputs,
+    }
+}
+
+const fn action(a: Action) -> Behavior {
+    Behavior::Action(a)
+}
+
+const fn sketch(inputs: &'static [InputSpec]) -> Behavior {
+    Behavior::Sketch { inputs }
+}
+
+use FeatureKind as F;
+
+const COMMANDS: &[Builder] = &[
+    // ---------------------------------------------------------------- SOLID › CREATE
+    spec(
+        "new_component",
+        "New Component",
+        i::PACKAGE,
+        SOLID,
+        "CREATE",
+        feature(
+            F::Component,
+            &[
+                choice("Type", &["Standard", "Sheet Metal"], 0),
+                text("Name", "Component"),
+                toggle("Activate", true),
+            ],
+        ),
+    )
+    .promoted()
+    .tip("Creates a new empty component in the active design."),
+    spec(
+        "create_sketch",
+        "Create Sketch",
+        i::PENCIL_RULER,
+        SOLID_SURFACE,
+        "CREATE",
+        feature(F::Sketch, &[one("Plane", PLANE)]),
+    )
+    .promoted()
+    .tip("Creates a new sketch on a plane or planar face."),
+    spec(
+        "extrude",
+        "Extrude",
+        i::ARROW_FAT_UP,
+        SOLID_SURFACE,
+        "CREATE",
+        feature(
+            F::Extrude,
+            &[
+                many("Profile", PROFILE),
+                choice("Start", &["Profile Plane", "Offset", "Object"], 0),
+                DIRECTION,
+                choice("Extent Type", &["Distance", "To Object", "All"], 0),
+                len("Distance", "10 mm"),
+                ang("Taper Angle", "0 deg"),
+                OPERATION,
+            ],
+        ),
+    )
+    .promoted()
+    .tip("Adds depth to a profile or planar face."),
+    spec(
+        "revolve",
+        "Revolve",
+        i::ARROW_ARC_RIGHT,
+        SOLID_SURFACE,
+        "CREATE",
+        feature(
+            F::Revolve,
+            &[
+                many("Profile", PROFILE),
+                one("Axis", AXIS),
+                choice("Type", &["Angle", "To", "Full"], 0),
+                ang("Angle", "360 deg"),
+                DIRECTION,
+                OPERATION,
+            ],
+        ),
+    )
+    .promoted()
+    .tip("Revolves a profile around an axis."),
+    spec(
+        "sweep",
+        "Sweep",
+        i::PATH,
+        SOLID_SURFACE,
+        "CREATE",
+        feature(
+            F::Sweep,
+            &[
+                many("Profile", PROFILE),
+                many("Path", &[K::SketchEntity, K::Edge]),
+                choice("Orientation", &["Perpendicular", "Parallel"], 0),
+                OPERATION,
+            ],
+        ),
+    ),
+    spec(
+        "loft",
+        "Loft",
+        i::STACK,
+        SOLID_SURFACE,
+        "CREATE",
+        feature(
+            F::Loft,
+            &[
+                sel("Profiles", PROFILE, 2, None),
+                sel("Rails", &[K::SketchEntity, K::Edge], 0, None),
+                toggle("Closed", false),
+                OPERATION,
+            ],
+        ),
+    ),
+    spec(
+        "rib",
+        "Rib",
+        i::LINE_SEGMENTS,
+        SOLID,
+        "CREATE",
+        feature(
+            F::Other,
+            &[
+                one("Curve", &[K::SketchEntity]),
+                len("Thickness", "2 mm"),
+                len("Depth", "10 mm"),
+            ],
+        ),
+    ),
+    spec(
+        "hole",
+        "Hole",
+        i::CIRCLE_DASHED,
+        SOLID,
+        "CREATE",
+        feature(
+            F::Hole,
+            &[
+                choice(
+                    "Placement",
+                    &["Single Hole", "Multiple Holes", "From Sketch"],
+                    0,
+                ),
+                one("Face", &[K::Face, K::Construction]),
+                choice("Hole Type", &["Simple", "Counterbore", "Countersink"], 0),
+                choice(
+                    "Hole Tap Type",
+                    &["Simple", "Clearance", "Tapped", "Taper Tapped"],
+                    0,
+                ),
+                len("Diameter", "6.5 mm"),
+                len("Depth", "10 mm"),
+                ang("Drill Point", "118 deg"),
+            ],
+        ),
+    )
+    .promoted()
+    .tip("Creates simple, counterbore or countersink holes."),
+    spec(
+        "thread",
+        "Thread",
+        i::SPIRAL,
+        SOLID,
+        "CREATE",
+        feature(
+            F::Other,
+            &[
+                many("Faces", &[K::Face]),
+                toggle("Modeled", false),
+                choice(
+                    "Thread Type",
+                    &["ISO Metric profile", "ANSI Unified Screw Threads"],
+                    0,
+                ),
+                choice("Size", &["M6x1", "M8x1.25", "M10x1.5", "M12x1.75"], 0),
+                toggle("Full Length", true),
+            ],
+        ),
+    ),
+    spec(
+        "box",
+        "Box",
+        i::CUBE,
+        SOLID_SURFACE,
+        "CREATE",
+        feature(
+            F::Primitive,
+            &[
+                one("Plane", PLANE),
+                len("Length", "20 mm"),
+                len("Width", "20 mm"),
+                len("Height", "20 mm"),
+                OPERATION,
+            ],
+        ),
+    ),
+    spec(
+        "cylinder",
+        "Cylinder",
+        i::CYLINDER,
+        SOLID_SURFACE,
+        "CREATE",
+        feature(
+            F::Primitive,
+            &[
+                one("Plane", PLANE),
+                len("Diameter", "20 mm"),
+                len("Height", "20 mm"),
+                OPERATION,
+            ],
+        ),
+    ),
+    spec(
+        "sphere",
+        "Sphere",
+        i::GLOBE_SIMPLE,
+        SOLID_SURFACE,
+        "CREATE",
+        feature(
+            F::Primitive,
+            &[one("Plane", PLANE), len("Diameter", "20 mm"), OPERATION],
+        ),
+    ),
+    spec(
+        "torus",
+        "Torus",
+        i::CIRCLE_HALF,
+        SOLID_SURFACE,
+        "CREATE",
+        feature(
+            F::Primitive,
+            &[
+                one("Plane", PLANE),
+                len("Inner Diameter", "20 mm"),
+                len("Torus Diameter", "5 mm"),
+                OPERATION,
+            ],
+        ),
+    ),
+    spec(
+        "coil",
+        "Coil",
+        i::SPIRAL,
+        SOLID,
+        "CREATE",
+        feature(
+            F::Primitive,
+            &[
+                one("Plane", PLANE),
+                len("Diameter", "20 mm"),
+                num("Revolutions", "5"),
+                len("Height", "20 mm"),
+                choice(
+                    "Section",
+                    &[
+                        "Circular",
+                        "Square",
+                        "Triangular (External)",
+                        "Triangular (Internal)",
+                    ],
+                    0,
+                ),
+                len("Section Size", "2 mm"),
+                OPERATION,
+            ],
+        ),
+    ),
+    spec(
+        "pipe",
+        "Pipe",
+        i::PATH,
+        SOLID,
+        "CREATE",
+        feature(
+            F::Sweep,
+            &[
+                many("Path", &[K::SketchEntity, K::Edge]),
+                choice("Section", &["Circular", "Square", "Triangular"], 0),
+                len("Section Size", "5 mm"),
+                toggle("Hollow", false),
+                OPERATION,
+            ],
+        ),
+    ),
+    spec(
+        "rectangular_pattern",
+        "Rectangular Pattern",
+        i::DOTS_NINE,
+        SOLID_SURFACE,
+        "CREATE",
+        feature(
+            F::Pattern,
+            &[
+                many("Objects", OBJECTS),
+                many("Directions", &[K::Edge, K::Construction]),
+                choice("Distance Type", &["Extent", "Spacing"], 0),
+                num("Quantity", "2"),
+                len("Distance", "20 mm"),
+            ],
+        ),
+    ),
+    spec(
+        "circular_pattern",
+        "Circular Pattern",
+        i::DOTS_NINE,
+        SOLID_SURFACE,
+        "CREATE",
+        feature(
+            F::Pattern,
+            &[
+                many("Objects", OBJECTS),
+                one("Axis", AXIS),
+                num("Quantity", "6"),
+                ang("Total Angle", "360 deg"),
+            ],
+        ),
+    ),
+    spec(
+        "mirror",
+        "Mirror",
+        i::FLIP_HORIZONTAL,
+        SOLID_SURFACE,
+        "CREATE",
+        feature(
+            F::Mirror,
+            &[
+                choice(
+                    "Pattern Type",
+                    &["Faces", "Bodies", "Features", "Components"],
+                    1,
+                ),
+                many("Objects", OBJECTS),
+                one("Mirror Plane", PLANE),
+            ],
+        ),
+    ),
+    spec(
+        "thicken",
+        "Thicken",
+        i::STACK,
+        SOLID_SURFACE,
+        "CREATE",
+        feature(
+            F::Other,
+            &[
+                many("Faces", &[K::Face, K::Body]),
+                len("Thickness", "1 mm"),
+                choice("Direction", &["Side 1", "Side 2", "Symmetric"], 0),
+                OPERATION,
+            ],
+        ),
+    ),
+    // ---------------------------------------------------------------- SOLID › MODIFY
+    spec(
+        "press_pull",
+        "Press Pull",
+        i::ARROWS_OUT_LINE_VERTICAL,
+        SOLID_SURFACE,
+        "MODIFY",
+        feature(
+            F::Other,
+            &[
+                many("Faces/Edges", &[K::Face, K::Edge]),
+                len("Distance", "1 mm"),
+            ],
+        ),
+    )
+    .promoted()
+    .tip("Offsets faces or fillets edges, depending on what is selected."),
+    spec(
+        "fillet",
+        "Fillet",
+        i::SQUARE_HALF,
+        SOLID_SURFACE,
+        "MODIFY",
+        feature(
+            F::Fillet,
+            &[
+                many("Edges", &[K::Edge, K::Face]),
+                choice("Radius Type", &["Constant", "Chord Length", "Variable"], 0),
+                len("Radius", "2 mm"),
+                toggle("Tangent Chain", true),
+                choice("Corner Type", &["Rolling Ball", "Setback"], 0),
+            ],
+        ),
+    )
+    .promoted()
+    .tip("Rounds sharp edges."),
+    spec(
+        "chamfer",
+        "Chamfer",
+        i::TRIANGLE,
+        SOLID_SURFACE,
+        "MODIFY",
+        feature(
+            F::Chamfer,
+            &[
+                many("Edges", &[K::Edge, K::Face]),
+                choice(
+                    "Chamfer Type",
+                    &["Equal Distance", "Two Distances", "Distance and Angle"],
+                    0,
+                ),
+                len("Distance", "1 mm"),
+                toggle("Tangent Chain", true),
+            ],
+        ),
+    )
+    .promoted()
+    .tip("Bevels sharp edges."),
+    spec(
+        "shell",
+        "Shell",
+        i::SELECTION_FOREGROUND,
+        SOLID,
+        "MODIFY",
+        feature(
+            F::Shell,
+            &[
+                many("Faces/Body", &[K::Face, K::Body]),
+                len("Inside Thickness", "2 mm"),
+                choice("Direction", &["Inside", "Outside", "Both"], 0),
+            ],
+        ),
+    )
+    .promoted()
+    .tip("Hollows a body, optionally removing faces."),
+    spec(
+        "draft",
+        "Draft",
+        i::ANGLE,
+        SOLID,
+        "MODIFY",
+        feature(
+            F::Other,
+            &[
+                one("Pull Direction", PLANE),
+                many("Faces", &[K::Face]),
+                ang("Angle", "1 deg"),
+            ],
+        ),
+    ),
+    spec(
+        "scale",
+        "Scale",
+        i::RESIZE,
+        SOLID_SURFACE,
+        "MODIFY",
+        feature(
+            F::Other,
+            &[
+                many("Entities", &[K::Body, K::Component, K::Sketch]),
+                one("Point", POINT),
+                choice("Scale Type", &["Uniform", "Non Uniform"], 0),
+                num("Scale Factor", "1"),
+            ],
+        ),
+    ),
+    spec(
+        "combine",
+        "Combine",
+        i::UNITE,
+        SOLID,
+        "MODIFY",
+        feature(
+            F::Combine,
+            &[
+                one("Target Body", &[K::Body]),
+                many("Tool Bodies", &[K::Body]),
+                choice("Operation", &["Join", "Cut", "Intersect"], 0),
+                toggle("New Component", false),
+                toggle("Keep Tools", false),
+            ],
+        ),
+    )
+    .promoted()
+    .tip("Joins, cuts or intersects bodies."),
+    spec(
+        "offset_face",
+        "Offset Face",
+        i::ARROWS_OUT_LINE_VERTICAL,
+        SOLID,
+        "MODIFY",
+        feature(
+            F::Other,
+            &[many("Faces", &[K::Face]), len("Distance", "1 mm")],
+        ),
+    ),
+    spec(
+        "replace_face",
+        "Replace Face",
+        i::SQUARE_SPLIT_HORIZONTAL,
+        SOLID,
+        "MODIFY",
+        feature(
+            F::Other,
+            &[
+                many("Source Faces", &[K::Face]),
+                one("Target Face", &[K::Face, K::Construction]),
+            ],
+        ),
+    ),
+    spec(
+        "split_face",
+        "Split Face",
+        i::SCISSORS,
+        SOLID_SURFACE,
+        "MODIFY",
+        feature(
+            F::Other,
+            &[
+                many("Faces to Split", &[K::Face]),
+                one(
+                    "Splitting Tool",
+                    &[K::Construction, K::Face, K::Body, K::SketchEntity],
+                ),
+            ],
+        ),
+    ),
+    spec(
+        "split_body",
+        "Split Body",
+        i::SCISSORS,
+        SOLID_SURFACE,
+        "MODIFY",
+        feature(
+            F::Other,
+            &[
+                one("Body to Split", &[K::Body]),
+                one("Splitting Tool", &[K::Construction, K::Face, K::Body]),
+                toggle("Extend Splitting Tool", true),
+            ],
+        ),
+    ),
+    spec(
+        "move_copy",
+        "Move/Copy",
+        i::ARROWS_OUT_CARDINAL,
+        SOLID_SURFACE,
+        "MODIFY",
+        feature(
+            F::Move,
+            &[
+                choice(
+                    "Move Object",
+                    &["Bodies", "Components", "Faces", "Sketch Objects"],
+                    0,
+                ),
+                many(
+                    "Objects",
+                    &[K::Body, K::Component, K::Face, K::SketchEntity],
+                ),
+                choice(
+                    "Move Type",
+                    &[
+                        "Free Move",
+                        "Translate",
+                        "Rotate",
+                        "Point to Point",
+                        "Point to Position",
+                    ],
+                    1,
+                ),
+                len("X Distance", "0 mm"),
+                len("Y Distance", "0 mm"),
+                len("Z Distance", "0 mm"),
+                toggle("Create Copy", false),
+            ],
+        ),
+    )
+    .tip("Moves or copies bodies, components, faces or sketch objects."),
+    spec(
+        "align",
+        "Align",
+        i::ALIGN_LEFT,
+        SOLID,
+        "MODIFY",
+        feature(
+            F::Move,
+            &[
+                one("From", &[K::Face, K::Edge, K::Vertex]),
+                one("To", &[K::Face, K::Edge, K::Vertex, K::Construction]),
+                toggle("Flip", false),
+            ],
+        ),
+    ),
+    spec(
+        "delete",
+        "Delete",
+        i::TRASH,
+        SOLID_SURFACE,
+        "MODIFY",
+        action(Action::Delete),
+    )
+    .tip("Deletes the selected items."),
+    spec(
+        "physical_material",
+        "Physical Material",
+        i::DROP,
+        SOLID,
+        "MODIFY",
+        inspect(&[
+            many("Bodies", &[K::Body, K::Component]),
+            choice(
+                "Material",
+                &["Steel", "Aluminum 6061", "ABS Plastic", "Brass", "Oak"],
+                1,
+            ),
+        ]),
+    ),
+    spec(
+        "appearance",
+        "Appearance",
+        i::PALETTE,
+        SOLID_SURFACE,
+        "MODIFY",
+        inspect(&[
+            choice("Apply To", &["Bodies/Components", "Faces"], 0),
+            many("Objects", OBJECTS),
+            choice(
+                "Appearance",
+                &[
+                    "Steel - Satin",
+                    "Aluminum - Anodized Blue",
+                    "Plastic - Matte (White)",
+                    "Paint - Enamel Glossy (Red)",
+                ],
+                0,
+            ),
+        ]),
+    ),
+    spec(
+        "change_parameters",
+        "Change Parameters",
+        i::FUNCTION,
+        SOLID_SURFACE,
+        "MODIFY",
+        action(Action::Parameters),
+    )
+    .tip("Opens the Parameters dialog."),
+    spec(
+        "compute_all",
+        "Compute All",
+        i::ARROW_CLOCKWISE,
+        SOLID,
+        "MODIFY",
+        action(Action::ComputeAll),
+    ),
+    // ---------------------------------------------------------------- SOLID › ASSEMBLE
+    spec(
+        "joint",
+        "Joint",
+        i::LINK,
+        SOLID,
+        "ASSEMBLE",
+        feature(
+            F::Joint,
+            &[
+                one("Component 1", &[K::Face, K::Edge, K::Vertex]),
+                one("Component 2", &[K::Face, K::Edge, K::Vertex]),
+                choice(
+                    "Motion Type",
+                    &[
+                        "Rigid",
+                        "Revolute",
+                        "Slider",
+                        "Cylindrical",
+                        "Pin-slot",
+                        "Planar",
+                        "Ball",
+                    ],
+                    0,
+                ),
+                ang("Angle", "0 deg"),
+                len("Offset Z", "0 mm"),
+                toggle("Flip", false),
+            ],
+        ),
+    )
+    .promoted()
+    .tip("Positions components relative to each other and defines motion."),
+    spec(
+        "as_built_joint",
+        "As-built Joint",
+        i::LINK_SIMPLE,
+        SOLID,
+        "ASSEMBLE",
+        feature(
+            F::Joint,
+            &[
+                sel("Components", &[K::Component], 2, Some(2)),
+                choice(
+                    "Type",
+                    &[
+                        "Rigid",
+                        "Revolute",
+                        "Slider",
+                        "Cylindrical",
+                        "Pin-slot",
+                        "Planar",
+                        "Ball",
+                    ],
+                    0,
+                ),
+                one("Position", &[K::Vertex, K::Edge, K::Face]),
+            ],
+        ),
+    )
+    .promoted(),
+    spec(
+        "joint_origin",
+        "Joint Origin",
+        i::CROSSHAIR,
+        SOLID,
+        "ASSEMBLE",
+        feature(
+            F::Construction,
+            &[
+                one("Snap", &[K::Vertex, K::Edge, K::Face]),
+                ang("Angle", "0 deg"),
+            ],
+        ),
+    ),
+    spec(
+        "rigid_group",
+        "Rigid Group",
+        i::LOCK,
+        SOLID,
+        "ASSEMBLE",
+        feature(
+            F::Joint,
+            &[
+                sel("Components", &[K::Component], 2, None),
+                toggle("Include Child Components", true),
+            ],
+        ),
+    ),
+    spec(
+        "drive_joints",
+        "Drive Joints",
+        i::ENGINE,
+        SOLID,
+        "ASSEMBLE",
+        inspect(&[one("Joint", &[K::Joint]), ang("Rotation", "90 deg")]),
+    ),
+    spec(
+        "motion_link",
+        "Motion Link",
+        i::LINK_BREAK,
+        SOLID,
+        "ASSEMBLE",
+        feature(
+            F::Joint,
+            &[
+                sel("Joints", &[K::Joint], 2, Some(2)),
+                ang("Angle", "90 deg"),
+                toggle("Reverse", false),
+            ],
+        ),
+    ),
+    // ---------------------------------------------------------------- CONSTRUCT
+    spec(
+        "offset_plane",
+        "Offset Plane",
+        i::PARALLELOGRAM,
+        SHARED,
+        "CONSTRUCT",
+        feature(
+            F::Construction,
+            &[one("Plane", PLANE), len("Distance", "10 mm")],
+        ),
+    )
+    .promoted()
+    .tip("Creates a construction plane offset from a face or plane."),
+    spec(
+        "plane_at_angle",
+        "Plane at Angle",
+        i::PARALLELOGRAM,
+        SHARED,
+        "CONSTRUCT",
+        feature(
+            F::Construction,
+            &[one("Line", AXIS), ang("Angle", "45 deg")],
+        ),
+    ),
+    spec(
+        "tangent_plane",
+        "Tangent Plane",
+        i::PARALLELOGRAM,
+        SHARED,
+        "CONSTRUCT",
+        feature(
+            F::Construction,
+            &[one("Face", &[K::Face]), ang("Angle", "0 deg")],
+        ),
+    ),
+    spec(
+        "midplane",
+        "Midplane",
+        i::PARALLELOGRAM,
+        SHARED,
+        "CONSTRUCT",
+        feature(F::Construction, &[sel("Planes", PLANE, 2, Some(2))]),
+    ),
+    spec(
+        "plane_through_three_points",
+        "Plane Through Three Points",
+        i::PARALLELOGRAM,
+        SHARED,
+        "CONSTRUCT",
+        feature(F::Construction, &[sel("Points", POINT, 3, Some(3))]),
+    ),
+    spec(
+        "axis_through_cylinder",
+        "Axis Through Cylinder/Cone/Torus",
+        i::LINE_SEGMENT,
+        SHARED,
+        "CONSTRUCT",
+        feature(F::Construction, &[one("Face", &[K::Face])]),
+    ),
+    spec(
+        "axis_through_two_points",
+        "Axis Through Two Points",
+        i::LINE_SEGMENT,
+        SHARED,
+        "CONSTRUCT",
+        feature(F::Construction, &[sel("Points", POINT, 2, Some(2))]),
+    ),
+    spec(
+        "point_at_vertex",
+        "Point at Vertex",
+        i::DOT_OUTLINE,
+        SHARED,
+        "CONSTRUCT",
+        feature(F::Construction, &[one("Vertex", &[K::Vertex])]),
+    ),
+    // ---------------------------------------------------------------- INSPECT
+    spec(
+        "measure",
+        "Measure",
+        i::RULER,
+        SHARED,
+        "INSPECT",
+        inspect(&[
+            choice(
+                "Selection Filter",
+                &["Select Face/Edge/Vertex", "Select Body", "Select Component"],
+                0,
+            ),
+            sel(
+                "Selection",
+                &[
+                    K::Face,
+                    K::Edge,
+                    K::Vertex,
+                    K::Body,
+                    K::Component,
+                    K::Construction,
+                ],
+                1,
+                Some(2),
+            ),
+            choice("Precision", &["0", "0.0", "0.00", "0.000"], 2),
+        ]),
+    )
+    .promoted()
+    .tip("Measures distances, angles, areas and positions."),
+    spec(
+        "interference",
+        "Interference",
+        i::INTERSECT_SQUARE,
+        SHARED,
+        "INSPECT",
+        inspect(&[
+            sel("Bodies", &[K::Body, K::Component], 2, None),
+            toggle("Include Coincident Faces", false),
+        ]),
+    ),
+    spec(
+        "curvature_comb",
+        "Curvature Comb Analysis",
+        i::WAVE_SINE,
+        SHARED,
+        "INSPECT",
+        inspect(&[
+            many("Curves", &[K::Edge, K::SketchEntity]),
+            num("Density", "50"),
+        ]),
+    ),
+    spec(
+        "zebra_analysis",
+        "Zebra Analysis",
+        i::BARCODE,
+        SHARED,
+        "INSPECT",
+        inspect(&[
+            many("Bodies", &[K::Body, K::Face]),
+            choice("Direction", &["Horizontal", "Vertical"], 0),
+        ]),
+    ),
+    spec(
+        "draft_analysis",
+        "Draft Analysis",
+        i::ANGLE,
+        SHARED,
+        "INSPECT",
+        inspect(&[
+            many("Bodies", &[K::Body]),
+            one("Direction", PLANE),
+            ang("Draft Angle", "1 deg"),
+        ]),
+    ),
+    spec(
+        "section_analysis",
+        "Section Analysis",
+        i::SQUARE_SPLIT_HORIZONTAL,
+        SHARED,
+        "INSPECT",
+        inspect(&[
+            one("Face", PLANE),
+            len("Distance", "0 mm"),
+            toggle("Flip", false),
+        ]),
+    )
+    .promoted()
+    .tip("Cuts the model with a plane to see inside."),
+    spec(
+        "center_of_mass",
+        "Center of Mass",
+        i::TARGET,
+        SHARED,
+        "INSPECT",
+        inspect(&[many("Bodies", &[K::Body, K::Component])]),
+    ),
+    // ---------------------------------------------------------------- INSERT
+    spec(
+        "insert_derive",
+        "Insert Derive",
+        i::DOWNLOAD_SIMPLE,
+        SHARED,
+        "INSERT",
+        feature(
+            F::Other,
+            &[
+                choice("Source", &["Gearbox v2", "M6 Bolt", "Housing v7"], 0),
+                toggle("Include Parameters", true),
+            ],
+        ),
+    ),
+    spec(
+        "decal",
+        "Decal",
+        i::STICKER,
+        SHARED,
+        "INSERT",
+        feature(
+            F::Other,
+            &[
+                one("Face", &[K::Face]),
+                choice("Image", &["logo.png", "label.png"], 0),
+                num("Opacity", "100"),
+            ],
+        ),
+    ),
+    spec(
+        "canvas",
+        "Canvas",
+        i::IMAGE,
+        SHARED,
+        "INSERT",
+        feature(
+            F::Other,
+            &[
+                one("Face", PLANE),
+                choice("Image", &["reference-front.jpg", "reference-side.jpg"], 0),
+                num("Opacity", "50"),
+            ],
+        ),
+    )
+    .promoted()
+    .tip("Places a reference image on a plane."),
+    spec(
+        "insert_mesh",
+        "Insert Mesh",
+        i::POLYGON,
+        SHARED,
+        "INSERT",
+        feature(
+            F::Other,
+            &[
+                choice("File", &["scan.stl", "part.obj"], 0),
+                choice(
+                    "Unit Type",
+                    &["Millimeter", "Centimeter", "Meter", "Inch", "Foot"],
+                    0,
+                ),
+            ],
+        ),
+    ),
+    spec(
+        "insert_svg",
+        "Insert SVG",
+        i::FILE_SVG,
+        SHARED,
+        "INSERT",
+        feature(
+            F::Sketch,
+            &[
+                one("Plane", PLANE),
+                choice("File", &["logo.svg"], 0),
+                num("Scale", "1"),
+            ],
+        ),
+    ),
+    // ---------------------------------------------------------------- SELECT
+    spec(
+        "select",
+        "Select",
+        i::CURSOR,
+        SHARED,
+        "SELECT",
+        action(Action::NotAvailable),
+    )
+    .promoted()
+    .tip("Selects objects by clicking (the default tool)."),
+    spec(
+        "window_select",
+        "Window Selection",
+        i::SELECTION,
+        SHARED,
+        "SELECT",
+        action(Action::NotAvailable),
+    ),
+    spec(
+        "paint_select",
+        "Paint Selection",
+        i::PAINT_BRUSH,
+        SHARED,
+        "SELECT",
+        action(Action::NotAvailable),
+    ),
+    spec(
+        "selection_filters",
+        "Selection Filters",
+        i::FUNNEL,
+        SHARED,
+        "SELECT",
+        action(Action::SelectionFilters),
+    )
+    .tip("Chooses which kinds of objects can be selected."),
+    // ---------------------------------------------------------------- SURFACE
+    spec(
+        "patch",
+        "Patch",
+        i::SQUARE,
+        SURFACE,
+        "CREATE",
+        feature(
+            F::Other,
+            &[
+                many("Boundary Edges", &[K::Edge, K::SketchEntity]),
+                choice("Continuity", &["Connected", "Tangent", "Curvature"], 0),
+            ],
+        ),
+    )
+    .promoted()
+    .tip("Fills a closed boundary with a surface."),
+    spec(
+        "ruled",
+        "Ruled",
+        i::LINE_SEGMENTS,
+        SURFACE,
+        "CREATE",
+        feature(
+            F::Other,
+            &[
+                many("Edges", &[K::Edge, K::SketchEntity]),
+                choice("Ruled Type", &["Normal", "Tangent", "Direction"], 0),
+                len("Distance", "10 mm"),
+            ],
+        ),
+    ),
+    spec(
+        "offset_surface",
+        "Offset",
+        i::STACK,
+        SURFACE,
+        "CREATE",
+        feature(
+            F::Other,
+            &[many("Faces", &[K::Face]), len("Offset Distance", "1 mm")],
+        ),
+    ),
+    spec(
+        "trim",
+        "Trim",
+        i::SCISSORS,
+        SURFACE,
+        "MODIFY",
+        feature(
+            F::Other,
+            &[
+                one(
+                    "Trimming Tool",
+                    &[K::Face, K::Body, K::Construction, K::SketchEntity],
+                ),
+                many("Cells", &[K::Face]),
+            ],
+        ),
+    )
+    .promoted(),
+    spec(
+        "extend",
+        "Extend",
+        i::ARROWS_HORIZONTAL,
+        SURFACE,
+        "MODIFY",
+        feature(
+            F::Other,
+            &[
+                many("Edges", &[K::Edge]),
+                len("Distance", "5 mm"),
+                choice("Extend Type", &["Natural", "Tangent", "Perpendicular"], 0),
+            ],
+        ),
+    ),
+    spec(
+        "stitch",
+        "Stitch",
+        i::UNITE,
+        SURFACE,
+        "MODIFY",
+        feature(
+            F::Other,
+            &[
+                sel("Surfaces", &[K::Face, K::Body], 2, None),
+                len("Tolerance", "0.01 mm"),
+            ],
+        ),
+    )
+    .promoted()
+    .tip("Joins surfaces into one body; closed results become solids."),
+    spec(
+        "unstitch",
+        "Unstitch",
+        i::LINK_BREAK,
+        SURFACE,
+        "MODIFY",
+        feature(F::Other, &[many("Faces/Bodies", &[K::Face, K::Body])]),
+    ),
+    spec(
+        "reverse_normal",
+        "Reverse Normal",
+        i::ARROW_COUNTER_CLOCKWISE,
+        SURFACE,
+        "MODIFY",
+        feature(F::Other, &[many("Surfaces", &[K::Face, K::Body])]),
+    ),
+    // ---------------------------------------------------------------- MESH
+    spec(
+        "tessellate",
+        "Tessellate",
+        i::POLYGON,
+        MESH,
+        "CREATE",
+        feature(
+            F::Other,
+            &[
+                many("Bodies", &[K::Body]),
+                choice("Refinement", &["Coarse", "Medium", "Fine"], 1),
+            ],
+        ),
+    )
+    .promoted(),
+    spec(
+        "mesh_repair",
+        "Repair",
+        i::WRENCH,
+        MESH,
+        "PREPARE",
+        feature(
+            F::Other,
+            &[
+                one("Body", &[K::Body]),
+                choice(
+                    "Repair Type",
+                    &["Close Holes", "Stitch and Remove", "Wrap", "Rebuild"],
+                    0,
+                ),
+            ],
+        ),
+    )
+    .promoted(),
+    spec(
+        "face_groups",
+        "Generate Face Groups",
+        i::SHAPES,
+        MESH,
+        "PREPARE",
+        feature(
+            F::Other,
+            &[
+                one("Body", &[K::Body]),
+                choice("Type", &["Fast", "Accurate"], 1),
+            ],
+        ),
+    ),
+    spec(
+        "remesh",
+        "Remesh",
+        i::POLYGON,
+        MESH,
+        "MODIFY",
+        feature(
+            F::Other,
+            &[
+                one("Body", &[K::Body]),
+                num("Density", "50"),
+                toggle("Preserve Sharp Edges", true),
+            ],
+        ),
+    )
+    .promoted(),
+    spec(
+        "reduce",
+        "Reduce",
+        i::MINUS,
+        MESH,
+        "MODIFY",
+        feature(
+            F::Other,
+            &[
+                one("Body", &[K::Body]),
+                choice(
+                    "Reduce Target",
+                    &["Tolerance", "Proportion", "Face Count"],
+                    1,
+                ),
+                num("Proportion", "50"),
+            ],
+        ),
+    ),
+    spec(
+        "plane_cut",
+        "Plane Cut",
+        i::SCISSORS,
+        MESH,
+        "MODIFY",
+        feature(
+            F::Other,
+            &[
+                one("Body", &[K::Body]),
+                one("Cutting Plane", PLANE),
+                choice("Cut Type", &["Trim", "Split Body", "Split Faces"], 0),
+                choice("Fill Type", &["None", "Minimal", "Uniform"], 2),
+            ],
+        ),
+    ),
+    spec(
+        "smooth_mesh",
+        "Smooth",
+        i::WAVE_SINE,
+        MESH,
+        "MODIFY",
+        feature(F::Other, &[one("Body", &[K::Body]), num("Smoothing", "20")]),
+    ),
+    spec(
+        "convert_mesh",
+        "Convert Mesh",
+        i::CUBE,
+        MESH,
+        "MODIFY",
+        feature(
+            F::Other,
+            &[
+                one("Body", &[K::Body]),
+                choice("Operation", &["Parametric", "Prismatic", "Faceted"], 1),
+            ],
+        ),
+    )
+    .promoted(),
+    // ---------------------------------------------------------------- SHEET METAL
+    spec(
+        "flange",
+        "Flange",
+        i::ARROW_BEND_UP_RIGHT,
+        SHEET,
+        "CREATE",
+        feature(
+            F::Other,
+            &[
+                many("Edges", &[K::Edge]),
+                len("Height", "10 mm"),
+                choice(
+                    "Bend Position",
+                    &["Inside", "Outside", "Adjacent", "Tangent"],
+                    0,
+                ),
+                toggle("Flip", false),
+            ],
+        ),
+    )
+    .promoted()
+    .tip("Adds a bent wall to an edge."),
+    spec(
+        "contour_flange",
+        "Contour Flange",
+        i::PATH,
+        SHEET,
+        "CREATE",
+        feature(
+            F::Other,
+            &[
+                many("Profile", &[K::SketchEntity]),
+                len("Distance", "20 mm"),
+            ],
+        ),
+    ),
+    spec(
+        "bend",
+        "Bend",
+        i::ARROW_BEND_UP_RIGHT,
+        SHEET,
+        "CREATE",
+        feature(
+            F::Other,
+            &[
+                one("Stationary Side", &[K::Face]),
+                one("Bend Line", &[K::SketchEntity]),
+                ang("Bend Angle", "90 deg"),
+            ],
+        ),
+    ),
+    spec(
+        "unfold",
+        "Unfold",
+        i::ARROWS_OUT,
+        SHEET,
+        "MODIFY",
+        feature(
+            F::Other,
+            &[
+                one("Stationary Entity", &[K::Face]),
+                sel("Bends", &[K::Edge, K::Face], 0, None),
+            ],
+        ),
+    )
+    .promoted(),
+    spec(
+        "refold",
+        "Refold",
+        i::ARROWS_OUT,
+        SHEET,
+        "MODIFY",
+        feature(F::Other, &[one("Stationary Entity", &[K::Face])]),
+    ),
+    spec(
+        "flat_pattern",
+        "Create Flat Pattern",
+        i::SQUARE,
+        SHEET,
+        "MODIFY",
+        feature(F::Other, &[one("Stationary Face", &[K::Face])]),
+    )
+    .promoted(),
+    spec(
+        "sheet_metal_rules",
+        "Sheet Metal Rules",
+        i::SLIDERS_HORIZONTAL,
+        SHEET,
+        "MODIFY",
+        inspect(&[
+            choice("Rule", &["Steel (mm)", "Aluminum (mm)", "Copper (mm)"], 0),
+            len("Thickness", "1.5 mm"),
+            len("Bend Radius", "1.5 mm"),
+            num("K Factor", "0.44"),
+        ]),
+    ),
+    // ---------------------------------------------------------------- PLASTIC
+    spec(
+        "boss",
+        "Boss",
+        i::CYLINDER,
+        PLASTIC,
+        "CREATE",
+        feature(
+            F::Other,
+            &[
+                many("Position", POINT),
+                len("Diameter", "6 mm"),
+                len("Height", "8 mm"),
+                ang("Draft", "1 deg"),
+            ],
+        ),
+    )
+    .promoted(),
+    spec(
+        "snap_fit",
+        "Snap Fit",
+        i::LINK_SIMPLE,
+        PLASTIC,
+        "CREATE",
+        feature(
+            F::Other,
+            &[
+                one("Position", POINT),
+                choice("Type", &["Hook", "Groove"], 0),
+                len("Length", "8 mm"),
+            ],
+        ),
+    )
+    .promoted(),
+    spec(
+        "lip_groove",
+        "Lip/Groove",
+        i::SQUARE_HALF,
+        PLASTIC,
+        "CREATE",
+        feature(
+            F::Other,
+            &[
+                many("Edges", &[K::Edge]),
+                choice("Type", &["Lip", "Groove"], 0),
+                len("Height", "1 mm"),
+            ],
+        ),
+    ),
+    spec(
+        "plastic_rules",
+        "Plastic Rules",
+        i::SLIDERS_HORIZONTAL,
+        PLASTIC,
+        "MODIFY",
+        inspect(&[
+            choice("Material", &["ABS", "PC", "PP", "Nylon 6"], 0),
+            len("Nominal Wall", "2 mm"),
+            ang("Draft", "1 deg"),
+        ]),
+    )
+    .promoted(),
+    // ---------------------------------------------------------------- UTILITIES
+    spec(
+        "print_3d",
+        "3D Print",
+        i::PRINTER,
+        UTIL,
+        "MAKE",
+        inspect(&[
+            many("Bodies", &[K::Body, K::Component]),
+            choice("Refinement", &["Low", "Medium", "High"], 2),
+            choice("Format", &["3MF", "STL (Binary)", "STL (ASCII)"], 0),
+            toggle("Send to 3D Print Utility", false),
+        ]),
+    )
+    .promoted()
+    .tip("Exports bodies for 3D printing."),
+    spec(
+        "scripts_addins",
+        "Scripts and Add-Ins",
+        i::CODE,
+        UTIL,
+        "ADD-INS",
+        action(Action::NotAvailable),
+    )
+    .promoted(),
+    spec(
+        "parameters",
+        "Parameters",
+        i::FUNCTION,
+        UTIL,
+        "UTILITY",
+        action(Action::Parameters),
+    ),
+    spec(
+        "preferences",
+        "Preferences",
+        i::GEAR,
+        UTIL,
+        "UTILITY",
+        action(Action::Preferences),
+    )
+    .promoted(),
+    spec(
+        "shortcuts",
+        "Keyboard Shortcuts",
+        i::KEYBOARD,
+        UTIL,
+        "UTILITY",
+        action(Action::Shortcuts),
+    ),
+    // ---------------------------------------------------------------- SKETCH (contextual)
+    spec(
+        "line",
+        "Line",
+        i::LINE_SEGMENT,
+        SKETCH,
+        "CREATE",
+        sketch(&[len("Length", "20 mm"), ang("Angle", "0 deg")]),
+    )
+    .promoted()
+    .tip("Draws lines and tangent arcs."),
+    spec(
+        "rectangle",
+        "2-Point Rectangle",
+        i::RECTANGLE,
+        SKETCH,
+        "CREATE",
+        sketch(&[
+            choice("Type", &["2-Point", "3-Point", "Center"], 0),
+            len("Width", "20 mm"),
+            len("Height", "10 mm"),
+        ]),
+    )
+    .promoted(),
+    spec(
+        "circle",
+        "Center Diameter Circle",
+        i::CIRCLE,
+        SKETCH,
+        "CREATE",
+        sketch(&[
+            choice(
+                "Type",
+                &[
+                    "Center Diameter",
+                    "2-Point",
+                    "3-Point",
+                    "2-Tangent",
+                    "3-Tangent",
+                ],
+                0,
+            ),
+            len("Diameter", "20 mm"),
+        ]),
+    )
+    .promoted(),
+    spec(
+        "arc",
+        "3-Point Arc",
+        i::CIRCLE_HALF,
+        SKETCH,
+        "CREATE",
+        sketch(&[
+            choice("Type", &["3-Point", "Center Point", "Tangent"], 0),
+            len("Radius", "10 mm"),
+            ang("Sweep", "90 deg"),
+        ]),
+    )
+    .promoted(),
+    spec(
+        "polygon",
+        "Circumscribed Polygon",
+        i::HEXAGON,
+        SKETCH,
+        "CREATE",
+        sketch(&[
+            choice("Type", &["Circumscribed", "Inscribed", "Edge"], 0),
+            num("Sides", "6"),
+            len("Diameter", "20 mm"),
+        ]),
+    )
+    .promoted(),
+    spec(
+        "spline",
+        "Fit Point Spline",
+        i::BEZIER_CURVE,
+        SKETCH,
+        "CREATE",
+        sketch(&[choice("Type", &["Fit Point", "Control Point"], 0)]),
+    ),
+    spec(
+        "slot",
+        "Center to Center Slot",
+        i::RECTANGLE,
+        SKETCH,
+        "CREATE",
+        sketch(&[
+            choice(
+                "Type",
+                &[
+                    "Center to Center",
+                    "Overall",
+                    "Center Point",
+                    "Three Point Arc",
+                ],
+                0,
+            ),
+            len("Width", "5 mm"),
+        ]),
+    ),
+    spec(
+        "sketch_point",
+        "Point",
+        i::DOT,
+        SKETCH,
+        "CREATE",
+        sketch(&[]),
+    ),
+    spec(
+        "sketch_text",
+        "Text",
+        i::TEXT_T,
+        SKETCH,
+        "CREATE",
+        sketch(&[text("Text", "Clone 360"), len("Height", "5 mm")]),
+    ),
+    spec(
+        "sketch_mirror",
+        "Mirror",
+        i::FLIP_HORIZONTAL,
+        SKETCH,
+        "CREATE",
+        sketch(&[
+            many("Objects", &[K::SketchEntity]),
+            one("Mirror Line", &[K::SketchEntity]),
+        ]),
+    ),
+    spec(
+        "sketch_dimension",
+        "Sketch Dimension",
+        i::ARROWS_HORIZONTAL,
+        SKETCH,
+        "CREATE",
+        sketch(&[
+            sel("Entities", SKETCH_GEOM, 1, Some(2)),
+            len("Value", "10 mm"),
+        ]),
+    )
+    .promoted()
+    .tip("Dimensions sketch geometry."),
+    spec(
+        "sketch_fillet",
+        "Fillet",
+        i::SQUARE_HALF,
+        SKETCH,
+        "MODIFY",
+        sketch(&[
+            sel("Curves", &[K::SketchEntity], 2, Some(2)),
+            len("Radius", "1 mm"),
+        ]),
+    )
+    .promoted(),
+    spec(
+        "sketch_trim",
+        "Trim",
+        i::SCISSORS,
+        SKETCH,
+        "MODIFY",
+        sketch(&[many("Curves", &[K::SketchEntity])]),
+    )
+    .promoted(),
+    spec(
+        "sketch_extend",
+        "Extend",
+        i::ARROWS_HORIZONTAL,
+        SKETCH,
+        "MODIFY",
+        sketch(&[many("Curves", &[K::SketchEntity])]),
+    ),
+    spec(
+        "sketch_offset",
+        "Offset",
+        i::STACK,
+        SKETCH,
+        "MODIFY",
+        sketch(&[
+            many("Curves", &[K::SketchEntity]),
+            len("Offset Position", "1 mm"),
+        ]),
+    )
+    .promoted(),
+    spec(
+        "construction_toggle",
+        "Normal/Construction",
+        i::LINE_SEGMENTS,
+        SKETCH,
+        "MODIFY",
+        action(Action::ToggleConstruction),
+    )
+    .tip("Toggles selected sketch geometry between normal and construction."),
+    spec(
+        "constraint_coincident",
+        "Coincident",
+        i::DOT,
+        SKETCH,
+        "CONSTRAINTS",
+        sketch(&[sel("Entities", SKETCH_GEOM, 2, Some(2))]),
+    )
+    .promoted(),
+    spec(
+        "constraint_parallel",
+        "Parallel",
+        i::PAUSE,
+        SKETCH,
+        "CONSTRAINTS",
+        sketch(&[sel("Lines", &[K::SketchEntity], 2, Some(2))]),
+    )
+    .promoted(),
+    spec(
+        "constraint_perpendicular",
+        "Perpendicular",
+        i::ANGLE,
+        SKETCH,
+        "CONSTRAINTS",
+        sketch(&[sel("Lines", &[K::SketchEntity], 2, Some(2))]),
+    )
+    .promoted(),
+    spec(
+        "constraint_tangent",
+        "Tangent",
+        i::CIRCLE_HALF,
+        SKETCH,
+        "CONSTRAINTS",
+        sketch(&[sel("Curves", &[K::SketchEntity], 2, Some(2))]),
+    )
+    .promoted(),
+    spec(
+        "constraint_equal",
+        "Equal",
+        i::EQUALS,
+        SKETCH,
+        "CONSTRAINTS",
+        sketch(&[sel("Entities", &[K::SketchEntity], 2, Some(2))]),
+    ),
+    spec(
+        "constraint_fix",
+        "Fix/Unfix",
+        i::LOCK,
+        SKETCH,
+        "CONSTRAINTS",
+        sketch(&[many("Entities", SKETCH_GEOM)]),
+    ),
+    spec(
+        "finish_sketch",
+        "Finish Sketch",
+        i::CHECK,
+        SKETCH,
+        "FINISH SKETCH",
+        action(Action::FinishSketch),
+    )
+    .promoted()
+    .tip("Leaves the sketch and returns to the model."),
+    // ---------------------------------------------------------------- not in the ribbon
+    spec(
+        "undo",
+        "Undo",
+        i::ARROW_COUNTER_CLOCKWISE,
+        &[],
+        "EDIT",
+        action(Action::Undo),
+    ),
+    spec(
+        "redo",
+        "Redo",
+        i::ARROW_CLOCKWISE,
+        &[],
+        "EDIT",
+        action(Action::Redo),
+    ),
+    spec(
+        "save",
+        "Save",
+        i::FLOPPY_DISK,
+        &[],
+        "FILE",
+        action(Action::Save),
+    ),
+    spec(
+        "command_palette",
+        "Command Search",
+        i::MAGNIFYING_GLASS,
+        &[],
+        "EDIT",
+        action(Action::CommandPalette),
+    ),
+    spec(
+        "fit_view",
+        "Fit",
+        i::CORNERS_OUT,
+        &[],
+        "VIEW",
+        action(Action::FitView),
+    ),
+];
+
+static SPECS: std::sync::LazyLock<Vec<CommandSpec>> =
+    std::sync::LazyLock::new(|| COMMANDS.iter().map(|b| b.0).collect());
+
+/// Every command, in toolbar order.
+pub fn all() -> &'static [CommandSpec] {
+    &SPECS
+}
+
+/// Look up a command by id.
+pub fn find(id: &str) -> Option<&'static CommandSpec> {
+    all().iter().find(|c| c.id == id)
+}
+
+/// Group names of `tab`, in order of first appearance.
+pub fn groups(tab: RibbonTab) -> Vec<&'static str> {
+    let mut groups: Vec<&'static str> = Vec::new();
+    for c in all().iter().filter(|c| c.tabs.contains(&tab)) {
+        if !groups.contains(&c.group) {
+            groups.push(c.group);
+        }
+    }
+    groups
+}
+
+/// Commands of `group` on `tab`, in order.
+pub fn in_group(tab: RibbonTab, group: &str) -> impl Iterator<Item = &'static CommandSpec> {
+    all()
+        .iter()
+        .filter(move |c| c.tabs.contains(&tab) && c.group == group)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ids_are_unique() {
+        let mut ids: Vec<_> = all().iter().map(|c| c.id).collect();
+        ids.sort_unstable();
+        let before = ids.len();
+        ids.dedup();
+        assert_eq!(before, ids.len());
+    }
+
+    #[test]
+    fn solid_tab_matches_fusion_groups() {
+        assert_eq!(
+            groups(RibbonTab::Solid),
+            [
+                "CREATE",
+                "MODIFY",
+                "ASSEMBLE",
+                "CONSTRUCT",
+                "INSPECT",
+                "INSERT",
+                "SELECT"
+            ]
+        );
+        assert_eq!(
+            groups(RibbonTab::Sketch),
+            ["CREATE", "MODIFY", "CONSTRAINTS", "FINISH SKETCH"]
+        );
+    }
+
+    #[test]
+    fn every_tab_and_group_has_a_promoted_command() {
+        for tab in RibbonTab::STANDARD.into_iter().chain([RibbonTab::Sketch]) {
+            for group in groups(tab) {
+                assert!(
+                    in_group(tab, group).any(|c| c.promoted),
+                    "{tab:?} {group} has no toolbar button"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn choice_defaults_are_in_range() {
+        for c in all() {
+            let inputs = match c.behavior {
+                Behavior::Dialog { inputs, .. } | Behavior::Sketch { inputs } => inputs,
+                Behavior::Action(_) => continue,
+            };
+            for input in inputs {
+                if let InputKind::Choice { options, default } = input.kind {
+                    assert!(default < options.len(), "{} / {}", c.id, input.label);
+                }
+            }
+        }
+    }
+}

@@ -15,12 +15,32 @@
 //! - Commands (extrude, fillet, ...) are UI state machines that end by submitting a
 //!   `model` command, so every edit is undoable.
 //! - No modeling logic lives here.
+//!
+//! # Modules
+//!
+//! - [`shell`]: the Fusion-style layout around the viewport (toolbar, browser, timeline,
+//!   navigation bar, command dialog, status bar).
+//! - [`command`]: command specs, the [`command::Command`] trait and command dialogs.
+//! - [`selection`]: selection filter, hover and selection sets shared with the viewport.
+//! - [`theme`] and [`icons`]: Fusion's light and dark themes and the Phosphor icon font.
+//! - [`design`]: the shell's view of a design, with stub data until `model` lands.
+
+pub mod command;
+pub mod design;
+pub mod history;
+pub mod icons;
+pub mod selection;
+pub mod shell;
+pub mod theme;
+pub mod units;
 
 use std::sync::Arc;
 
 use c360_model::Document;
 use c360_render::ViewportRenderer;
 use egui_wgpu::wgpu;
+
+pub use shell::Shell;
 
 /// Window title and branding.
 pub const APP_NAME: &str = "Clone 360";
@@ -29,6 +49,7 @@ pub const APP_NAME: &str = "Clone 360";
 #[derive(Debug)]
 pub struct Clone360App {
     document: Document,
+    shell: Shell,
 }
 
 impl Clone360App {
@@ -46,22 +67,19 @@ impl Clone360App {
             .write()
             .callback_resources
             .insert(Arc::new(viewport));
+        let shell = Shell::default();
+        theme::apply(&cc.egui_ctx, shell.theme);
         Ok(Self {
             document: Document::new(),
+            shell,
         })
     }
 }
 
 impl eframe::App for Clone360App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        egui::Panel::top("menu_bar").show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.strong(APP_NAME);
-                ui.separator();
-                ui.label(format!("{} features", self.document.timeline.len()));
-            });
-        });
-        egui::CentralPanel::default()
+        self.shell.show_panels(ui);
+        let viewport = egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ui, |ui| {
                 let rect = ui.max_rect();
@@ -77,6 +95,8 @@ impl eframe::App for Clone360App {
                     egui::Color32::from_gray(60),
                 );
             });
+        self.shell.show_overlays(ui.ctx(), viewport.response.rect);
+        log::trace!("{} model features", self.document.timeline.len());
     }
 }
 
