@@ -1,0 +1,16 @@
+# Probe used as evidence for ADR 0001. Not a workspace member.
+# Run: cargo run --release --manifest-path docs/adr/evidence/truck-boolprobe/Cargo.toml
+[package]
+name = "truck-boolprobe"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+truck-modeling = { git = "https://github.com/ricosjp/truck", rev = "78d699b" }
+truck-shapeops = { git = "https://github.com/ricosjp/truck", rev = "78d699b" }
+truck-meshalgo = { git = "https://github.com/ricosjp/truck", rev = "78d699b" }
+truck-topology = { git = "https://github.com/ricosjp/truck", rev = "78d699b" }
+truck-stepio = { git = "https://github.com/ricosjp/truck", rev = "78d699b" }
