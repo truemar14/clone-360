@@ -30,9 +30,8 @@ robust = "1"
 # f32 GPU-side math, used only inside crates/render (see docs/adr/0002).
 glam = { version = "0.34", features = ["bytemuck"] }
 thiserror = "2"
-# Native document serialization (crates/model; the io crate owns the file wrapper).
+# Derives for the native document format (crates/model; the io crate owns the file wrapper).
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
 log = "0.4"
 env_logger = "0.11"
 bytemuck = { version = "1", features = ["derive"] }

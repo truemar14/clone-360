@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::expr::{self, EvalSettings, Expr, ExprError, Scope, Value};
 use crate::ids::{FeatureId, ParamId};
-use crate::units::Unit;
+use crate::units::{Dimension, Unit};
 
 /// Who owns a parameter.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -350,8 +350,31 @@ impl ParameterTable {
         Ok(out)
     }
 
+    /// Direct dependencies of every parameter, parsing each expression once.
+    fn dependency_map(&self) -> HashMap<ParamId, Vec<ParamId>> {
+        let by_name: HashMap<&str, ParamId> = self
+            .params
+            .values()
+            .map(|p| (p.name.as_str(), p.id))
+            .collect();
+        self.params
+            .values()
+            .map(|p| {
+                let deps = Expr::parse(&p.expression)
+                    .map(|e| {
+                        e.identifiers()
+                            .iter()
+                            .filter_map(|n| by_name.get(n.as_str()).copied())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                (p.id, deps)
+            })
+            .collect()
+    }
+
     /// Strongly connected components in dependency-first order (Tarjan).
-    fn components(&self) -> Vec<Vec<ParamId>> {
+    fn components(&self, deps: &HashMap<ParamId, Vec<ParamId>>) -> Vec<Vec<ParamId>> {
         struct State {
             index: usize,
             indices: HashMap<ParamId, usize>,
@@ -360,15 +383,15 @@ impl ParameterTable {
             on_stack: BTreeSet<ParamId>,
             out: Vec<Vec<ParamId>>,
         }
-        fn strongconnect(t: &ParameterTable, v: ParamId, s: &mut State) {
+        fn strongconnect(deps: &HashMap<ParamId, Vec<ParamId>>, v: ParamId, s: &mut State) {
             s.indices.insert(v, s.index);
             s.low.insert(v, s.index);
             s.index += 1;
             s.stack.push(v);
             s.on_stack.insert(v);
-            for w in t.dependencies(v) {
+            for &w in &deps[&v] {
                 if !s.indices.contains_key(&w) {
-                    strongconnect(t, w, s);
+                    strongconnect(deps, w, s);
                     let lw = s.low[&w];
                     let lv = s.low.get_mut(&v).expect("visited");
                     *lv = (*lv).min(lw);
@@ -400,7 +423,7 @@ impl ParameterTable {
         };
         for &id in self.params.keys() {
             if !s.indices.contains_key(&id) {
-                strongconnect(self, id, &mut s);
+                strongconnect(deps, id, &mut s);
             }
         }
         s.out
@@ -409,18 +432,21 @@ impl ParameterTable {
     /// Groups of parameters that depend on each other in a loop. Empty for any table
     /// built through validated edits; non-empty only for hand-edited or corrupt files.
     pub fn cycles(&self) -> Vec<Vec<ParamId>> {
-        self.components()
+        let deps = self.dependency_map();
+        self.components(&deps)
             .into_iter()
-            .filter(|c| c.len() > 1 || self.dependencies(c[0]).contains(&c[0]))
+            .filter(|c| c.len() > 1 || deps[&c[0]].contains(&c[0]))
             .collect()
     }
 
     /// Evaluate every parameter in dependency order and cache the results.
     pub fn evaluate(&mut self, settings: &EvalSettings) {
         let mut results: BTreeMap<ParamId, Result<f64, ParamError>> = BTreeMap::new();
-        for component in self.components() {
-            let cyclic =
-                component.len() > 1 || self.dependencies(component[0]).contains(&component[0]);
+        let deps = self.dependency_map();
+        let by_name: HashMap<&str, &Parameter> =
+            self.params.values().map(|p| (p.name.as_str(), p)).collect();
+        for component in self.components(&deps) {
+            let cyclic = component.len() > 1 || deps[&component[0]].contains(&component[0]);
             if cyclic {
                 let mut names: Vec<String> = component
                     .iter()
@@ -438,11 +464,24 @@ impl ParameterTable {
             let id = component[0];
             let param = &self.params[&id];
             let scope = TableScope {
-                table: self,
+                by_name: &by_name,
                 results: &results,
             };
+            // A number typed without a unit means the parameter's own unit.
+            let own = EvalSettings {
+                length_unit: if param.unit.dimension() == Dimension::LENGTH {
+                    param.unit
+                } else {
+                    settings.length_unit
+                },
+                angle_unit: if param.unit.dimension() == Dimension::ANGLE {
+                    param.unit
+                } else {
+                    settings.angle_unit
+                },
+            };
             let value = Expr::parse(&param.expression)
-                .and_then(|e| e.eval_as(param.unit.dimension(), &scope, settings))
+                .and_then(|e| e.eval_as(param.unit.dimension(), &scope, &own))
                 .map_err(|error| ParamError::Expression {
                     name: param.name.clone(),
                     error,
@@ -454,13 +493,13 @@ impl ParameterTable {
 }
 
 struct TableScope<'a> {
-    table: &'a ParameterTable,
+    by_name: &'a HashMap<&'a str, &'a Parameter>,
     results: &'a BTreeMap<ParamId, Result<f64, ParamError>>,
 }
 
 impl Scope for TableScope<'_> {
     fn lookup(&self, name: &str) -> Option<Result<Value, ExprError>> {
-        let param = self.table.by_name(name)?;
+        let param = *self.by_name.get(name)?;
         Some(match self.results.get(&param.id) {
             Some(Ok(v)) => Ok(Value::new(*v, param.unit.dimension())),
             _ => Err(ExprError::Upstream(name.to_string())),
@@ -622,6 +661,20 @@ mod tests {
         t.remove(b_id).unwrap();
         t.remove(a_id).unwrap();
         assert!(t.is_empty());
+    }
+
+    #[test]
+    fn unitless_numbers_use_the_parameters_own_unit() {
+        let mut ids = IdAllocator::default();
+        let mut t = ParameterTable::default();
+        let w = user(&mut ids, "w", "2", Unit::Inch);
+        let a = user(&mut ids, "a", "0.5", Unit::Radian);
+        let (w_id, a_id) = (w.id, a.id);
+        t.insert(w).unwrap();
+        t.insert(a).unwrap();
+        t.evaluate(&EvalSettings::default());
+        assert!((t.value(w_id).unwrap() - 50.8).abs() < 1e-12);
+        assert_eq!(t.value(a_id), Ok(0.5));
     }
 
     #[test]

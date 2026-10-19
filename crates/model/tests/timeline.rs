@@ -271,3 +271,59 @@ fn components_nest_and_undo() {
     doc.undo().unwrap();
     assert_eq!(doc.components().iter().count(), 1);
 }
+
+#[test]
+fn moves_may_not_cross_the_marker() {
+    let mut doc = Document::new();
+    let a = sketch(&mut doc);
+    let _b = sketch(&mut doc);
+    let c = sketch(&mut doc);
+    doc.set_marker(2).unwrap();
+    assert!(matches!(
+        doc.move_feature(a, 2),
+        Err(ModelError::Reorder { .. })
+    ));
+    assert!(matches!(
+        doc.move_feature(c, 0),
+        Err(ModelError::Reorder { .. })
+    ));
+    doc.move_feature(a, 1).unwrap();
+    assert_eq!(names(&doc), ["Sketch2", "Sketch1", "Sketch3"]);
+}
+
+#[test]
+fn deleting_a_feature_keeps_parameters_others_still_use() {
+    let mut doc = Document::new();
+    let s = sketch(&mut doc);
+    let e1 = extrude(&mut doc, s, "10");
+    let d1 = doc.parameters().by_name("d1").unwrap().id;
+    // A second extrude reuses d1, and a user parameter references it.
+    let mut second = doc.feature(e1).unwrap().feature.clone();
+    second.name = String::new();
+    let e2 = doc.add_feature(second).unwrap();
+    doc.add_user_parameter("twice", "d1 * 2", Unit::Millimeter, "")
+        .unwrap();
+
+    doc.delete_feature(e1).unwrap();
+    assert_eq!(
+        doc.parameters().get(d1).unwrap().kind,
+        c360_model::params::ParamKind::Model { owner: Some(e2) }
+    );
+    doc.delete_feature(e2).unwrap();
+    assert_eq!(
+        doc.parameters().get(d1).unwrap().kind,
+        c360_model::params::ParamKind::User
+    );
+}
+
+#[test]
+fn features_cannot_be_renamed_to_empty_or_taken_names() {
+    let mut doc = Document::new();
+    let a = sketch(&mut doc);
+    sketch(&mut doc);
+    assert!(doc.rename_feature(a, "").is_err());
+    assert!(matches!(
+        doc.rename_feature(a, "Sketch2"),
+        Err(ModelError::NameTaken(_))
+    ));
+}

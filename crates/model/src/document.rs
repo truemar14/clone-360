@@ -717,6 +717,9 @@ impl Document {
     /// features before it.
     pub fn update_feature(&mut self, id: FeatureId, feature: Feature) -> Result<(), ModelError> {
         let index = self.index_of(id).ok_or(ModelError::FeatureNotFound(id))?;
+        if feature.name.is_empty() {
+            return Err(ModelError::Invalid("a feature needs a name".into()));
+        }
         let current = &self.data.features[&id].feature;
         if feature.name != current.name
             && self
@@ -751,16 +754,18 @@ impl Document {
     }
 
     /// Delete a feature and the model parameters it owns. Features that used its output
-    /// stay in the timeline and report an error on the next regeneration.
+    /// stay in the timeline and report an error on the next regeneration. An owned
+    /// parameter that another feature also uses passes to that feature; one that only
+    /// other parameters reference becomes a user parameter.
     pub fn delete_feature(&mut self, id: FeatureId) -> Result<(), ModelError> {
         let index = self.index_of(id).ok_or(ModelError::FeatureNotFound(id))?;
         let name = self.data.features[&id].feature.name.clone();
-        let owned: Vec<ParamId> = self
+        let owned: Vec<Parameter> = self
             .data
             .parameters
             .iter()
             .filter(|p| p.kind == ParamKind::Model { owner: Some(id) })
-            .map(|p| p.id)
+            .cloned()
             .collect();
         let marker = if index < self.data.marker {
             self.data.marker - 1
@@ -771,7 +776,26 @@ impl Document {
         self.transaction(&label, |doc| {
             doc.apply(&label, Change::RemoveFeature { id, marker })?;
             for p in owned {
-                doc.apply(&label, Change::RemoveParameter(p))?;
+                let other_user = doc
+                    .data
+                    .timeline
+                    .iter()
+                    .copied()
+                    .find(|f| doc.data.features[f].feature.parameters().contains(&p.id));
+                let change = if let Some(user) = other_user {
+                    Change::ReplaceParameters(vec![Parameter {
+                        kind: ParamKind::Model { owner: Some(user) },
+                        ..p
+                    }])
+                } else if !doc.data.parameters.dependents(p.id).is_empty() {
+                    Change::ReplaceParameters(vec![Parameter {
+                        kind: ParamKind::User,
+                        ..p
+                    }])
+                } else {
+                    Change::RemoveParameter(p.id)
+                };
+                doc.apply(&label, change)?;
             }
             Ok(())
         })
@@ -787,10 +811,17 @@ impl Document {
         if from == to {
             return Ok(());
         }
+        let marker = self.data.marker;
+        let name = self.data.features[&id].feature.name.clone();
+        if (from < marker) != (to < marker) {
+            return Err(ModelError::Reorder {
+                feature: name,
+                reason: "it would cross the timeline marker; move the marker first".into(),
+            });
+        }
         let mut order = self.data.timeline.clone();
         order.remove(from);
         order.insert(to, id);
-        let name = self.data.features[&id].feature.name.clone();
         for (i, f) in order.iter().enumerate() {
             for dep in self.data.features[f].feature.dependencies() {
                 if order.iter().position(|&d| d == dep).is_some_and(|j| j >= i) {
@@ -812,7 +843,6 @@ impl Document {
                 }
             }
         }
-        let marker = self.data.marker;
         self.apply(
             &format!("Move {name}"),
             Change::MoveFeature { id, to, marker },

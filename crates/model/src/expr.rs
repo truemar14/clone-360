@@ -14,7 +14,7 @@
 //! term    := unary (('*' | '/') unary)*
 //! unary   := ('-' | '+') unary | power
 //! power   := postfix ('^' unary)?
-//! postfix := primary unit?          // `10 mm`, `(a + b) in`, `pi rad`
+//! postfix := primary unit?          // `10 mm`, `(1 + 1) in`, `pi rad`
 //! primary := number | ident | ident '(' args ')' | '(' expr ')'
 //! ```
 
@@ -30,7 +30,7 @@ pub enum Expr {
     Number(f64),
     /// A reference to a parameter or constant by name.
     Ident(String),
-    /// A value expressed in a unit: `10 mm`, `(a + b) in`.
+    /// A unitless value expressed in a unit: `10 mm`, `(1 + 1) in`, `count mm`.
     WithUnit(Box<Expr>, Unit),
     /// Unary minus.
     Neg(Box<Expr>),
@@ -705,6 +705,14 @@ fn call(name: &str, args: &[Value], s: &EvalSettings) -> Result<Value, ExprError
             let mut best = args[0];
             for &next in &args[1..] {
                 let (a, b) = unify(best, next, s)?;
+                if a.value.is_nan() || b.value.is_nan() {
+                    // Propagate so the final finiteness check reports it.
+                    best = Value {
+                        value: f64::NAN,
+                        ..a
+                    };
+                    continue;
+                }
                 let pick_b = if name == "min" {
                     b.value < a.value
                 } else {
@@ -922,6 +930,10 @@ mod tests {
         assert!(matches!(
             err("width * width", Dimension::LENGTH),
             ExprError::DimensionMismatch { .. }
+        ));
+        assert!(matches!(
+            err("max(1 mm, sqrt(-1) mm)", Dimension::LENGTH),
+            ExprError::NotFinite
         ));
         assert!(matches!(
             err("width / 0", Dimension::LENGTH),

@@ -268,6 +268,14 @@ impl ComponentTree {
         out.push((path.clone(), component, placement));
         if let Some(c) = self.components.get(&component) {
             for o in &c.occurrences {
+                // Loaded data is not validated for cycles; never recurse into a component
+                // that is already on the current path.
+                if out
+                    .iter()
+                    .any(|(p, c, _)| *c == o.component && path.starts_with(p))
+                {
+                    continue;
+                }
                 let mut p = path.clone();
                 p.push(o.id);
                 self.flatten_into(o.component, p, placement * o.placement.to_isometry(), out);
@@ -343,6 +351,22 @@ mod tests {
             tree.find_occurrence(OccurrenceId(11)),
             Some((ComponentId(2), 0))
         );
+    }
+
+    #[test]
+    fn flatten_survives_cycles_in_loaded_data() {
+        let mut tree = ComponentTree::new(ComponentId(1), "Root");
+        let mut a = component(2, "A");
+        let mut b = component(3, "B");
+        place(&mut a, 10, 3, 0.0);
+        place(&mut b, 11, 2, 0.0);
+        tree.insert_component(a);
+        tree.insert_component(b);
+        let mut root = tree.get(ComponentId(1)).unwrap().clone();
+        place(&mut root, 12, 2, 0.0);
+        // Bypass validation, as a corrupt file would.
+        tree.components.insert(root.id, root);
+        assert_eq!(tree.flatten().len(), 3);
     }
 
     #[test]
