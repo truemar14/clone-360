@@ -379,7 +379,7 @@ impl Format {
             }
         }
         if starts_with_ignore_case(trimmed, b"solid")
-            && (contains(head, b"facet") || contains(head, b"endsolid"))
+            && (contains_ignore_case(head, b"facet") || contains_ignore_case(head, b"endsolid"))
         {
             return Some(Self::Stl);
         }
@@ -423,10 +423,15 @@ impl std::fmt::Display for Format {
 
 /// Determine the format of the file at `path`: by content first, then by extension.
 pub fn detect(path: &Path) -> Result<Format, IoError> {
-    let mut file = File::open(path)?;
-    let len = file.metadata()?.len();
+    detect_open(path, &mut BufReader::new(File::open(path)?))
+}
+
+/// Sniff an open file from its start, then rewind it.
+fn detect_open(path: &Path, file: &mut BufReader<File>) -> Result<Format, IoError> {
+    let len = file.get_ref().metadata()?.len();
     let mut head = Vec::with_capacity(4096);
-    Read::by_ref(&mut file).take(4096).read_to_end(&mut head)?;
+    Read::by_ref(file).take(4096).read_to_end(&mut head)?;
+    file.rewind()?;
     Format::sniff(&head, Some(len))
         .or_else(|| Format::from_path(path))
         .ok_or_else(|| IoError::UnknownFormat(path.display().to_string()))
@@ -443,11 +448,11 @@ pub fn import_with(
     options: &ImportOptions,
 ) -> Result<ExchangeDocument, IoError> {
     let path = path.as_ref();
-    let format = detect(path)?;
+    let mut source = BufReader::with_capacity(1 << 16, File::open(path)?);
+    let format = detect_open(path, &mut source)?;
     let importer = format
         .importer()
         .ok_or_else(|| IoError::Unsupported(format!("reading {format}")))?;
-    let mut source = BufReader::with_capacity(1 << 16, File::open(path)?);
     let mut doc = importer.import(&mut source, options)?;
     if doc.name.is_empty()
         && let Some(stem) = path.file_stem()
@@ -463,6 +468,9 @@ pub fn export(path: impl AsRef<Path>, document: &ExchangeDocument) -> Result<(),
 }
 
 /// Export `document` to `path`; the format comes from the extension.
+///
+/// The file is written next to `path` under a temporary name and renamed into place only
+/// when the export succeeds, so a failed export never destroys an existing file.
 pub fn export_with(
     path: impl AsRef<Path>,
     document: &ExchangeDocument,
@@ -474,10 +482,21 @@ pub fn export_with(
     let exporter = format
         .exporter()
         .ok_or_else(|| IoError::Unsupported(format!("writing {format}")))?;
-    let mut sink = BufWriter::with_capacity(1 << 16, File::create(path)?);
-    exporter.export(document, &mut sink, options)?;
-    sink.flush()?;
-    Ok(())
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| IoError::UnknownFormat(path.display().to_string()))?;
+    let temp = path.with_file_name(format!(".{}.c360-partial", file_name.to_string_lossy()));
+    let result = (|| {
+        let mut sink = BufWriter::with_capacity(1 << 16, File::create(&temp)?);
+        exporter.export(document, &mut sink, options)?;
+        sink.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+        std::fs::rename(&temp, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
 }
 
 fn trim_ascii_start(bytes: &[u8]) -> &[u8] {
@@ -490,6 +509,12 @@ fn trim_ascii_start(bytes: &[u8]) -> &[u8] {
 
 fn starts_with_ignore_case(bytes: &[u8], prefix: &[u8]) -> bool {
     bytes.len() >= prefix.len() && bytes[..prefix.len()].eq_ignore_ascii_case(prefix)
+}
+
+fn contains_ignore_case(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack
+        .windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle))
 }
 
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {

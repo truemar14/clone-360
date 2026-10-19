@@ -5,8 +5,8 @@
 //! [`BinaryStlWriter`] and [`AsciiStlWriter`] stream the other way.
 //!
 //! STL has no unit; [`ImportOptions::unit`] and [`ExportOptions::unit`] say what the
-//! numbers mean. Stored facet normals are used only to fix inverted winding (see
-//! [`MeshBuilder`]); on export, normals are recomputed from the winding.
+//! numbers mean. Vertex order defines orientation; stored facet normals are only checked
+//! against it (see [`MeshBuilder`]), and on export normals are recomputed from the winding.
 
 use std::io::{BufRead, Read, SeekFrom, Write};
 
@@ -72,6 +72,7 @@ enum Inner<R> {
 #[derive(Debug)]
 struct AsciiState<R> {
     reader: R,
+    raw: Vec<u8>,
     line: String,
     line_no: usize,
     in_solid: bool,
@@ -116,6 +117,7 @@ impl<R: BufRead> StlReader<R> {
             StlEncoding::Ascii => Ok(Self {
                 inner: Inner::Ascii(AsciiState {
                     reader,
+                    raw: Vec::new(),
                     line: String::new(),
                     line_no: 0,
                     in_solid: false,
@@ -232,11 +234,17 @@ impl<R: BufRead> AsciiState<R> {
     /// Read the next non-empty line into `self.line`; returns `false` at end of file.
     fn next_line(&mut self) -> Result<bool, IoError> {
         loop {
-            self.line.clear();
-            if self.reader.read_line(&mut self.line)? == 0 {
+            self.raw.clear();
+            if self.reader.read_until(b'\n', &mut self.raw)? == 0 {
                 return Ok(false);
             }
             self.line_no += 1;
+            // Names may be in any 8-bit encoding; keywords and numbers are ASCII.
+            self.line.clear();
+            self.line.push_str(&String::from_utf8_lossy(&self.raw));
+            if self.line_no == 1 {
+                self.line = self.line.trim_start_matches('\u{feff}').to_string();
+            }
             if !self.line.trim().is_empty() {
                 return Ok(true);
             }
@@ -368,11 +376,12 @@ pub fn detect_encoding(head: &[u8], total_len: Option<u64>) -> StlEncoding {
         .position(|b| !b.is_ascii_whitespace())
         .unwrap_or(head.len());
     let text = &head[start..];
+    let text = text.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(text);
+    // Solid names and comments may be UTF-8 or Latin-1, so only NUL rules text out; binary
+    // headers are padded with NULs and float data almost always contains one.
     let looks_ascii = text.len() >= 5
         && text[..5].eq_ignore_ascii_case(b"solid")
-        && head
-            .iter()
-            .all(|&b| b == b'\t' || b == b'\n' || b == b'\r' || (0x20..0x7f).contains(&b))
+        && !head.contains(&0)
         && (head.len() < SNIFF_LEN
             || head.windows(5).any(|w| w.eq_ignore_ascii_case(b"facet"))
             || head.windows(8).any(|w| w.eq_ignore_ascii_case(b"endsolid")));
@@ -644,10 +653,11 @@ pub fn read_meshes<R: BufRead>(
     let scale = options.unit.to_mm();
     let mut meshes = Vec::with_capacity(builders.len());
     for (i, b) in builders.into_iter().enumerate() {
-        if b.flipped() > 0 {
+        if b.disagreeing_normals() > 0 {
             warnings.push(format!(
-                "flipped {} triangles whose winding disagreed with their stored normal",
-                b.flipped()
+                "{} triangles have a stored normal that points against their winding; \
+                 the winding was kept",
+                b.disagreeing_normals()
             ));
         }
         let mut mesh = b.finish();
@@ -660,6 +670,9 @@ pub fn read_meshes<R: BufRead>(
                     "removed {} degenerate triangles",
                     r.removed_degenerate
                 ));
+            }
+            if r.zero_area > 0 {
+                warnings.push(format!("kept {} zero-area triangles", r.zero_area));
             }
         }
         meshes.push(mesh);
@@ -898,13 +911,53 @@ mod tests {
             facet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\nendloop\nendfacet\n\
             facet normal 0 0 0\nouter loop\nvertex 0 0 0\nvertex 1 0 0\nvertex 2 0 0\nendloop\nendfacet\n\
             facet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex nan 0 0\nvertex 0 1 0\nendloop\nendfacet\n\
+            facet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 0 1 0\nvertex 0 0 0\nendloop\nendfacet\n\
             endsolid d\n";
         let doc = Stl
             .import(&mut Cursor::new(src), &ImportOptions::default())
             .unwrap();
-        assert_eq!(doc.meshes[0].triangles.len(), 1);
-        assert_eq!(doc.meshes[0].positions.len(), 3);
-        assert_eq!(doc.warnings.len(), 2, "{:?}", doc.warnings);
+        // The collinear triangle stays (removing it would open a closed mesh); the one with
+        // a repeated vertex and the NaN one go.
+        assert_eq!(doc.meshes[0].triangles.len(), 2);
+        assert_eq!(doc.meshes[0].positions.len(), 4);
+        assert_eq!(doc.warnings.len(), 3, "{:?}", doc.warnings);
+    }
+
+    #[test]
+    fn ascii_with_bom_and_non_ascii_names_round_trips() {
+        let mut doc = mesh_doc();
+        doc.meshes[0].name = "Würfel".into();
+        let mut out = Cursor::new(Vec::new());
+        let opts = ExportOptions {
+            ascii: true,
+            ..Default::default()
+        };
+        Stl.export(&doc, &mut out, &opts).unwrap();
+        let mut bytes = b"\xEF\xBB\xBF".to_vec();
+        bytes.extend(out.into_inner());
+        let back = Stl
+            .import(&mut Cursor::new(&bytes), &ImportOptions::default())
+            .unwrap();
+        assert_eq!(back.meshes[0].name, "Würfel");
+        assert_eq!(back.meshes[0].triangles.len(), 2);
+        // Latin-1 bytes in a name do not stop the file from reading.
+        let latin1 = ASCII
+            .replacen("solid tri", "solid caf\u{e9}", 1)
+            .replace('\u{e9}', "\u{FFFD}");
+        let mut raw = latin1.into_bytes();
+        let pos = raw
+            .windows(3)
+            .position(|w| w == "\u{FFFD}".as_bytes())
+            .unwrap();
+        raw.splice(pos..pos + 3, [0xE9]);
+        assert_eq!(
+            Stl.import(&mut Cursor::new(raw), &ImportOptions::default())
+                .unwrap()
+                .meshes[0]
+                .triangles
+                .len(),
+            2
+        );
     }
 
     #[test]

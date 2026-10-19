@@ -79,7 +79,7 @@ struct ObjParser {
 
 impl ObjParser {
     fn line(&mut self, line: &str) -> Result<(), String> {
-        let line = line.split('#').next().unwrap_or_default().trim();
+        let line = strip_comment(line).trim();
         let mut tokens = line.split_whitespace();
         let Some(keyword) = tokens.next() else {
             return Ok(());
@@ -183,6 +183,18 @@ impl ObjParser {
             .map(|(k, n)| format!("skipped {n} unsupported `{k}` statements"))
             .collect();
         (meshes, warnings)
+    }
+}
+
+/// Remove a `#` comment: one at the start of the line or after whitespace. A `#` inside a
+/// token (`o Bracket#2`) is part of it.
+fn strip_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    match (0..bytes.len())
+        .find(|&i| bytes[i] == b'#' && (i == 0 || bytes[i - 1].is_ascii_whitespace()))
+    {
+        Some(i) => &line[..i],
+        None => line,
     }
 }
 
@@ -421,6 +433,13 @@ mod tests {
                 assert!((p - q).norm() < 1e-12);
             }
         }
+    }
+
+    #[test]
+    fn hash_inside_names_is_not_a_comment() {
+        let src = "o Bracket#2 # trailing comment\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3 #c\n";
+        let (meshes, _) = read_meshes(&mut Cursor::new(src), &ImportOptions::default()).unwrap();
+        assert_eq!(meshes[0].name, "Bracket#2");
     }
 
     #[test]

@@ -12,10 +12,20 @@ fn data(name: &str) -> PathBuf {
         .join(name)
 }
 
-fn scratch(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("c360-io-tests-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    dir.join(name)
+/// A file path in the temp directory, deleted when dropped.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(name: &str) -> Self {
+        let file = format!("c360-io-{}-{name}", std::process::id());
+        Self(std::env::temp_dir().join(file))
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 /// Signed volume by the divergence theorem; positive for an outward-wound closed mesh.
@@ -97,13 +107,14 @@ fn obj_cube_reads_quads_and_normals() {
 fn every_mesh_format_round_trips_through_files() {
     let source = c360_io::import(data("sphere_binary.stl")).unwrap();
     for (name, ascii) in [("rt.stl", false), ("rt_ascii.stl", true), ("rt.obj", false)] {
-        let path = scratch(name);
+        let scratch = Scratch::new(name);
+        let path = &scratch.0;
         let options = ExportOptions {
             ascii,
             ..Default::default()
         };
-        c360_io::export_with(&path, &source, &options).unwrap();
-        let back = c360_io::import(&path).unwrap();
+        c360_io::export_with(path, &source, &options).unwrap();
+        let back = c360_io::import(path).unwrap();
         let (a, b) = (&source.meshes[0], &back.meshes[0]);
         assert_eq!(a.triangles.len(), b.triangles.len(), "{name}");
         assert_eq!(a.positions.len(), b.positions.len(), "{name}");
@@ -116,19 +127,20 @@ fn every_mesh_format_round_trips_through_files() {
 #[test]
 fn units_convert_on_both_sides() {
     let source = c360_io::import(data("cube.obj")).unwrap();
-    let path = scratch("inches.stl");
+    let scratch = Scratch::new("inches.stl");
+    let path = &scratch.0;
     let inches = ExportOptions {
         unit: LengthUnit::Inch,
         ..Default::default()
     };
-    c360_io::export_with(&path, &source, &inches).unwrap();
+    c360_io::export_with(path, &source, &inches).unwrap();
     // Read back as millimetres: the numbers are now 25.4 times smaller.
-    let as_mm = c360_io::import(&path).unwrap();
+    let as_mm = c360_io::import(path).unwrap();
     let (lo, hi) = as_mm.meshes[0].bounds().unwrap();
     assert!(((hi - lo).x - 10.0 / 25.4).abs() < 1e-6);
     // Read back declaring inches: the original size returns.
     let as_in = c360_io::import_with(
-        &path,
+        path,
         &ImportOptions {
             unit: LengthUnit::Inch,
             ..Default::default()
@@ -146,7 +158,7 @@ fn garbage_never_panics() {
         std::fs::read(data("sphere_binary.stl")).unwrap(),
         std::fs::read(data("cube.obj")).unwrap(),
     ];
-    for (i, original) in originals.iter().enumerate() {
+    for original in &originals {
         for cut in (0..original.len()).step_by(37) {
             for format in [Format::Stl, Format::Obj] {
                 let importer = format.importer().unwrap();
@@ -159,6 +171,24 @@ fn garbage_never_panics() {
                     importer.import(&mut std::io::Cursor::new(bytes), &ImportOptions::default());
             }
         }
-        let _ = i;
     }
+}
+
+#[test]
+fn failed_export_keeps_the_existing_file() {
+    let scratch = Scratch::new("keep.stl");
+    let path = &scratch.0;
+    std::fs::copy(data("cube_ascii.stl"), path).unwrap();
+    // Nothing to write: the export fails and the old file must survive untouched.
+    let err = c360_io::export(path, &c360_io::ExchangeDocument::default());
+    assert!(err.is_err());
+    assert_eq!(
+        std::fs::read(path).unwrap(),
+        std::fs::read(data("cube_ascii.stl")).unwrap()
+    );
+    let partial = path.with_file_name(format!(
+        ".{}.c360-partial",
+        path.file_name().unwrap().to_string_lossy()
+    ));
+    assert!(!partial.exists());
 }

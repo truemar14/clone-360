@@ -30,6 +30,8 @@ pub struct CleanupReport {
     pub removed_degenerate: usize,
     /// Vertices removed because no triangle referenced them.
     pub removed_unused: usize,
+    /// Remaining triangles with three distinct vertices but zero area (collinear corners).
+    pub zero_area: usize,
 }
 
 impl Mesh {
@@ -119,10 +121,13 @@ impl Mesh {
     }
 
     /// Weld vertices closer than `weld_tolerance`, drop triangles that become degenerate
-    /// (repeated vertex, or area so small that the triangle has no meaningful normal), and
-    /// drop vertices no triangle uses. Vertices with different per-vertex normals are never
-    /// merged, so flat-shaded and smooth-shaded meshes keep their shading.
-    /// the surviving vertex.
+    /// (two corners on the same vertex), and drop vertices no triangle uses. Vertices with
+    /// different per-vertex normals are never merged, so flat-shaded and smooth-shaded
+    /// meshes keep their shading.
+    ///
+    /// Zero-area triangles with three distinct vertices are counted in
+    /// [`CleanupReport::zero_area`] but kept: removing one would leave its neighbours with
+    /// T-junctions and open a closed mesh.
     pub fn cleanup(&mut self, weld_tolerance: f64) -> CleanupReport {
         let mut report = CleanupReport::default();
 
@@ -139,19 +144,19 @@ impl Mesh {
 
         let before = self.triangles.len();
         let positions = &self.positions;
-        // A triangle is degenerate if twice its area is below tol * longest edge, i.e. its
-        // height is below the tolerance (or exactly zero when no tolerance is given).
-        let min_height = weld_tolerance.max(0.0);
+        let mut zero_area = 0;
         self.triangles.retain_mut(|t| {
             *t = t.map(|v| remap[v as usize]);
             if t[0] == t[1] || t[1] == t[2] || t[0] == t[2] {
                 return false;
             }
             let [a, b, c] = t.map(|v| positions[v as usize]);
-            let doubled_area = (b - a).cross(&(c - a)).norm();
-            let longest = (b - a).norm().max((c - b).norm()).max((a - c).norm());
-            doubled_area > min_height * longest && doubled_area > 0.0
+            if (b - a).cross(&(c - a)).norm_squared() == 0.0 {
+                zero_area += 1;
+            }
+            true
         });
+        report.zero_area = zero_area;
         report.removed_degenerate = before - self.triangles.len();
 
         // Compact: keep only referenced vertices, in first-use order of the original array.
@@ -230,14 +235,16 @@ fn weld_map(positions: &[Point3], normals: &[Vector3], tol: f64) -> Vec<u32> {
         'search: for dx in -1..=1 {
             for dy in -1..=1 {
                 for dz in -1..=1 {
-                    if let Some(bucket) = grid.get(&[c[0] + dx, c[1] + dy, c[2] + dz])
-                        && let Some(&j) = bucket.iter().find(|&&j| {
-                            (positions[j as usize] - p).norm_squared() <= tol2
-                                && normals.get(i).is_none_or(|n| {
-                                    (normals[j as usize] - n).norm_squared() <= 1e-18
-                                })
-                        })
-                    {
+                    if let Some(bucket) = grid.get(&[
+                        c[0].saturating_add(dx),
+                        c[1].saturating_add(dy),
+                        c[2].saturating_add(dz),
+                    ]) && let Some(&j) = bucket.iter().find(|&&j| {
+                        (positions[j as usize] - p).norm_squared() <= tol2
+                            && normals
+                                .get(i)
+                                .is_none_or(|n| (normals[j as usize] - n).norm_squared() <= 1e-18)
+                    }) {
                         found = Some(j);
                         break 'search;
                     }
@@ -266,14 +273,16 @@ fn vector_key(v: &Vector3) -> [u64; 3] {
 
 /// Builds an indexed [`Mesh`] from a stream of triangle soup, as STL delivers it.
 ///
-/// Vertices with bit-identical coordinates are shared. When a triangle comes with a stored
-/// facet normal that points against its winding, the winding is flipped so the normal is
-/// believed: exporters get the normal right far more often than the vertex order.
+/// Vertices with bit-identical coordinates are shared. Vertex order is authoritative for
+/// orientation, as in the STL specification and in slicers; stored facet normals that
+/// point against the winding are only counted (see
+/// [`disagreeing_normals`](Self::disagreeing_normals)), because exporters that transform a
+/// mesh often leave its normals stale.
 #[derive(Debug, Default)]
 pub struct MeshBuilder {
     mesh: Mesh,
     index: HashMap<[u64; 3], u32>,
-    flipped: usize,
+    disagreeing: usize,
 }
 
 impl MeshBuilder {
@@ -297,20 +306,19 @@ impl MeshBuilder {
     /// Add a triangle, sharing vertices with earlier ones. `normal` is the stored facet
     /// normal, if the format has one.
     pub fn push_triangle(&mut self, corners: [Point3; 3], normal: Option<Vector3>) {
-        let mut t = corners.map(|p| self.vertex(p));
+        let t = corners.map(|p| self.vertex(p));
         if let Some(n) = normal {
             let winding = (corners[1] - corners[0]).cross(&(corners[2] - corners[0]));
             if n.dot(&winding) < 0.0 {
-                t.swap(1, 2);
-                self.flipped += 1;
+                self.disagreeing += 1;
             }
         }
         self.mesh.triangles.push(t);
     }
 
-    /// How many triangles were flipped to agree with their stored normal.
-    pub fn flipped(&self) -> usize {
-        self.flipped
+    /// How many triangles had a stored normal pointing against their winding.
+    pub fn disagreeing_normals(&self) -> usize {
+        self.disagreeing
     }
 
     /// Finish and return the mesh.
@@ -328,19 +336,19 @@ mod tests {
     }
 
     #[test]
-    fn builder_shares_vertices_and_trusts_normals() {
+    fn builder_shares_vertices_and_trusts_winding() {
         let mut b = MeshBuilder::new("quad");
         b.push_triangle([p(0., 0., 0.), p(1., 0., 0.), p(1., 1., 0.)], None);
-        // Clockwise as given, but the stored normal says +Z: it gets flipped.
+        // Clockwise as given, but the stored normal says +Z: counted, not flipped.
         b.push_triangle(
             [p(0., 0., 0.), p(0., 1., 0.), p(1., 1., 0.)],
             Some(Vector3::z()),
         );
-        assert_eq!(b.flipped(), 1);
+        assert_eq!(b.disagreeing_normals(), 1);
         let m = b.finish();
         assert_eq!(m.positions.len(), 4);
         assert_eq!(m.triangles.len(), 2);
-        assert!((m.face_normal(1) - Vector3::z()).norm() < 1e-12);
+        assert!((m.face_normal(1) + Vector3::z()).norm() < 1e-12);
         m.validate().unwrap();
     }
 
@@ -361,11 +369,23 @@ mod tests {
         };
         let r = m.cleanup(1e-6);
         assert_eq!(r.merged_vertices, 1);
-        assert_eq!(r.removed_degenerate, 2);
-        assert_eq!(r.removed_unused, 2);
-        assert_eq!(m.triangles, vec![[0, 1, 2]]);
-        assert_eq!(m.positions.len(), 3);
+        // Only the triangle with a repeated vertex goes; the sliver is kept and counted.
+        assert_eq!(r.removed_degenerate, 1);
+        assert_eq!(r.zero_area, 1);
+        assert_eq!(r.removed_unused, 1);
+        assert_eq!(m.triangles, vec![[0, 1, 2], [0, 3, 1]]);
+        assert_eq!(m.positions.len(), 4);
         m.validate().unwrap();
+    }
+
+    #[test]
+    fn weld_grid_does_not_overflow() {
+        let mut m = Mesh {
+            positions: vec![p(1e300, 0., 0.), p(-1e300, 1., 0.), p(0., 1e300, 0.)],
+            triangles: vec![[0, 1, 2]],
+            ..Mesh::default()
+        };
+        assert_eq!(m.cleanup(1e-12).merged_vertices, 0);
     }
 
     #[test]
