@@ -103,8 +103,9 @@ pub enum SkipReason {
 pub enum SolveStatus {
     /// Every applied constraint is satisfied. Some may be [redundant](SolveReport::redundant).
     Solved,
-    /// Some constraints contradict each other; see [`SolveReport::conflicting`]. The sketch
-    /// is left unchanged.
+    /// Some constraints contradict each other or fixed geometry; see
+    /// [`SolveReport::conflicting`] and [`SolveReport::inconsistent`]. The sketch is left
+    /// unchanged.
     OverConstrained,
     /// The solver did not converge and found no contradiction (for example the starting
     /// geometry is too far from any solution). The sketch is left unchanged.
@@ -129,6 +130,9 @@ pub struct SolveReport {
     pub conflicting: Vec<ConstraintId>,
     /// Constraints that could not be applied.
     pub skipped: Vec<(ConstraintId, SkipReason)>,
+    /// Fixed entities whose own geometry cannot hold (an arc whose end is off its circle).
+    /// Unfix them or correct the geometry; the solve reports `OverConstrained` meanwhile.
+    pub inconsistent: Vec<EntityId>,
     /// Entities that can still move (Fusion draws them blue; the rest black). Empty when
     /// analysis was skipped.
     pub under_constrained: Vec<EntityId>,
@@ -171,19 +175,24 @@ impl ConstraintSolver for Solver {
         let mut conflicting = std::mem::take(&mut sys.conflicting);
         let skipped = std::mem::take(&mut sys.skipped);
 
-        let solved = outcome.converged && conflicting.is_empty();
+        let inconsistent = std::mem::take(&mut sys.inconsistent);
+        let solved = outcome.converged && conflicting.is_empty() && inconsistent.is_empty();
         let mut dof = None;
         let mut under_constrained = Vec::new();
         if request.analyze || !solved {
             let rank = rank::analyze(&sys);
-            let blamed = rank
-                .dependent
-                .iter()
-                .filter_map(|&i| sys.equations[i].constraint);
-            if outcome.converged {
-                redundant.extend(blamed);
-            } else {
-                conflicting.extend(blamed);
+            for &i in &rank.dependent {
+                let Some(cid) = sys.equations[i].constraint else {
+                    continue;
+                };
+                // A dependent equation that holds is redundant. One that does not is a
+                // conflict only if its component stalled at a least-squares minimum; running
+                // out of iterations proves nothing.
+                if sys.residuals[i].abs() <= self.config.tolerance {
+                    redundant.push(cid);
+                } else if sys.stalled[i] {
+                    conflicting.push(cid);
+                }
             }
             dof = Some((sys.var_count() - rank.rank) as u32);
             for (id, _) in sketch.entities() {
@@ -200,11 +209,12 @@ impl ConstraintSolver for Solver {
         redundant.dedup();
         conflicting.sort_unstable();
         conflicting.dedup();
+        redundant.retain(|c| conflicting.binary_search(c).is_err());
 
         let status = if solved {
             sys.write_back(sketch);
             SolveStatus::Solved
-        } else if !conflicting.is_empty() {
+        } else if !conflicting.is_empty() || !inconsistent.is_empty() {
             SolveStatus::OverConstrained
         } else {
             SolveStatus::Failed
@@ -217,6 +227,7 @@ impl ConstraintSolver for Solver {
             redundant,
             conflicting,
             skipped,
+            inconsistent,
             under_constrained,
         }
     }

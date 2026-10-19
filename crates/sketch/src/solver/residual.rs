@@ -43,8 +43,10 @@ pub(crate) enum End {
     Line { at_end: bool },
     /// Counter-clockwise arc `[c, s, e]` at its start or end.
     Arc { at_end: bool },
-    /// Spline with `n` control points (2n slots) at its start or end.
-    Spline { n: usize, degree: u32, at_end: bool },
+    /// Spline with `n` control points; slots are the `min(n, 3)` control points nearest the
+    /// joint, listed from the joint inward (reversed for the spline's end). Clamped uniform
+    /// knots are symmetric, so the end of a spline is the start of its reversal.
+    Spline { n: usize, degree: u32 },
 }
 
 impl End {
@@ -52,7 +54,7 @@ impl End {
         match self {
             Self::Line { .. } => 4,
             Self::Arc { .. } => 6,
-            Self::Spline { n, .. } => 2 * n,
+            Self::Spline { n, .. } => 2 * n.min(3),
         }
     }
 
@@ -79,18 +81,11 @@ impl End {
                     (ccw, R::cst(1.0) / r)
                 }
             }
-            Self::Spline { n, degree, at_end } => {
-                let ctrl: Vec<[R; 2]> = (0..n).map(|i| [x[2 * i], x[2 * i + 1]]).collect();
-                let u = if at_end { 1.0 } else { 0.0 };
-                let [_, d1, d2] = spline::eval2(degree, &ctrl, u);
+            Self::Spline { n, degree } => {
+                let ctrl: Vec<[R; 2]> = (0..n.min(3)).map(|i| [x[2 * i], x[2 * i + 1]]).collect();
+                let (d1, d2) = spline::start_derivatives(n, degree, &ctrl);
                 let speed = norm(d1);
-                let k = cross(d1, d2) / (speed * speed * speed);
-                if at_end {
-                    // Reversing the direction flips the tangent and the curvature sign.
-                    ([-d1[0], -d1[1]], -k)
-                } else {
-                    (d1, k)
-                }
+                (d1, cross(d1, d2) / (speed * speed * speed))
             }
         }
     }
@@ -154,8 +149,10 @@ pub(crate) enum EqKind {
     EndTangent { a: End, b: End },
     /// `[end_a, end_b]`: curvature is continuous through the joint (G2, given G1).
     EndCurvature { a: End, b: End },
-    /// `[p(2), s(2), e(2)]`: `|p - s| - |p - e|`.
-    EquidistantEnds,
+    /// `[m(2), c(2), s(2), e(2)]`: coordinate `axis` of `m - (c + r·n̂)`, where `r = |s - c|`
+    /// and `n̂` is the unit right normal of the chord `s → e` (the arc midpoint direction for
+    /// a counter-clockwise arc of any sweep).
+    ArcMidpoint { axis: usize },
     /// `[p(2), q(2), line(4)]`: midpoint of `pq` on the line.
     SymmetricMid,
     /// `[p(2), q(2), line(4)]`: `pq` perpendicular to the line (scaled by `1/|line|`).
@@ -180,7 +177,7 @@ impl EqKind {
             TangentRoundRound { a, b, .. } => a.len() + b.len(),
             TangentLineEllipse { .. } => 9,
             EndTangent { a, b } | EndCurvature { a, b } => a.len() + b.len(),
-            EquidistantEnds => 6,
+            ArcMidpoint { .. } => 8,
             SymmetricMid | SymmetricPerp => 8,
         }
     }
@@ -267,7 +264,14 @@ impl EqKind {
                 let (_, kb) = b.frame(&x[a.len()..]);
                 ka + kb
             }
-            EquidistantEnds => dist(pt(0), pt(2)) - dist(pt(0), pt(4)),
+            ArcMidpoint { axis } => {
+                let (m, c, s, e) = (pt(0), pt(2), pt(4), pt(6));
+                let chord = sub(e, s);
+                let len = norm(chord);
+                let n = [chord[1] / len, -chord[0] / len];
+                let r = dist(s, c);
+                m[axis] - (c[axis] + r * n[axis])
+            }
             SymmetricMid => line_dist(mid(pt(0), pt(2)), pt(4), pt(6)),
             SymmetricPerp => {
                 let d = sub(pt(6), pt(4));
@@ -368,21 +372,14 @@ mod tests {
             EqKind::TangentLineEllipse { sign: -1.0 },
             EqKind::EndTangent {
                 a: End::Arc { at_end: true },
-                b: End::Spline {
-                    n: 4,
-                    degree: 3,
-                    at_end: false,
-                },
+                b: End::Spline { n: 4, degree: 3 },
             },
             EqKind::EndCurvature {
                 a: End::Line { at_end: false },
-                b: End::Spline {
-                    n: 5,
-                    degree: 3,
-                    at_end: true,
-                },
+                b: End::Spline { n: 5, degree: 3 },
             },
-            EqKind::EquidistantEnds,
+            EqKind::ArcMidpoint { axis: 0 },
+            EqKind::ArcMidpoint { axis: 1 },
             EqKind::SymmetricMid,
             EqKind::SymmetricPerp,
         ];

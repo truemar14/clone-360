@@ -55,6 +55,14 @@ pub(crate) struct System {
     pub conflicting: Vec<ConstraintId>,
     /// Constraints that could not be applied.
     pub skipped: Vec<(ConstraintId, SkipReason)>,
+    /// Fixed entities whose own geometry is inconsistent (an arc whose end is off its
+    /// circle), so they can never be satisfied.
+    pub inconsistent: Vec<EntityId>,
+    /// Final residual of each equation, filled by the iteration.
+    pub residuals: Vec<f64>,
+    /// Per equation: whether its component stopped at a point where no step reduced the
+    /// residual (a least-squares minimum), as opposed to running out of iterations.
+    pub stalled: Vec<bool>,
 }
 
 struct Dsu {
@@ -159,6 +167,8 @@ struct Builder<'a> {
     entity_first: Vec<u32>,
     dsu: Dsu,
     sys: System,
+    /// Per entity index: the entity exists and every point it references is a live point.
+    valid: Vec<bool>,
 }
 
 /// Build the system for `sketch`.
@@ -187,6 +197,18 @@ pub(crate) fn build(sketch: &Sketch, request: &SolveRequest<'_>, config: &Solver
         }
     }
     let n_raw = raw_values.len();
+
+    // `Sketch::entity_mut` allows edits that leave dangling or wrong-kind references; such
+    // entities, and constraints on them, are skipped instead of trusted.
+    let mut valid = vec![false; sketch.entity_capacity()];
+    for (id, e) in sketch.entities() {
+        let points = e.kind.defining_points();
+        let spline_ok = !matches!(e.kind, EntityKind::Spline { .. }) || points.len() >= 2;
+        valid[id.index()] = spline_ok
+            && points
+                .iter()
+                .all(|p| sketch.entity(*p).is_some_and(|q| q.kind.is_point()));
+    }
 
     // Fixed parameters: a fixed entity pins its own scalars and its defining points.
     let mut fixed = vec![false; n_raw];
@@ -256,12 +278,18 @@ pub(crate) fn build(sketch: &Sketch, request: &SolveRequest<'_>, config: &Solver
             redundant: Vec::new(),
             conflicting: Vec::new(),
             skipped: Vec::new(),
+            inconsistent: Vec::new(),
+            residuals: Vec::new(),
+            stalled: Vec::new(),
         },
+        valid,
     };
 
     // Pass 1: substitutions.
     for (cid, c) in sketch.constraints() {
-        b.substitute(cid, c);
+        if b.applicable(c) {
+            b.substitute(cid, c);
+        }
     }
 
     // Classes and variables. A class's starting value is its fixed value, else the mean of
@@ -311,16 +339,23 @@ pub(crate) fn build(sketch: &Sketch, request: &SolveRequest<'_>, config: &Solver
     b.sys.entity_first = b.entity_first.clone();
 
     // Pass 2: equations. Internal arc equations first, so rank analysis blames constraints.
-    for (_, e) in sketch.entities() {
-        if let EntityKind::Arc { center, start, end } = e.kind {
-            let mut raws = b.point(end).to_vec();
-            raws.extend(b.point(center));
-            raws.extend(b.point(start));
-            b.push(None, EqKind::OnRound(Round::Arc), &raws);
+    for (id, e) in sketch.entities() {
+        if let EntityKind::Arc { center, start, end } = e.kind
+            && b.valid[id.index()]
+        {
+            let raws = [b.point(end), b.point(center), b.point(start)].concat();
+            if !b.push(None, EqKind::OnRound(Round::Arc), &raws) {
+                b.sys.inconsistent.push(id);
+            }
         }
     }
     for (cid, c) in sketch.constraints() {
-        if let Err(reason) = b.equations(cid, c) {
+        let result = if b.applicable(c) {
+            b.equations(cid, c)
+        } else {
+            Err(SkipReason::InvalidReference)
+        };
+        if let Err(reason) = result {
             b.sys.skipped.push((cid, reason));
         }
     }
@@ -336,8 +371,10 @@ impl Builder<'_> {
         self.sketch.entity(id).map(|e| &e.kind)
     }
 
-    /// Raw x/y of a point entity (callers have validated the kind).
+    /// Raw x/y of a point entity. Only called for points of applicable constraints and
+    /// valid entities, which `applicable` and `valid` have checked.
     fn point(&self, id: EntityId) -> [u32; 2] {
+        debug_assert!(self.is_point(id), "{id:?} is not a point");
         let f = self.entity_first[id.index()];
         [f, f + 1]
     }
@@ -364,13 +401,22 @@ impl Builder<'_> {
         Merge::Merged
     }
 
+    /// Whether a constraint's entities are all valid and of supported kinds.
+    fn applicable(&self, c: &Constraint) -> bool {
+        c.entities()
+            .iter()
+            .all(|e| self.valid.get(e.index()).copied().unwrap_or(false))
+            && self.sketch.validate(c).is_ok()
+    }
+
+    /// Merge parameter pairs for one constraint. It is redundant only if it merged nothing,
+    /// and conflicting if any pair contradicts fixed values.
     fn same(&mut self, cid: ConstraintId, pairs: &[(u32, u32)]) {
-        for &(a, b) in pairs {
-            match self.merge(a, b) {
-                Merge::Merged => {}
-                Merge::AlreadySame => self.sys.redundant.push(cid),
-                Merge::Conflict => self.sys.conflicting.push(cid),
-            }
+        let outcomes: Vec<Merge> = pairs.iter().map(|&(a, b)| self.merge(a, b)).collect();
+        if outcomes.iter().any(|m| matches!(m, Merge::Conflict)) {
+            self.sys.conflicting.push(cid);
+        } else if outcomes.iter().all(|m| matches!(m, Merge::AlreadySame)) {
+            self.sys.redundant.push(cid);
         }
     }
 
@@ -455,7 +501,8 @@ impl Builder<'_> {
         kind.eval(&self.values(raws))
     }
 
-    fn push(&mut self, constraint: Option<ConstraintId>, kind: EqKind, raws: &[u32]) {
+    /// Add an equation. Returns `false` if every input is fixed and the equation is violated.
+    fn push(&mut self, constraint: Option<ConstraintId>, kind: EqKind, raws: &[u32]) -> bool {
         debug_assert_eq!(kind.arity(), raws.len(), "{kind:?}");
         let slots: Vec<Slot> = raws
             .iter()
@@ -469,20 +516,22 @@ impl Builder<'_> {
             .collect();
         if slots.iter().all(|s| matches!(s, Slot::Const(_))) {
             // Nothing can move: the equation either already holds or contradicts fixed geometry.
+            let holds = self.eval(&kind, raws).abs() <= self.tolerance.max(1e-9);
             if let Some(cid) = constraint {
-                if self.eval(&kind, raws).abs() <= self.tolerance.max(1e-9) {
+                if holds {
                     self.sys.redundant.push(cid);
                 } else {
                     self.sys.conflicting.push(cid);
                 }
             }
-            return;
+            return holds;
         }
         self.sys.equations.push(Equation {
             constraint,
             kind,
             slots,
         });
+        true
     }
 
     fn line(&self, id: EntityId) -> Option<Vec<u32>> {
@@ -554,12 +603,19 @@ impl Builder<'_> {
                 control_points,
                 degree,
             } => {
-                let v = control_points.iter().flat_map(|p| self.point(*p)).collect();
+                // The end frame depends only on the (up to) three control points at that end,
+                // listed from the joint inward.
+                let k = control_points.len().min(3);
+                let near: Vec<EntityId> = if at_end {
+                    control_points.iter().rev().take(k).copied().collect()
+                } else {
+                    control_points[..k].to_vec()
+                };
+                let v = near.iter().flat_map(|p| self.point(*p)).collect();
                 Some((
                     End::Spline {
                         n: control_points.len(),
                         degree: *degree,
-                        at_end,
                     },
                     v,
                 ))
@@ -646,8 +702,11 @@ impl Builder<'_> {
                     self.push(id, EqKind::Mid, &[p[1], l[1], l[3]]);
                 } else if let Some(EntityKind::Arc { center, start, end }) = self.kind(*curve) {
                     let (c, s, e) = (self.point(*center), self.point(*start), self.point(*end));
-                    self.push(id, EqKind::OnRound(Round::Arc), &[p, c, s].concat());
-                    self.push(id, EqKind::EquidistantEnds, &[p, s, e].concat());
+                    // `p = c + r · n̂`, with n̂ the right normal of the chord start→end: the
+                    // midpoint of a counter-clockwise arc for every sweep, so no branch to pick.
+                    let raws = [p, c, s, e].concat();
+                    self.push(id, EqKind::ArcMidpoint { axis: 0 }, &raws);
+                    self.push(id, EqKind::ArcMidpoint { axis: 1 }, &raws);
                 } else {
                     return Err(bad);
                 }
@@ -724,10 +783,7 @@ impl Builder<'_> {
             Distance { a, b, value } => {
                 let v = self.length(value)?;
                 match (self.is_point(*a), self.is_point(*b)) {
-                    (true, true) => {
-                        let r = cat(&self.point(*a), &self.point(*b));
-                        self.push(id, EqKind::PointPointDistance { target: v }, &r);
-                    }
+                    (true, true) => self.point_distance(cid, self.point(*a), self.point(*b), v),
                     (true, false) | (false, true) => {
                         let (p, l) = if self.is_point(*a) {
                             (*a, *b)
@@ -762,7 +818,7 @@ impl Builder<'_> {
             Length { line, value } => {
                 let v = self.length(value)?;
                 let l = self.line(*line).ok_or(bad)?;
-                self.push(id, EqKind::PointPointDistance { target: v }, &l);
+                self.point_distance(cid, [l[0], l[1]], [l[2], l[3]], v);
             }
             HorizontalDistance { a, b, value } | VerticalDistance { a, b, value } => {
                 let v = self.length(value)?;
@@ -777,6 +833,9 @@ impl Builder<'_> {
             }
             Radius { curve, value } | Diameter { curve, value } => {
                 let v = self.length(value)?;
+                if v <= 0.0 {
+                    return Err(SkipReason::InvalidValue);
+                }
                 let (round, r) = self.round(*curve).ok_or(bad)?;
                 let scale = if matches!(c, Diameter { .. }) {
                     2.0
@@ -798,6 +857,21 @@ impl Builder<'_> {
             | VerticalPoints(..) => {}
         }
         Ok(())
+    }
+
+    /// `|a - b| = v`. A zero distance is two coordinate equations: `|a - b|` has no useful
+    /// gradient at zero and would count as one equation instead of two.
+    fn point_distance(&mut self, id: ConstraintId, a: [u32; 2], b: [u32; 2], v: f64) {
+        if v == 0.0 {
+            self.push(Some(id), EqKind::Diff { target: 0.0 }, &[a[0], b[0]]);
+            self.push(Some(id), EqKind::Diff { target: 0.0 }, &[a[1], b[1]]);
+        } else {
+            self.push(
+                Some(id),
+                EqKind::PointPointDistance { target: v },
+                &[a, b].concat(),
+            );
+        }
     }
 
     fn tangent(

@@ -125,6 +125,8 @@ pub(crate) fn solve(sys: &mut System, config: &SolverConfig) -> Outcome {
         converged: true,
     };
     let mut ev = Evaluator::new();
+    sys.residuals = vec![0.0; sys.equations.len()];
+    sys.stalled = vec![false; sys.equations.len()];
     for eqs in &comps {
         let o = solve_component(sys, eqs, config, &mut ev);
         outcome.iterations = outcome.iterations.max(o.iterations);
@@ -134,9 +136,9 @@ pub(crate) fn solve(sys: &mut System, config: &SolverConfig) -> Outcome {
     outcome
 }
 
-fn residuals(sys: &System, eqs: &[usize], x: &[f64], ev: &mut Evaluator, f: &mut [f64]) {
+fn residuals(sys: &System, eqs: &[usize], ev: &mut Evaluator, f: &mut [f64]) {
     for (fi, &e) in f.iter_mut().zip(eqs) {
-        *fi = ev.value(&sys.equations[e], x);
+        *fi = ev.value(&sys.equations[e], &sys.vars);
     }
 }
 
@@ -192,19 +194,21 @@ fn solve_component(
         }),
     );
 
-    let mut x = sys.vars.clone();
+    // The iterate lives in `sys.vars` (only this component's entries change); `base` holds
+    // the accepted values so a rejected trial step can be undone.
+    let mut base: Vec<f64> = vars.iter().map(|&v| sys.vars[v as usize]).collect();
     let mut f = vec![0.0; m];
-    residuals(sys, eqs, &x, ev, &mut f);
+    residuals(sys, eqs, ev, &mut f);
     let mut err = norm_squared(&f);
 
     let mut grad: Vec<(u32, f64)> = Vec::new();
     // Per local variable: (row, ∂f_row/∂var) for the current Jacobian.
     let mut cols: Vec<Vec<(usize, f64)>> = vec![Vec::new(); vars.len()];
-    let mut x_new = x.clone();
     let mut f_new = vec![0.0; m];
     let mut y = vec![0.0; m];
     let mut lambda: f64 = 0.0;
     let mut iterations = 0;
+    let mut stalled = false;
 
     let converged = loop {
         if max_abs(&f) <= config.tolerance {
@@ -221,7 +225,7 @@ fn solve_component(
         }
         for (i, &e) in eqs.iter().enumerate() {
             grad.clear();
-            ev.gradient(&sys.equations[e], &x, &mut grad);
+            ev.gradient(&sys.equations[e], &sys.vars, &mut grad);
             for &(v, d) in &grad {
                 cols[local(v)].push((i, d));
             }
@@ -237,7 +241,9 @@ fn solve_component(
         }
         let max_diag = ldl.max_diagonal();
         if max_diag <= 0.0 {
-            break false; // all gradients vanish: nothing can reduce the residual
+            // All gradients vanish: nothing can reduce the residual.
+            stalled = true;
+            break false;
         }
         let lambda_min = 1e-12 * max_diag;
         lambda = lambda.max(lambda_min);
@@ -254,16 +260,17 @@ fn solve_component(
                 *yi = -fi;
             }
             ldl.solve(&mut y);
-            x_new.copy_from_slice(&x);
             for (k, col) in cols.iter().enumerate() {
                 let v = vars[k] as usize;
                 let step: f64 = col.iter().map(|&(i, d)| d * y[i]).sum();
-                x_new[v] += sys.weights[v] * step;
+                sys.vars[v] = base[k] + sys.weights[v] * step;
             }
-            residuals(sys, eqs, &x_new, ev, &mut f_new);
+            residuals(sys, eqs, ev, &mut f_new);
             let err_new = norm_squared(&f_new);
             if err_new.is_finite() && err_new < err {
-                std::mem::swap(&mut x, &mut x_new);
+                for (k, &v) in vars.iter().enumerate() {
+                    base[k] = sys.vars[v as usize];
+                }
                 std::mem::swap(&mut f, &mut f_new);
                 err = err_new;
                 lambda = (lambda * 0.1).max(lambda_min);
@@ -274,13 +281,19 @@ fn solve_component(
                 break false;
             }
         };
+        // Leave `sys.vars` at the accepted point (a rejected trial may have overwritten it).
+        for (k, &v) in vars.iter().enumerate() {
+            sys.vars[v as usize] = base[k];
+        }
         if !accepted {
+            stalled = true;
             break max_abs(&f) <= config.tolerance;
         }
     };
 
-    for &v in &vars {
-        sys.vars[v as usize] = x[v as usize];
+    for (i, &e) in eqs.iter().enumerate() {
+        sys.residuals[e] = f[i];
+        sys.stalled[e] = stalled && !converged;
     }
     Outcome {
         iterations,

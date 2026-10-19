@@ -446,7 +446,7 @@ impl Sketch {
             .map(|_| ())
     }
 
-    fn validate(&self, c: &Constraint) -> Result<(), SketchError> {
+    pub(crate) fn validate(&self, c: &Constraint) -> Result<(), SketchError> {
         use Constraint::*;
         let name = c.name();
         for e in c.entities() {
@@ -520,7 +520,39 @@ impl Sketch {
                 for e in [a, b] {
                     self.expect(*e, name, "curve", EntityKind::is_curve)?;
                 }
-                Ok(())
+                let (ka, kb) = (self.kind(*a)?, self.kind(*b)?);
+                let is_line = |k: &EntityKind| matches!(k, EntityKind::Line { .. });
+                let is_ellipse = |k: &EntityKind| matches!(k, EntityKind::Ellipse { .. });
+                let is_spline = |k: &EntityKind| matches!(k, EntityKind::Spline { .. });
+                let open = |k: &EntityKind| {
+                    matches!(
+                        k,
+                        EntityKind::Line { .. }
+                            | EntityKind::Arc { .. }
+                            | EntityKind::Spline { .. }
+                    )
+                };
+                let ok = if matches!(c, Tangent(..)) {
+                    // Analytic cases, or G1 at a shared endpoint of two open curves.
+                    (is_line(ka) && (is_round(kb) || is_ellipse(kb)))
+                        || (is_line(kb) && (is_round(ka) || is_ellipse(ka)))
+                        || (is_round(ka) && is_round(kb))
+                        || (open(ka) && open(kb) && (is_spline(ka) || is_spline(kb)))
+                } else {
+                    open(ka) && open(kb) && (is_spline(ka) || is_spline(kb))
+                };
+                if ok {
+                    Ok(())
+                } else if matches!(c, Tangent(..)) {
+                    Err(SketchError::Unsupported(
+                        "tangent needs a line or circle/arc with a circle, arc or ellipse, or a \
+                         spline with a line, arc or spline sharing an endpoint",
+                    ))
+                } else {
+                    Err(SketchError::Unsupported(
+                        "curvature needs a spline and a line, arc or spline sharing an endpoint",
+                    ))
+                }
             }
             Equal(a, b) => {
                 distinct(a, b)?;

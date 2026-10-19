@@ -344,3 +344,154 @@ fn independent_components_solve_separately() {
     assert_eq!(r.status, SolveStatus::Solved);
     assert_eq!(r.dof, Some(5 * 3));
 }
+
+#[test]
+fn running_out_of_iterations_is_a_failure_not_a_conflict() {
+    let mut s = Sketch::default();
+    let l = s.add_line_between(p(0.0, 0.0), p(1.0, 0.3));
+    let m = s.add_line_between(p(0.0, 2.0), p(3.0, 2.5));
+    add(
+        &mut s,
+        Constraint::Length {
+            line: l,
+            value: 5.0.into(),
+        },
+    );
+    let dup = add(
+        &mut s,
+        Constraint::Length {
+            line: l,
+            value: 5.0.into(),
+        },
+    );
+    add(
+        &mut s,
+        Constraint::Angle {
+            a: l,
+            b: m,
+            value: 1.0.into(),
+        },
+    );
+    let solver = Solver::new(c360_sketch::SolverConfig {
+        max_iterations: 1,
+        ..Default::default()
+    });
+    let r = solver.solve(&mut s, &SolveRequest::default());
+    assert_eq!(r.status, SolveStatus::Failed, "{r:?}");
+    assert!(r.conflicting.is_empty());
+    // With enough iterations the duplicate is merely redundant.
+    let r = solve(&mut s);
+    assert_eq!(r.status, SolveStatus::Solved);
+    assert_eq!(r.redundant, vec![dup]);
+}
+
+#[test]
+fn zero_distance_pins_both_coordinates() {
+    let mut s = Sketch::default();
+    let a = s.add_point(p(0.0, 0.0));
+    s.set_fixed(a, true).unwrap();
+    let b = s.add_point(p(1.0, 2.0));
+    add(
+        &mut s,
+        Constraint::Distance {
+            a,
+            b,
+            value: 0.0.into(),
+        },
+    );
+    let r = solve(&mut s);
+    assert_eq!(r.status, SolveStatus::Solved);
+    assert_eq!(r.dof, Some(0));
+    assert!(r.is_fully_constrained(b));
+    assert!((pt(&s, b) - p(0.0, 0.0)).norm() < EPS);
+}
+
+#[test]
+fn partially_new_substitution_is_not_redundant() {
+    let mut s = Sketch::default();
+    let a = s.add_point(p(0.0, 0.0));
+    let b = s.add_point(p(1.0, 0.0));
+    add(&mut s, Constraint::HorizontalPoints(a, b));
+    add(&mut s, Constraint::Coincident(a, b));
+    let r = solve(&mut s);
+    assert_eq!(r.status, SolveStatus::Solved);
+    assert!(r.redundant.is_empty(), "{r:?}");
+    assert_eq!(pt(&s, a), pt(&s, b));
+}
+
+#[test]
+fn unsupported_tangent_combinations_are_rejected_up_front() {
+    let mut s = Sketch::default();
+    let e = s.add_ellipse(p(0.0, 0.0), 3.0, 1.0, 0.0);
+    let c = s.add_circle(p(5.0, 0.0), 1.0);
+    let l1 = s.add_line_between(p(0.0, 0.0), p(1.0, 0.0));
+    let l2 = s.add_line_between(p(1.0, 0.0), p(2.0, 1.0));
+    let arc = s.add_arc(p(0.0, 5.0), p(1.0, 5.0), p(0.0, 6.0));
+    assert!(s.add_constraint(Constraint::Tangent(e, c)).is_err());
+    assert!(s.add_constraint(Constraint::Tangent(l1, l2)).is_err());
+    assert!(s.add_constraint(Constraint::Curvature(l1, arc)).is_err());
+    assert!(s.add_constraint(Constraint::Tangent(l1, e)).is_ok());
+}
+
+#[test]
+fn broken_references_are_skipped_not_panics() {
+    let mut s = Sketch::default();
+    let l = s.add_line_between(p(0.0, 0.0), p(1.0, 0.3));
+    let h = add(&mut s, Constraint::Horizontal(l));
+    let len = add(
+        &mut s,
+        Constraint::Length {
+            line: l,
+            value: 2.0.into(),
+        },
+    );
+    // Repoint the line at an id that does not exist.
+    if let EntityKind::Line { end, .. } = &mut s.entity_mut(l).unwrap().kind {
+        *end = EntityId(999);
+    }
+    let r = solve(&mut s);
+    assert_eq!(r.status, SolveStatus::Solved);
+    assert_eq!(
+        r.skipped,
+        vec![
+            (h, SkipReason::InvalidReference),
+            (len, SkipReason::InvalidReference)
+        ]
+    );
+}
+
+#[test]
+fn inconsistent_fixed_arc_is_reported() {
+    let mut s = Sketch::default();
+    let arc = s.add_arc(p(0.0, 0.0), p(2.0, 0.0), p(0.0, 3.0));
+    s.set_fixed(arc, true).unwrap();
+    let r = solve(&mut s);
+    assert_eq!(r.status, SolveStatus::OverConstrained);
+    assert_eq!(r.inconsistent, vec![arc]);
+}
+
+#[test]
+fn arc_midpoint_has_no_antipodal_branch() {
+    for (start, end) in [(p(2.0, 0.0), p(0.0, 2.0)), (p(0.0, 2.0), p(2.0, 0.0))] {
+        let mut s = Sketch::default();
+        let arc = s.add_arc(p(0.0, 0.0), start, end);
+        s.set_fixed(arc, true).unwrap();
+        // Drawn on the far side of the circle from the arc's midpoint (for the short arc).
+        let m = s.add_point(p(-1.6, -1.2));
+        add(
+            &mut s,
+            Constraint::Midpoint {
+                point: m,
+                curve: arc,
+            },
+        );
+        assert_eq!(solve(&mut s).status, SolveStatus::Solved);
+        let q = pt(&s, m);
+        let expected = if start.x > 0.0 {
+            p(2f64.sqrt(), 2f64.sqrt()) // quarter arc: midpoint at 45 degrees
+        } else {
+            p(-(2f64.sqrt()), -(2f64.sqrt())) // three-quarter arc: midpoint at 225 degrees
+        };
+        assert!((q - expected).norm() < EPS, "{q} vs {expected}");
+    }
+}

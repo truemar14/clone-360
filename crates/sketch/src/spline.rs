@@ -73,7 +73,39 @@ fn hodograph<R: Real>(knots: &[f64], p: usize, ctrl: &[[R; 2]]) -> (Vec<f64>, Ve
     (knots[1..knots.len() - 1].to_vec(), q)
 }
 
+/// First and second derivative at the start of a clamped uniform spline with `n` control
+/// points, given only its first `min(n, 3)` control points (all the start depends on).
+pub(crate) fn start_derivatives<R: Real>(
+    n: usize,
+    degree: u32,
+    ctrl: &[[R; 2]],
+) -> ([R; 2], [R; 2]) {
+    let p = effective_degree(n, degree);
+    let u = clamped_knots(n, p);
+    let leg = |i: usize, den: f64| {
+        let s = R::cst(p as f64 / den);
+        [
+            s * (ctrl[i + 1][0] - ctrl[i][0]),
+            s * (ctrl[i + 1][1] - ctrl[i][1]),
+        ]
+    };
+    let q0 = leg(0, u[p + 1] - u[1]);
+    if p < 2 {
+        return (q0, [R::cst(0.0), R::cst(0.0)]);
+    }
+    let q1 = leg(1, u[p + 2] - u[2]);
+    let s = R::cst((p - 1) as f64 / (u[p + 1] - u[2]));
+    (q0, [s * (q1[0] - q0[0]), s * (q1[1] - q0[1])])
+}
+
 /// Point, first and second derivative of the spline at `u ∈ [0, 1]`.
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "used by tests; profiles will flatten splines with it"
+    )
+)]
 pub(crate) fn eval2<R: Real>(degree: u32, ctrl: &[[R; 2]], u: f64) -> [[R; 2]; 3] {
     let n = ctrl.len();
     let p = effective_degree(n, degree);
@@ -108,6 +140,29 @@ mod tests {
         assert!((dd0[0] - 6.0).abs() < 1e-12 && (dd0[1] + 12.0).abs() < 1e-12);
         let [mid, _, _] = eval2(3, &ctrl, 0.5);
         assert!((mid[0] - 2.0).abs() < 1e-12 && (mid[1] - 1.5).abs() < 1e-12);
+    }
+
+    #[test]
+    fn start_derivatives_match_full_evaluation_at_both_ends() {
+        for n in 2..8 {
+            for degree in 1..5 {
+                let ctrl: Vec<[f64; 2]> = (0..n)
+                    .map(|i| [i as f64 * 1.3, ((i * i) % 5) as f64])
+                    .collect();
+                let [_, d1, d2] = eval2(degree, &ctrl, 0.0);
+                let (s1, s2) = start_derivatives(n, degree, &ctrl[..n.min(3)]);
+                for i in 0..2 {
+                    assert!((d1[i] - s1[i]).abs() < 1e-9 && (d2[i] - s2[i]).abs() < 1e-9);
+                }
+                // The end of the curve is the start of the reversed control polygon.
+                let rev: Vec<[f64; 2]> = ctrl.iter().rev().copied().collect();
+                let [_, e1, e2] = eval2(degree, &ctrl, 1.0);
+                let (r1, r2) = start_derivatives(n, degree, &rev[..n.min(3)]);
+                for i in 0..2 {
+                    assert!((e1[i] + r1[i]).abs() < 1e-9 && (e2[i] - r2[i]).abs() < 1e-9);
+                }
+            }
+        }
     }
 
     #[test]

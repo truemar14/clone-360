@@ -72,6 +72,8 @@ pub(crate) fn analyze(sys: &System) -> Rank {
     let mut basis: Vec<Row> = Vec::new();
     let mut pivot_of_col: Vec<Option<usize>> = vec![None; n];
     let mut pivot_cols: Vec<u32> = Vec::new();
+    // Per column: basis rows that may have an entry there (a superset; checked on use).
+    let mut col_rows: Vec<Vec<usize>> = vec![Vec::new(); n];
     let mut dependent = Vec::new();
 
     for (index, eq) in sys.equations.iter().enumerate() {
@@ -107,13 +109,25 @@ pub(crate) fn analyze(sys: &System) -> Rank {
         for e in &mut r {
             e.1 /= pv;
         }
-        for b in &mut basis {
-            let v = get(b, pc);
+        let mut touched = std::mem::take(&mut col_rows[pc as usize]);
+        touched.sort_unstable();
+        touched.dedup();
+        for k in touched {
+            let v = get(&basis[k], pc);
             if v != 0.0 {
-                *b = axpy(b, -v, &r);
+                basis[k] = axpy(&basis[k], -v, &r);
+                for &(c, _) in &r {
+                    if c != pc {
+                        col_rows[c as usize].push(k);
+                    }
+                }
             }
         }
-        pivot_of_col[pc as usize] = Some(basis.len());
+        let k = basis.len();
+        for &(c, _) in &r {
+            col_rows[c as usize].push(k);
+        }
+        pivot_of_col[pc as usize] = Some(k);
         pivot_cols.push(pc);
         basis.push(r);
     }

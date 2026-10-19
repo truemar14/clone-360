@@ -59,15 +59,22 @@ FreeCAD PlaneGCS's subsystem decomposition and Levenberg–Marquardt damping.
 7. **Analysis.** After a full solve (or any failed solve), the Jacobian is reduced to sparse
    row echelon form, rows taken in equation order (internal equations, then constraints in
    creation order). A row that reduces to zero depends on earlier rows, so the *newest*
-   constraint of a dependent set is reported: as `redundant` if the solve converged, or
-   `conflicting` if it did not. `dof = variables − rank`. A variable is determined when its
+   constraint of a dependent set is reported: as `redundant` if its equation holds, or as
+   `conflicting` if it does not and the iteration stalled at a least-squares minimum (running
+   out of iterations proves nothing and is reported as `Failed`). `dof = variables − rank`. A variable is determined when its
    unit vector lies in the row space (its pivot row has no free-column entries); entities
    with an undetermined parameter are listed in `under_constrained` (Fusion's blue vs black
    geometry).
 8. **Failure handling.** If the solve does not converge the sketch is left unchanged and the
    report says why (`OverConstrained` with the conflicting constraints, or `Failed`).
-   Constraints that cannot be applied (unresolved expression, tangency between curve types
-   that need a shared endpoint) are listed in `skipped` and do not block the rest.
+   Constraints that cannot be applied (unresolved expression, tangency between curves that
+   need a shared endpoint but have none, references broken through `entity_mut`) are listed
+   in `skipped` and do not block the rest. A fixed arc whose end is off its circle is listed
+   in `inconsistent`.
+9. **Linear algebra.** `J W Jᵀ` couples two equations only when they share a variable, so the
+   step is solved with a sparse `L D Lᵀ` factorisation (greedy minimum-degree ordering on the
+   elimination graph). Ordering and symbolic analysis run once per component per solve;
+   each iteration only refactors numerically.
 
 ### Residuals
 
@@ -78,16 +85,16 @@ FreeCAD PlaneGCS's subsystem decomposition and Levenberg–Marquardt damping.
 | coincident point–ellipse | distance-scaled implicit form, exact on circles |
 | collinear | both endpoints of line 2 on line 1 |
 | midpoint (line) | `p − (a + b)/2` per axis |
-| midpoint (arc) | on the circle and equidistant from the endpoints |
+| midpoint (arc) | `m − (c + r·n̂)` per axis, `n̂` the right normal of the chord start→end (unique for any sweep) |
 | parallel / perpendicular | sine / cosine of the angle between the lines |
 | tangent line–circle/arc | signed centre distance `∓ r` |
 | tangent circle–circle | centre distance `− (r₁ + r₂)` or `− |r₁ − r₂|` |
 | tangent line–ellipse | signed centre distance `−` ellipse support function |
 | tangent at shared endpoint | cross product of unit end tangents (G1) |
-| curvature | G1 plus `κ₁ + κ₂ = 0` with curvatures signed along the direction away from the joint |
+| curvature | G1 plus `κ₁ + κ₂ = 0` with curvatures signed along the direction away from the joint; a spline end reads only its three nearest control points |
 | equal | length difference / radius difference (substituted for circles, ellipses) |
 | symmetric | midpoint on the axis, connecting segment perpendicular to the axis |
-| distance / length | `|a − b| − d`; point–line and line–line use the signed distance with the current side |
+| distance / length | `|a − b| − d` (two coordinate equations when `d = 0`); point–line and line–line use the signed distance with the current side |
 | horizontal/vertical distance | coordinate difference with the current sign |
 | radius / diameter | `r − d`, `2r − d` |
 | angle | `atan2(cross, dot) − θ`, wrapped, nearest quadrant kept |
@@ -96,7 +103,21 @@ FreeCAD PlaneGCS's subsystem decomposition and Levenberg–Marquardt damping.
 
 Not yet implemented; see the follow-up commits on this PR.
 
+## Performance
+
+`cargo bench -p c360-sketch` runs criterion benchmarks on two 500-constraint sketches
+(`benches/scenarios.rs`), solving from a perturbed drawing. Target: under 16 ms (one frame at
+60 Hz). On a cloud VM core:
+
+| Sketch | Solve | Solve + analysis | Drag frame |
+|---|---|---|---|
+| mixed chain (rectangles, circles, tangent lines; 504 constraints) | 0.6 ms | 0.8 ms | 0.6 ms |
+| coupled chain (no substitutions, one 504-equation component) | 1.8 ms | 2.2 ms | 1.8 ms |
+
 ## Testing
 
 `cargo test -p c360-sketch` runs unit tests (dual numbers vs finite differences for every
-residual, spline evaluation, model editing) and end-to-end solver tests in `tests/`.
+residual, spline evaluation, sparse factorisation vs dense Cholesky, model editing),
+per-constraint geometric tests in `tests/constraints.rs`, solver behaviour (drag,
+redundancy, conflicts, failures) in `tests/solver.rs`, and checks that the benchmark sketches
+solve fully constrained.
