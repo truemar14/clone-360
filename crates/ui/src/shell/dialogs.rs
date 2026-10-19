@@ -19,8 +19,12 @@ pub(super) struct DialogState {
     pub(super) parameters: bool,
     pub(super) preferences: bool,
     pub(super) shortcuts: bool,
-    /// Expression text being edited, per parameter name.
-    buffers: HashMap<String, String>,
+    /// Expression fields being edited, keyed by table and parameter name (a favorite is
+    /// shown in two tables, and each copy needs its own field).
+    buffers: HashMap<(String, String), ExprBuffer>,
+    /// UI scale while its slider is dragged; applied on release so the slider does not
+    /// move under the pointer as the zoom changes.
+    ui_scale_drag: Option<f32>,
     new_name: String,
     new_expression: String,
     new_error: Option<String>,
@@ -36,6 +40,15 @@ pub(super) fn show(shell: &mut Shell, ctx: &egui::Context, viewport: egui::Rect)
     if shell.dialogs.shortcuts {
         shortcuts(shell, ctx, viewport);
     }
+}
+
+/// Text typed into a parameter's expression field.
+#[derive(Debug, Clone)]
+struct ExprBuffer {
+    text: String,
+    /// The expression the field started from. If the parameter changes underneath (undo,
+    /// redo, the other copy of a favorite) the edit is dropped rather than applied.
+    original: String,
 }
 
 /// What the parameter table asked for this frame.
@@ -136,7 +149,6 @@ fn parameters(shell: &mut Shell, ctx: &egui::Context, viewport: egui::Rect) {
 
 fn apply_param_edits(shell: &mut Shell, edits: ParamEdits) {
     for (name, expression) in edits.expressions {
-        shell.dialogs.buffers.remove(&name);
         shell.edit("Change Parameter", |d| {
             if let Some(p) = d.parameters.iter_mut().find(|p| p.name == name) {
                 p.expression = expression;
@@ -144,10 +156,12 @@ fn apply_param_edits(shell: &mut Shell, edits: ParamEdits) {
             d.recompute_parameters();
         });
     }
-    if let Some(name) = edits.favorite
-        && let Some(p) = shell.design.parameters.iter_mut().find(|p| p.name == name)
-    {
-        p.favorite = !p.favorite;
+    if let Some(name) = edits.favorite {
+        shell.edit("Favorite Parameter", |d| {
+            if let Some(p) = d.parameters.iter_mut().find(|p| p.name == name) {
+                p.favorite = !p.favorite;
+            }
+        });
     }
     if let Some(name) = edits.delete {
         shell.edit("Delete Parameter", |d| {
@@ -204,7 +218,7 @@ fn table(
     id: &str,
     rows: &[&Parameter],
     design: &DesignView,
-    buffers: &mut HashMap<String, String>,
+    buffers: &mut HashMap<(String, String), ExprBuffer>,
     edits: &mut ParamEdits,
     palette: &Palette,
 ) {
@@ -234,18 +248,27 @@ fn table(
                 ui.label(design.units.symbol());
                 // Typing goes to a buffer and is applied when the field loses focus, so
                 // each keystroke is not its own undo step.
-                let buffer = buffers
-                    .entry(p.name.clone())
-                    .or_insert_with(|| p.expression.clone());
+                let key = (id.to_owned(), p.name.clone());
+                let buffer = buffers.entry(key.clone()).or_insert_with(|| ExprBuffer {
+                    text: p.expression.clone(),
+                    original: p.expression.clone(),
+                });
                 let response = ui.add_sized(
                     [150.0, ui.spacing().interact_size.y],
-                    egui::TextEdit::singleline(buffer).id_salt(("param-expr", &p.name)),
+                    egui::TextEdit::singleline(&mut buffer.text).id(expr_field_id(id, &p.name)),
                 );
-                if response.lost_focus() && *buffer != p.expression {
-                    edits.expressions.push((p.name.clone(), buffer.clone()));
-                } else if !response.has_focus() && *buffer != p.expression {
-                    // Undo/redo changed the expression underneath an idle buffer.
-                    *buffer = p.expression.clone();
+                if response.lost_focus() {
+                    let escape = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                    let stale = buffer.original != p.expression;
+                    if !escape && !stale && buffer.text != buffer.original {
+                        edits
+                            .expressions
+                            .push((p.name.clone(), buffer.text.clone()));
+                    }
+                    buffers.remove(&key);
+                } else if !response.has_focus() && buffer.original != p.expression {
+                    // The expression changed underneath an idle field.
+                    buffers.remove(&key);
                 }
                 match &p.value {
                     Ok(v) => {
@@ -275,6 +298,11 @@ fn table(
                 ui.end_row();
             }
         });
+}
+
+/// The expression field of parameter `name` in table `table`.
+fn expr_field_id(table: &str, name: &str) -> egui::Id {
+    egui::Id::unique(("param-expr", table, name))
 }
 
 fn preferences(shell: &mut Shell, ctx: &egui::Context, viewport: egui::Rect) {
@@ -309,22 +337,32 @@ fn preferences(shell: &mut Shell, ctx: &egui::Context, viewport: egui::Rect) {
 
                     ui.label("UI scale");
                     ui.horizontal(|ui| {
-                        let mut zoom = ctx.zoom_factor();
+                        let drag = &mut shell.dialogs.ui_scale_drag;
+                        let mut zoom = drag.unwrap_or_else(|| ctx.zoom_factor());
                         let slider = egui::Slider::new(&mut zoom, UI_SCALE_RANGE)
                             .step_by(0.05)
-                            .custom_formatter(|v, _| format!("{:.0}%", v * 100.0));
+                            .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
+                            .custom_parser(|text| {
+                                let text = text.trim().trim_end_matches('%').trim();
+                                text.parse::<f64>().ok().map(|v| v / 100.0)
+                            });
                         // The rail is drawn with the inactive fill, which the theme leaves
                         // transparent for frameless toolbar buttons.
-                        let changed = ui
+                        let response = ui
                             .scope(|ui| {
                                 ui.spacing_mut().slider_width = 180.0;
                                 ui.visuals_mut().widgets.inactive.bg_fill =
                                     Palette::current(ctx).border;
-                                ui.add(slider).changed()
+                                ui.add(slider)
                             })
                             .inner;
-                        if changed {
-                            ctx.set_zoom_factor(zoom);
+                        if response.dragged() {
+                            *drag = Some(zoom);
+                        } else {
+                            if response.changed() || response.drag_stopped() {
+                                ctx.set_zoom_factor(zoom);
+                            }
+                            *drag = None;
                         }
                         if ui.small_button("Reset").clicked() {
                             ctx.set_zoom_factor(1.0);
@@ -463,5 +501,129 @@ mod tests {
                 .unwrap_err()
                 .contains("nope")
         );
+    }
+
+    fn frame(shell: &mut Shell, ctx: &egui::Context, events: Vec<egui::Event>) {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            shell.show_panels(ui);
+            let viewport = egui::CentralPanel::default().show(ui, |_| {}).response.rect;
+            shell.show_overlays(ui.ctx(), viewport);
+        });
+        output.textures_delta.clear();
+    }
+
+    fn key(key: egui::Key) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn expression(shell: &Shell, name: &str) -> String {
+        let p = shell.design.parameters.iter().find(|p| p.name == name);
+        p.unwrap().expression.clone()
+    }
+
+    /// A shell with the Parameters dialog open and `table`/`name`'s field focused.
+    fn focus_field(shell: &mut Shell, ctx: &egui::Context, table: &str, name: &str) {
+        shell.dialogs.parameters = true;
+        frame(shell, ctx, vec![]);
+        ctx.memory_mut(|m| m.request_focus(expr_field_id(table, name)));
+        frame(shell, ctx, vec![]);
+        assert!(ctx.text_edit_focused());
+    }
+
+    #[test]
+    fn typing_in_a_favorite_edits_once() {
+        let ctx = egui::Context::default();
+        let mut shell = Shell::default();
+        shell.edit("Favorite", |d| {
+            d.parameters
+                .iter_mut()
+                .find(|p| p.name == "thickness")
+                .unwrap()
+                .favorite = true;
+        });
+        for table in ["favorites", "user"] {
+            focus_field(&mut shell, &ctx, table, "thickness");
+            frame(
+                &mut shell,
+                &ctx,
+                vec![key(egui::Key::End), egui::Event::Text("0".into())],
+            );
+            frame(&mut shell, &ctx, vec![key(egui::Key::Enter)]);
+            frame(&mut shell, &ctx, vec![]);
+        }
+        assert_eq!(expression(&shell, "thickness"), "4 mm00");
+    }
+
+    #[test]
+    fn escape_discards_the_edit() {
+        let ctx = egui::Context::default();
+        let mut shell = Shell::default();
+        let undo = shell.history.undo_label().map(str::to_owned);
+        focus_field(&mut shell, &ctx, "user", "width");
+        frame(&mut shell, &ctx, vec![egui::Event::Text("5".into())]);
+        frame(&mut shell, &ctx, vec![key(egui::Key::Escape)]);
+        frame(&mut shell, &ctx, vec![]);
+        assert_eq!(expression(&shell, "width"), "40 mm");
+        assert_eq!(shell.history.undo_label().map(str::to_owned), undo);
+    }
+
+    #[test]
+    fn escape_in_a_field_keeps_the_running_command() {
+        let ctx = egui::Context::default();
+        let mut shell = Shell::default();
+        shell.run_id(&ctx, "extrude");
+        focus_field(&mut shell, &ctx, "user", "width");
+        frame(&mut shell, &ctx, vec![key(egui::Key::Escape)]);
+        assert!(shell.active_command().is_some());
+        frame(&mut shell, &ctx, vec![key(egui::Key::Escape)]);
+        assert!(shell.active_command().is_none(), "a second Esc cancels");
+    }
+
+    #[test]
+    fn undo_while_a_field_is_focused_is_not_reverted() {
+        let ctx = egui::Context::default();
+        let mut shell = Shell::default();
+        shell.edit("Change Parameter", |d| {
+            d.parameters
+                .iter_mut()
+                .find(|p| p.name == "width")
+                .unwrap()
+                .expression = "50 mm".into();
+        });
+        focus_field(&mut shell, &ctx, "user", "width");
+        shell.run_action(&ctx, crate::command::Action::Undo);
+        ctx.memory_mut(|m| m.surrender_focus(expr_field_id("user", "width")));
+        frame(&mut shell, &ctx, vec![]);
+        frame(&mut shell, &ctx, vec![]);
+        assert_eq!(expression(&shell, "width"), "40 mm");
+        assert!(shell.history.redo_label().is_some(), "redo survives");
+    }
+
+    #[test]
+    fn favorites_are_undoable() {
+        let ctx = egui::Context::default();
+        let mut shell = Shell::default();
+        let edits = ParamEdits {
+            favorite: Some("width".into()),
+            ..Default::default()
+        };
+        apply_param_edits(&mut shell, edits);
+        assert!(shell.design.parameters[0].favorite);
+        shell.run_action(&ctx, crate::command::Action::Undo);
+        assert!(!shell.design.parameters[0].favorite);
     }
 }

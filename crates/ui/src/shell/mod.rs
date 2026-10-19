@@ -129,6 +129,9 @@ pub struct Shell {
     timeline: timeline::TimelineState,
     side: side_panels::SidePanelState,
     filter_menu_open: bool,
+    /// A text field had focus at the end of the last frame. egui drops that focus on
+    /// Esc before the frame's widgets run, so this is how Esc knows it belongs to a field.
+    typing: bool,
     palette: palette::PaletteState,
     dialogs: dialogs::DialogState,
 }
@@ -163,6 +166,7 @@ impl Shell {
             timeline: timeline::TimelineState::default(),
             side: side_panels::SidePanelState::default(),
             filter_menu_open: false,
+            typing: false,
             palette: palette::PaletteState::default(),
             dialogs: dialogs::DialogState::default(),
         }
@@ -453,6 +457,7 @@ impl Shell {
         }
         dialogs::show(self, ctx, viewport);
         palette::show(self, ctx, viewport);
+        self.typing = ctx.text_edit_focused();
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
@@ -468,8 +473,9 @@ impl Shell {
         if self.active.is_none() || self.palette.open {
             return;
         }
-        let typing = ctx.text_edit_focused();
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+        // Esc and Enter in a text field are the field's: leave the field, or commit it.
+        let typing = self.typing || ctx.text_edit_focused();
+        if !typing && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
             self.cancel_active();
         } else if !typing
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
