@@ -1,0 +1,18 @@
+[package]
+name = "c360-kernel"
+description = "Solid modeling operations behind a swappable kernel trait"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+c360-core-math.workspace = true
+c360-geometry.workspace = true
+c360-topology.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

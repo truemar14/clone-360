@@ -1,0 +1,22 @@
+[package]
+name = "c360-app"
+description = "Clone 360 desktop application"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "clone-360"
+path = "src/main.rs"
+
+[dependencies]
+c360-ui.workspace = true
+eframe.workspace = true
+env_logger.workspace = true
+log.workspace = true
+
+[lints]
+workspace = true
