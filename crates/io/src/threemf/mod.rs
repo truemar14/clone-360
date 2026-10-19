@@ -27,12 +27,13 @@
 //! build item per object. The XML is streamed straight into the deflate stream, so large
 //! meshes are never held twice in memory. Positions are written in
 //! [`ExportOptions::unit`] using the shortest decimal representation that round-trips the
-//! `f64` value. Normals are not stored (3MF has none).
+//! `f64` value. Normals are not stored (3MF has none). Triangles that repeat a vertex
+//! index are invalid in 3MF and are silently left out.
 
 mod reader;
 mod writer;
 
-pub use reader::read_3mf;
+pub use reader::{MAX_TRIANGLES, MAX_VERTICES, read_3mf};
 pub use writer::write_3mf;
 
 use crate::{

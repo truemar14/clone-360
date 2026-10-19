@@ -19,6 +19,9 @@ const MAX_INSERT_DEPTH: usize = 32;
 const MAX_ENTITIES: usize = 10_000_000;
 /// Largest `MINSERT` array expanded.
 const MAX_ARRAY_CELLS: i64 = 100_000;
+/// Most block instances (each `MINSERT` cell counts) expanded in one drawing, whether or
+/// not they produce entities: bounds the work for empty, recursive or nested-array blocks.
+const MAX_INSERT_INSTANCES: usize = 1_000_000;
 /// Highest spline degree accepted.
 const MAX_DEGREE: i64 = 32;
 /// An extrusion direction within this of ±Z counts as ±Z.
@@ -201,7 +204,6 @@ impl<R: BufRead> Tokens<R> {
         Ok(Record {
             kind: first.value.trim().to_ascii_uppercase(),
             pairs,
-            line: first.line,
         })
     }
 }
@@ -211,7 +213,6 @@ impl<R: BufRead> Tokens<R> {
 struct Record {
     kind: String,
     pairs: Vec<Pair>,
-    line: u64,
 }
 
 impl Record {
@@ -278,13 +279,6 @@ impl Record {
         } else {
             Ocs::Mirrored
         })
-    }
-
-    fn error(&self, message: impl std::fmt::Display) -> IoError {
-        IoError::malformed(
-            FORMAT,
-            format!("line {}: {} {message}", self.line, self.kind),
-        )
     }
 }
 
@@ -582,9 +576,11 @@ impl<R: BufRead> Parser<R> {
             missing: BTreeSet::new(),
             too_deep: 0,
             xrefs: BTreeSet::new(),
+            instances: 0,
             truncated: false,
+            over_budget: false,
         };
-        expander.expand(&self.entities.items, None, None, 0);
+        expander.expand_top(self.entities.items);
         let mut entities = expander.out;
         expander.stats.warnings(&mut warnings);
         if expander.unrepresentable > 0 {
@@ -618,6 +614,11 @@ impl<R: BufRead> Parser<R> {
         if expander.truncated {
             warnings.push(format!(
                 "block expansion stopped at {MAX_ENTITIES} entities"
+            ));
+        }
+        if expander.over_budget {
+            warnings.push(format!(
+                "block expansion stopped after {MAX_INSERT_INSTANCES} block instances"
             ));
         }
 
@@ -914,7 +915,8 @@ fn spline(record: &Record, list: &mut ItemList, layer: String) -> Result<(), IoE
         list.stats.projected += 1;
     }
     if !(1..=MAX_DEGREE).contains(&degree) {
-        return Err(record.error(format!("has degree {degree}")));
+        list.stats.bad_splines += 1;
+        return Ok(());
     }
     let degree = degree as u32;
     let n = control_points.len();
@@ -959,40 +961,58 @@ struct Expander<'a> {
     missing: BTreeSet<String>,
     too_deep: usize,
     xrefs: BTreeSet<String>,
+    /// Block instances expanded so far (every `MINSERT` cell counts).
+    instances: usize,
+    /// Expansion stopped at [`MAX_ENTITIES`] entities.
     truncated: bool,
+    /// Expansion stopped at [`MAX_INSERT_INSTANCES`] block instances.
+    over_budget: bool,
 }
 
 impl Expander<'_> {
-    /// Append `items`, transformed by `transform` (none at the top level), with entities
-    /// on layer `0` moved to `layer0` (the inserting entity's layer) if given.
-    fn expand(
-        &mut self,
-        items: &[Item],
-        transform: Option<&Affine2>,
-        layer0: Option<&str>,
-        depth: usize,
-    ) {
+    fn stopped(&self) -> bool {
+        self.truncated || self.over_budget
+    }
+
+    /// Move the model-space `items` into the output, expanding block references.
+    fn expand_top(&mut self, items: Vec<Item>) {
         for item in items {
             if self.out.len() >= MAX_ENTITIES {
                 self.truncated = true;
+            }
+            match item {
+                Item::Entity(e) if !self.truncated => self.out.push(e),
+                Item::Insert(insert) if !self.stopped() => self.insert(&insert, None, None, 0),
+                _ => {}
+            }
+        }
+    }
+
+    /// Append a block's `items`, transformed by `transform`, with entities on layer `0`
+    /// moved to `layer0` (the inserting entity's layer).
+    fn expand(&mut self, items: &[Item], transform: &Affine2, layer0: &str, depth: usize) {
+        for item in items {
+            if self.out.len() >= MAX_ENTITIES {
+                self.truncated = true;
+            }
+            if self.stopped() {
                 return;
             }
             match item {
                 Item::Entity(e) => {
-                    let layer = match layer0 {
-                        Some(l) if e.layer == "0" => l.to_string(),
-                        _ => e.layer.clone(),
+                    let layer = if e.layer == "0" {
+                        layer0.to_string()
+                    } else {
+                        e.layer.clone()
                     };
-                    let curve = match transform {
-                        None => Some(e.curve.clone()),
-                        Some(t) => transform_curve(&e.curve, t),
-                    };
-                    match curve {
+                    match transform_curve(&e.curve, transform) {
                         Some(curve) => self.out.push(Entity2d { layer, curve }),
                         None => self.unrepresentable += 1,
                     }
                 }
-                Item::Insert(insert) => self.insert(insert, transform, layer0, depth),
+                Item::Insert(insert) => {
+                    self.insert(insert, Some(transform), Some(layer0), depth);
+                }
             }
         }
     }
@@ -1030,6 +1050,13 @@ impl Expander<'_> {
         let rows = insert.rows.clamp(1, MAX_ARRAY_CELLS / columns);
         for row in 0..rows {
             for column in 0..columns {
+                if self.instances >= MAX_INSERT_INSTANCES {
+                    self.over_budget = true;
+                }
+                if self.stopped() {
+                    return;
+                }
+                self.instances += 1;
                 let offset = rotation.apply_vector(&Vector2::new(
                     column as f64 * insert.spacing.0,
                     row as f64 * insert.spacing.1,
@@ -1045,10 +1072,7 @@ impl Expander<'_> {
                     continue;
                 }
                 self.stats.add(&block.list.stats);
-                self.expand(&block.list.items, Some(&t), Some(&layer), depth + 1);
-                if self.truncated {
-                    return;
-                }
+                self.expand(&block.list.items, &t, &layer, depth + 1);
             }
         }
     }
@@ -1284,6 +1308,46 @@ mod tests {
         let doc = read(&bad).unwrap();
         assert!(doc.drawings[0].entities.is_empty());
         assert_eq!(doc.warnings.len(), 1);
+
+        // Degrees outside 1..=32 are skipped and counted; the rest of the file is read.
+        let bad = entities_dxf(&dxf(&[
+            "0", "SPLINE", "71", "99", "11", "0", "21", "0", "11", "1", "21", "1", //
+            "0", "SPLINE", "71", "0", "11", "0", "21", "0", "11", "1", "21", "1", //
+            "0", "SPLINE", "71", "-4", //
+            "0", "LINE", "10", "0", "20", "0", "11", "1", "21", "0",
+        ]));
+        let doc = read(&bad).unwrap();
+        assert_eq!(doc.drawings[0].entities.len(), 1);
+        assert_eq!(
+            doc.warnings,
+            vec!["3 SPLINE entities with inconsistent knots or weights skipped"]
+        );
+    }
+
+    #[test]
+    fn insert_expansion_work_is_bounded() {
+        // Empty and self-inserting blocks and nested 1000 × 100 MINSERT arrays produce no
+        // entities; the instance budget stops the 10^10 expansions.
+        let text = dxf(&[
+            "0", "SECTION", "2", "BLOCKS", //
+            "0", "BLOCK", "2", "Empty", "0", "ENDBLK", //
+            "0", "BLOCK", "2", "Grid", //
+            "0", "INSERT", "2", "Empty", "70", "1000", "71", "100", "0", "ENDBLK", //
+            "0", "BLOCK", "2", "Self", "0", "INSERT", "2", "Self", "0", "INSERT", "2", "Self", "0",
+            "ENDBLK", //
+            "0", "ENDSEC", //
+            "0", "SECTION", "2", "ENTITIES", //
+            "0", "INSERT", "2", "Grid", "70", "1000", "71", "100", //
+            "0", "INSERT", "2", "Self", //
+            "0", "LINE", "10", "0", "20", "0", "11", "1", "21", "0", //
+            "0", "ENDSEC", "0", "EOF",
+        ]);
+        let started = std::time::Instant::now();
+        let doc = read(&text).unwrap();
+        assert!(started.elapsed().as_secs() < 30);
+        assert_eq!(doc.drawings[0].entities.len(), 1);
+        let w = doc.warnings.join("\n");
+        assert!(w.contains("block instances"), "{w}");
     }
 
     #[test]
@@ -1527,7 +1591,6 @@ mod tests {
             "0\nSECTION\n2\nENTITIES\n0\nLINE\nten\n1\n0\nENDSEC\n",
             "0\nSECTION\n2\nENTITIES\n0\nLINE\n10\n1\n",
             "0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\nmm\n0\nENDSEC\n",
-            "0\nSECTION\n2\nENTITIES\n0\nSPLINE\n71\n99\n0\nENDSEC\n",
             "0\nLINE\n",
             "0\nSECTION\n5\nENTITIES\n",
         ];

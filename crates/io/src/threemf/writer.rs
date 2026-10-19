@@ -21,7 +21,9 @@ const CONTENT_TYPES: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
 const ZIP64_THRESHOLD: u64 = 3 << 30;
 
 /// Write `meshes` as a 3MF package to `sink`, positions converted from millimetres to
-/// `unit`. Empty meshes are skipped; `name` becomes the `Title` metadata when not empty.
+/// `unit`. Triangles that repeat a vertex index are invalid in 3MF and are left out (the
+/// exporter has no warnings channel; [`Mesh::cleanup`] removes them beforehand). Meshes
+/// with no valid triangle are skipped; `name` becomes the `Title` metadata when not empty.
 pub fn write_3mf(
     meshes: &[Mesh],
     name: &str,
@@ -41,7 +43,10 @@ pub fn write_3mf(
             ));
         }
     }
-    let meshes: Vec<&Mesh> = meshes.iter().filter(|m| !m.is_empty()).collect();
+    let meshes: Vec<&Mesh> = meshes
+        .iter()
+        .filter(|m| m.triangles.iter().any(valid_triangle))
+        .collect();
     if meshes.is_empty() {
         return Err(IoError::NothingToWrite("all meshes are empty".into()));
     }
@@ -125,7 +130,7 @@ fn write_model(
         }
         writeln!(w, "    </vertices>")?;
         writeln!(w, "    <triangles>")?;
-        for [a, b, c] in &m.triangles {
+        for [a, b, c] in m.triangles.iter().filter(|t| valid_triangle(t)) {
             writeln!(w, "     <triangle v1=\"{a}\" v2=\"{b}\" v3=\"{c}\"/>")?;
         }
         writeln!(w, "    </triangles>")?;
@@ -140,6 +145,11 @@ fn write_model(
     writeln!(w, " </build>")?;
     writeln!(w, "</model>")?;
     Ok(())
+}
+
+/// Whether a triangle uses three distinct vertices, as the 3MF core spec requires.
+fn valid_triangle(t: &[u32; 3]) -> bool {
+    t[0] != t[1] && t[1] != t[2] && t[0] != t[2]
 }
 
 /// XML-escapes text for attribute values and element content, dropping characters XML 1.0

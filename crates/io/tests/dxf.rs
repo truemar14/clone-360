@@ -401,6 +401,63 @@ fn spline_without_knots_gets_clamped_uniform_knots() {
 }
 
 #[test]
+fn layers_differing_only_in_case_are_one_layer() {
+    let line = |layer: &str, y: f64| {
+        entity(
+            layer,
+            Curve2d::Line {
+                start: pt(0.0, y),
+                end: pt(1.0, y),
+            },
+        )
+    };
+    let drawing = Drawing2d {
+        name: String::new(),
+        entities: vec![
+            line("Cut", 0.0),
+            line("CUT", 1.0),
+            line("cut", 2.0),
+            line("Fold", 3.0),
+        ],
+    };
+    let text = write(&drawing, LengthUnit::Millimeter);
+    let layer_records = text.matches("\nAcDbLayerTableRecord\n").count();
+    assert_eq!(layer_records, 3, "0, Cut and Fold");
+    assert!(!text.contains("\nCUT\n") && !text.contains("\ncut\n"));
+    let doc = read(&text).unwrap();
+    assert_eq!(doc.drawings[0].layers(), vec!["Cut", "Fold"]);
+}
+
+#[test]
+fn closed_fit_point_spline_is_written_closed() {
+    let fit = vec![pt(0.0, 0.0), pt(2.0, 1.0), pt(4.0, 0.0), pt(2.0, -2.0)];
+    let drawing = Drawing2d {
+        name: String::new(),
+        entities: vec![entity(
+            "0",
+            Curve2d::Spline(Spline2d {
+                degree: 3,
+                fit_points: fit.clone(),
+                closed: true,
+                ..Spline2d::default()
+            }),
+        )],
+    };
+    let doc = read(&write(&drawing, LengthUnit::Millimeter)).unwrap();
+    let Curve2d::Spline(s) = &doc.drawings[0].entities[0].curve else {
+        panic!()
+    };
+    assert!(s.closed);
+    // The fit points are closed by repeating the first; the clamped control polygon then
+    // starts and ends there too, so the curve really is closed.
+    assert_eq!(s.fit_points.len(), 5);
+    assert_eq!(s.fit_points[4], fit[0]);
+    assert_eq!(s.control_points.len(), 5);
+    assert!(points_close(&s.control_points[0], &fit[0], 1e-12));
+    assert!(points_close(&s.control_points[4], &fit[0], 1e-12));
+}
+
+#[test]
 fn full_turn_arc_is_written_as_circle() {
     let drawing = Drawing2d {
         name: String::new(),

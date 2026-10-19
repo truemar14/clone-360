@@ -6,11 +6,11 @@
 //! blocks and layouts, and the root dictionary with the group, layout, multiline style and
 //! plot style dictionaries.
 
+use std::collections::HashMap;
 use std::f64::consts::TAU;
 use std::io::{BufWriter, Write};
 
 use c360_core_math::Point2;
-use c360_core_math::nalgebra::DMatrix;
 
 use super::{FORMAT, insunits_code};
 use crate::drawing::{Curve2d, Entity2d, Spline2d};
@@ -63,15 +63,24 @@ pub fn write_dxf(
     for e in &entities {
         validate(&e.curve)?;
     }
-    let mut layers: Vec<String> = Vec::new();
-    for e in &entities {
-        let name = layer_name(&e.layer);
-        if name != "0" && !layers.contains(&name) {
-            layers.push(name);
-        }
-    }
+    // Layer names as written (cleaned and escaped), "0" first. DXF symbol names are
+    // case-insensitive: "Cut" and "CUT" are one layer, spelled as first seen.
+    let mut layers: Vec<String> = vec!["0".into()];
+    let mut by_key: HashMap<String, usize> = HashMap::from([("0".into(), 0)]);
+    let entity_layers: Vec<usize> = entities
+        .iter()
+        .map(|e| {
+            let name = layer_name(&e.layer);
+            *by_key.entry(name.to_lowercase()).or_insert_with(|| {
+                layers.push(text(&name));
+                layers.len() - 1
+            })
+        })
+        .collect();
     let (lo, hi) = extents(&entities, scale);
-    let handseed = FIRST_FREE + layers.len() as u64 + entities.len() as u64;
+    // Handles: layers other than "0" from FIRST_FREE, then the entities.
+    let first_entity = FIRST_FREE + layers.len() as u64 - 1;
+    let handseed = first_entity + entities.len() as u64;
 
     let mut w = DxfWriter {
         out: BufWriter::with_capacity(1 << 16, sink),
@@ -81,9 +90,8 @@ pub fn write_dxf(
     w.tables(&layers, lo, hi)?;
     w.blocks()?;
     w.section("ENTITIES")?;
-    let first_entity = FIRST_FREE + layers.len() as u64;
-    for (handle, e) in (first_entity..).zip(&entities) {
-        w.entity(e, handle, scale)?;
+    for ((handle, e), layer) in (first_entity..).zip(&entities).zip(entity_layers) {
+        w.entity(e, &layers[layer], handle, scale)?;
     }
     w.str(0, "ENDSEC")?;
     w.objects()?;
@@ -180,12 +188,16 @@ fn clamped_uniform_knots(n: usize, p: usize) -> Vec<f64> {
         .collect()
 }
 
-/// Most fit points [`interpolate`] solves for (it uses a dense solve).
-const MAX_INTERPOLATED: usize = 4000;
+/// Most fit points [`interpolate`] solves for.
+const MAX_INTERPOLATED: usize = 1_000_000;
 
 /// The B-spline of degree `degree` (lowered if there are too few points) through `fit`:
 /// chord-length parameters and averaged knots (Piegl & Tiller, algorithm A9.1). Returns
 /// the degree, control points and knots, or `None` if the system is degenerate.
+///
+/// The collocation matrix is banded (each row has its `p + 1` non-zeros within `p` of the
+/// diagonal) and totally positive, so it is solved by banded Gaussian elimination without
+/// pivoting in O(n·p²).
 fn interpolate(fit: &[Point2], degree: usize) -> Option<(usize, Vec<Point2>, Vec<f64>)> {
     let n = fit.len();
     if n < 2 || degree == 0 || n > MAX_INTERPOLATED {
@@ -208,16 +220,47 @@ fn interpolate(fit: &[Point2], degree: usize) -> Option<(usize, Vec<Point2>, Vec
     }
     knots.extend(std::iter::repeat_n(1.0, p + 1));
 
-    let mut a = DMatrix::<f64>::zeros(n, n);
+    // Band storage: row `k`, column `j` lives at `band[k][j + p - k]` for |j - k| <= p.
+    let width = 2 * p + 1;
+    let mut band = vec![vec![0.0; width]; n];
     for (k, &uk) in u.iter().enumerate() {
         let span = find_span(n, p, uk, &knots);
         for (i, v) in basis_functions(span, uk, p, &knots).into_iter().enumerate() {
-            a[(k, span - p + i)] = v;
+            let j = span - p + i;
+            if v != 0.0 {
+                if j.abs_diff(k) > p {
+                    return None;
+                }
+                band[k][j + p - k] = v;
+            }
         }
     }
-    let b = DMatrix::from_fn(n, 2, |r, c| if c == 0 { fit[r].x } else { fit[r].y });
-    let x = a.lu().solve(&b)?;
-    let points: Vec<Point2> = (0..n).map(|i| Point2::new(x[(i, 0)], x[(i, 1)])).collect();
+    let mut rhs: Vec<Point2> = fit.to_vec();
+    for k in 0..n {
+        let pivot = band[k][p];
+        if pivot.abs() < 1e-14 {
+            return None;
+        }
+        for i in k + 1..n.min(k + p + 1) {
+            let factor = band[i][k + p - i] / pivot;
+            if factor == 0.0 {
+                continue;
+            }
+            for j in k..n.min(k + p + 1) {
+                band[i][j + p - i] -= factor * band[k][j + p - k];
+            }
+            let r = rhs[k].coords * factor;
+            rhs[i] -= r;
+        }
+    }
+    let mut points = vec![Point2::origin(); n];
+    for k in (0..n).rev() {
+        let mut v = rhs[k].coords;
+        for j in k + 1..n.min(k + p + 1) {
+            v -= points[j].coords * band[k][j + p - k];
+        }
+        points[k] = Point2::from(v / band[k][p]);
+    }
     points
         .iter()
         .all(|q| q.x.is_finite() && q.y.is_finite())
@@ -562,16 +605,15 @@ impl DxfWriter<'_> {
         }
         self.str(0, "ENDTAB")?;
 
-        self.table("LAYER", H_LAYER_TABLE, layers.len() + 1)?;
-        let layer0 = ["0".to_string()];
-        for (i, name) in layer0.iter().chain(layers).enumerate() {
+        self.table("LAYER", H_LAYER_TABLE, layers.len())?;
+        for (i, name) in layers.iter().enumerate() {
             let handle = if i == 0 {
                 H_LAYER_0
             } else {
                 FIRST_FREE + i as u64 - 1
             };
             self.record("LAYER", handle, H_LAYER_TABLE, "AcDbLayerTableRecord")?;
-            self.str(2, &text(name))?;
+            self.str(2, name)?;
             self.pairs(&[(70, "0"), (62, "7"), (6, "Continuous"), (370, "-3")])?;
             self.handle(390, H_PLOTSTYLE_NORMAL)?;
         }
@@ -688,7 +730,14 @@ impl DxfWriter<'_> {
         self.str(0, "ENDSEC")
     }
 
-    fn entity(&mut self, e: &Entity2d, handle: u64, scale: f64) -> Result<(), IoError> {
+    /// Write an entity; `layer` is its layer name as written in the LAYER table.
+    fn entity(
+        &mut self,
+        e: &Entity2d,
+        layer: &str,
+        handle: u64,
+        scale: f64,
+    ) -> Result<(), IoError> {
         // A full-turn arc would be written with equal start and end angles, which readers
         // disagree about; it is a circle.
         if let Curve2d::Arc {
@@ -706,7 +755,7 @@ impl DxfWriter<'_> {
                     radius: *radius,
                 },
             };
-            return self.entity(&circle, handle, scale);
+            return self.entity(&circle, layer, handle, scale);
         }
         let kind = match &e.curve {
             Curve2d::Line { .. } => "LINE",
@@ -720,7 +769,7 @@ impl DxfWriter<'_> {
         self.handle(5, handle)?;
         self.handle(330, H_MODEL_RECORD)?;
         self.str(100, "AcDbEntity")?;
-        self.str(8, &text(&layer_name(&e.layer)))?;
+        self.str(8, layer)?;
         let p = |q: &Point2| q * scale;
         match &e.curve {
             Curve2d::Line { start, end } => {
@@ -788,9 +837,21 @@ impl DxfWriter<'_> {
     fn spline(&mut self, s: &Spline2d, scale: f64) -> Result<(), IoError> {
         // A spline given only by fit points also gets the control points of the
         // interpolating B-spline: not every reader can build the curve from fit points.
+        //
+        // The interpolant is a clamped (open) curve. For a closed spline the fit points
+        // are closed by repeating the first one at the end, so the control points describe
+        // a closed curve too and the closed flag stays true to them.
+        let mut fit_points = s.fit_points.clone();
+        if s.closed
+            && s.control_points.is_empty()
+            && fit_points.len() >= 2
+            && fit_points.first() != fit_points.last()
+        {
+            fit_points.push(fit_points[0]);
+        }
         let interpolated;
         let (degree, control_points, knots) = if s.control_points.is_empty() {
-            match interpolate(&s.fit_points, s.degree as usize) {
+            match interpolate(&fit_points, s.degree as usize) {
                 Some((p, points, knots)) => {
                     interpolated = points;
                     (p, interpolated.as_slice(), knots)
@@ -815,9 +876,9 @@ impl DxfWriter<'_> {
         self.int(71, degree as i64)?;
         self.int(72, knots.len() as i64)?;
         self.int(73, control_points.len() as i64)?;
-        self.int(74, s.fit_points.len() as i64)?;
+        self.int(74, fit_points.len() as i64)?;
         self.pairs(&[(42, "0.0000001"), (43, "0.0000001")])?;
-        if !s.fit_points.is_empty() {
+        if !fit_points.is_empty() {
             self.real(44, 1e-10)?;
         }
         for k in &knots {
@@ -829,7 +890,7 @@ impl DxfWriter<'_> {
                 self.real(41, *w)?;
             }
         }
-        for f in &s.fit_points {
+        for f in &fit_points {
             self.point(11, f * scale)?;
         }
         Ok(())
@@ -1133,6 +1194,29 @@ mod tests {
             }
         }
         assert!(interpolate(&fit[..1], 3).is_none());
+
+        // The banded solve is O(n·p²) rather than a dense LU's O(n³), so tens of thousands
+        // of fit points are cheap, and it stays accurate.
+        let many: Vec<Point2> = (0..20_000)
+            .map(|i| {
+                let t = i as f64 * 0.01;
+                Point2::new(t, (3.0 * t).sin())
+            })
+            .collect();
+        let started = std::time::Instant::now();
+        let (p, points, knots) = interpolate(&many, 3).unwrap();
+        assert!(started.elapsed().as_secs() < 10);
+        let total: f64 = many.windows(2).map(|w| (w[1] - w[0]).norm()).sum();
+        let mut u = 0.0;
+        for k in 0..many.len() {
+            if k > 0 {
+                u += (many[k] - many[k - 1]).norm() / total;
+            }
+            if k % 997 == 0 {
+                let q = evaluate(&points, &knots, p, u.min(1.0));
+                assert!((q - many[k]).norm() < 1e-7, "point {k}: {q}");
+            }
+        }
         assert!(interpolate(&[fit[0], fit[0], fit[1]], 2).is_none());
     }
 }

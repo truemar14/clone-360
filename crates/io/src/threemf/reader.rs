@@ -20,6 +20,11 @@ use crate::{ExchangeDocument, ImportOptions, IoError, LengthUnit, Mesh, Source};
 const MAX_COMPONENT_DEPTH: usize = 64;
 /// At most this many model parts are loaded through `p:path` references.
 const MAX_PARTS: usize = 10_000;
+/// Most vertices a document may expand to once components and build items are
+/// instantiated (2.4 GB of positions); larger fan-outs are rejected before allocating.
+pub const MAX_VERTICES: u64 = 100_000_000;
+/// Most triangles a document may expand to (2.4 GB of index triples).
+pub const MAX_TRIANGLES: u64 = 200_000_000;
 
 /// Extensions whose content this reader can safely ignore: the geometry it reads is still
 /// complete without them.
@@ -79,30 +84,50 @@ pub fn read_3mf(
         root_part.build.clone()
     };
 
-    let scale = unit.to_mm();
-    let mut meshes = Vec::with_capacity(items.len());
+    // Size every build item first (memoised per object, so cheap however the components
+    // fan out) and refuse documents that would expand beyond the limits, before
+    // allocating anything for them.
+    let mut memo = HashMap::new();
+    let mut sized = Vec::with_capacity(items.len());
+    let (mut total_vertices, mut total_triangles) = (0u64, 0u64);
     let mut skipped_other = 0usize;
     for item in &items {
         let key = package.resolve(0, item)?;
-        let object = package.object(key)?;
-        if object.other {
+        if package.object(key)?.other {
             skipped_other += 1;
             continue;
         }
-        let (vertices, triangles) = package.count(key, &mut HashMap::new(), 0)?;
-        if vertices > u64::from(u32::MAX) {
+        let (vertices, triangles) = package.count(key, &mut memo, 0)?;
+        total_vertices = total_vertices.saturating_add(vertices);
+        total_triangles = total_triangles.saturating_add(triangles);
+        if total_vertices > MAX_VERTICES || total_triangles > MAX_TRIANGLES {
             return Err(IoError::Unsupported(format!(
-                "3MF build item with {vertices} vertices (max 2^32-1 per mesh)"
+                "3MF model expands to more than {MAX_VERTICES} vertices or \
+                 {MAX_TRIANGLES} triangles once components are instantiated"
             )));
         }
+        sized.push((item, key, vertices, triangles));
+    }
+
+    let scale = unit.to_mm();
+    let mut meshes = Vec::with_capacity(sized.len());
+    for (item, key, vertices, triangles) in sized {
+        let object = package.object(key)?;
         let mut mesh = Mesh::named(if object.name.is_empty() {
             item.partnumber.clone()
         } else {
             object.name.clone()
         });
-        mesh.positions.reserve(vertices as usize);
-        mesh.triangles.reserve(triangles as usize);
-        package.instantiate(key, &item.transform, &mut mesh, 0)?;
+        // Both counts are within the limits checked above; only the triangles' subtrees
+        // are instantiated, so this is an upper bound for the vertices too.
+        let out_of_memory = |_| IoError::Unsupported("not enough memory for the 3MF mesh".into());
+        mesh.positions
+            .try_reserve_exact(vertices as usize)
+            .map_err(out_of_memory)?;
+        mesh.triangles
+            .try_reserve_exact(triangles as usize)
+            .map_err(out_of_memory)?;
+        package.instantiate(key, &item.transform, &mut mesh, &memo, 0)?;
         mesh.scale(scale);
         if options.cleanup_meshes {
             let r = mesh.cleanup(options.weld_tolerance);
@@ -367,7 +392,9 @@ impl Package {
             Content::Mesh {
                 positions,
                 triangles,
-            } => (positions.len() as u64, triangles.len() as u64),
+            } if !triangles.is_empty() => (positions.len() as u64, triangles.len() as u64),
+            // A mesh without triangles contributes nothing; `instantiate` skips it.
+            Content::Mesh { .. } => (0, 0),
             Content::Components(refs) => {
                 let mut total = (0u64, 0u64);
                 for r in refs {
@@ -382,17 +409,23 @@ impl Package {
         Ok(counts)
     }
 
-    /// Append the object, transformed, to `out`. Call [`Self::count`] first: it validates
-    /// references and depth and bounds the output size.
+    /// Append the object, transformed, to `out`. Call [`Self::count`] first with the same
+    /// `memo`: it validates references and depth and bounds the output size. Subtrees
+    /// without triangles are not visited, so the work is bounded by the output size times
+    /// the nesting depth however wide the component tree is.
     fn instantiate(
         &self,
         key: ObjectKey,
         transform: &Transform3mf,
         out: &mut Mesh,
+        memo: &HashMap<ObjectKey, (u64, u64)>,
         depth: usize,
     ) -> Result<(), IoError> {
         if depth > MAX_COMPONENT_DEPTH {
             return Err(IoError::malformed(FORMAT, "components nested too deeply"));
+        }
+        if memo.get(&key).is_none_or(|&(_, triangles)| triangles == 0) {
+            return Ok(());
         }
         match &self.object(key)?.content {
             Content::Empty => {}
@@ -414,7 +447,8 @@ impl Package {
             Content::Components(refs) => {
                 for r in refs {
                     let child = self.resolve(key.0, r)?;
-                    self.instantiate(child, &r.transform.then(transform), out, depth + 1)?;
+                    let t = r.transform.then(transform);
+                    self.instantiate(child, &t, out, memo, depth + 1)?;
                 }
             }
         }

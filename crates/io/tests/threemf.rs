@@ -339,6 +339,81 @@ fn malformed_packages_are_errors() {
     }
 }
 
+/// Objects 2..=levels+1 each hold `width` components of the previous object; object 1 is
+/// `leaf`.
+fn fan_out(leaf: &str, width: usize, levels: u32) -> Vec<u8> {
+    let mut body = format!("<resources>{leaf}");
+    for id in 2..=levels + 1 {
+        body.push_str(&format!("<object id=\"{id}\"><components>"));
+        for _ in 0..width {
+            body.push_str(&format!("<component objectid=\"{}\"/>", id - 1));
+        }
+        body.push_str("</components></object>");
+    }
+    body.push_str(&format!(
+        "</resources><build><item objectid=\"{}\"/></build>",
+        levels + 1
+    ));
+    package(&[("3D/3dmodel.model", &model("millimeter", &body))])
+}
+
+#[test]
+fn wide_component_trees_of_empty_meshes_are_cheap() {
+    // 1000^5 = 10^15 instances of an empty mesh: must not be walked one by one.
+    let empty = r#"<object id="1"><mesh><vertices><vertex x="0" y="0" z="0"/></vertices><triangles/></mesh></object>"#;
+    let started = std::time::Instant::now();
+    let doc = read(&fan_out(empty, 1000, 5), &no_cleanup()).unwrap();
+    assert!(started.elapsed().as_secs() < 30);
+    assert_eq!(doc.meshes.len(), 1);
+    assert!(doc.meshes[0].is_empty());
+}
+
+#[test]
+fn huge_expansions_are_refused_before_allocating() {
+    // 1000^5 instances of a triangle: 10^15 triangles. Refused, not an allocation abort.
+    let err = read(&fan_out(TRIANGLE_OBJECT, 1000, 5), &no_cleanup()).unwrap_err();
+    assert!(matches!(err, IoError::Unsupported(_)), "{err}");
+    // 10^9 triangles: over the limit, refused too.
+    const { assert!(c360_io::threemf::MAX_TRIANGLES < 1_000_000_000) };
+    let err = read(&fan_out(TRIANGLE_OBJECT, 1000, 3), &no_cleanup()).unwrap_err();
+    assert!(matches!(err, IoError::Unsupported(_)), "{err}");
+    // A moderate fan-out (10^4 triangles) is fine.
+    let doc = read(&fan_out(TRIANGLE_OBJECT, 100, 2), &no_cleanup()).unwrap();
+    assert_eq!(doc.meshes[0].triangles.len(), 10_000);
+    assert_eq!(doc.meshes[0].positions.len(), 30_000);
+}
+
+#[test]
+fn triangles_with_repeated_indices_are_not_written() {
+    let mut m = cube(1.0);
+    m.triangles.push([0, 0, 1]);
+    m.triangles.push([2, 3, 2]);
+    let bytes = write(&[m, cube(2.0)], LengthUnit::Millimeter);
+    let doc = read(&bytes, &no_cleanup()).unwrap();
+    assert_eq!(doc.meshes[0].triangles, cube(1.0).triangles);
+    // A mesh with only invalid triangles is left out entirely.
+    let only_bad = Mesh {
+        triangles: vec![[0, 1, 1]],
+        ..cube(1.0)
+    };
+    let doc = read(
+        &write(&[only_bad, cube(2.0)], LengthUnit::Millimeter),
+        &no_cleanup(),
+    )
+    .unwrap();
+    assert_eq!(doc.meshes.len(), 1);
+    let err = write_3mf(
+        &[Mesh {
+            triangles: vec![[0, 1, 1]],
+            ..cube(1.0)
+        }],
+        "",
+        &mut Cursor::new(Vec::new()),
+        LengthUnit::Millimeter,
+    );
+    assert!(matches!(err, Err(IoError::NothingToWrite(_))));
+}
+
 #[test]
 fn truncated_and_corrupted_packages_do_not_panic() {
     let bytes = write(&[cube(3.0)], LengthUnit::Millimeter);
