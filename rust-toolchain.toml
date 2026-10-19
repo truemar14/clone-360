@@ -1,0 +1,6 @@
+[toolchain]
+# Pinned for reproducible fmt/clippy results. The MSRV (`rust-version` in Cargo.toml) is
+# lower; bump both deliberately.
+channel = "1.97.0"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

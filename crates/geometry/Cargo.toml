@@ -1,0 +1,16 @@
+[package]
+name = "c360-geometry"
+description = "Analytic and NURBS curves and surfaces"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+c360-core-math.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

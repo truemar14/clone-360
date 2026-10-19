@@ -1,0 +1,65 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+default-members = ["crates/app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/truemar14/clone-360"
+publish = false
+
+[workspace.dependencies]
+# Internal crates. Lower layers must never depend on higher ones; see docs/ARCHITECTURE.md.
+c360-core-math = { path = "crates/core-math" }
+c360-geometry = { path = "crates/geometry" }
+c360-topology = { path = "crates/topology" }
+c360-kernel = { path = "crates/kernel" }
+c360-sketch = { path = "crates/sketch" }
+c360-model = { path = "crates/model" }
+c360-io = { path = "crates/io" }
+c360-render = { path = "crates/render" }
+c360-ui = { path = "crates/ui" }
+c360-cam = { path = "crates/cam" }
+
+# External crates. Add new ones here and reference them with `workspace = true`.
+nalgebra = "0.35"
+robust = "1"
+# f32 GPU-side math, used only inside crates/render (see docs/adr/0002).
+glam = { version = "0.34", features = ["bytemuck"] }
+thiserror = "2"
+log = "0.4"
+env_logger = "0.11"
+bytemuck = { version = "1", features = ["derive"] }
+eframe = { version = "0.37", default-features = false, features = [
+    "accesskit",
+    "default_fonts",
+    "wayland",
+    "wgpu",
+    "x11",
+] }
+egui = "0.37"
+egui-wgpu = "0.37"
+wgpu = "30"
+naga = { version = "30", features = ["wgsl-in"] }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_debug_implementations = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+undocumented_unsafe_blocks = "deny"
+dbg_macro = "warn"
+todo = "warn"
+
+[profile.dev.package."*"]
+# Optimise dependencies in debug builds; geometry and rendering are unusable at opt-level 0.
+opt-level = 2
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
