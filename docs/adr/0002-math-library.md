@@ -12,8 +12,8 @@ linear algebra foundation. The requirements of a B-rep CAD kernel are not the
 requirements of a game engine:
 
 1. **f64 everywhere.** Model coordinates span from micrometre features to
-   multi-metre assemblies; tolerances are around 1e-7 model units (see ADR
-   0001, "Tolerance model"). f32 (about 7 significant digits) is not usable for
+   multi-metre assemblies; the linear resolution is 1e-6 mm over
+   a size box of 1e6 mm (see ADR 0001, "Tolerance model"). f32 (about 7 significant digits) is not usable for
    geometry, only for the GPU.
 2. **Fixed small types.** 2D/3D points and vectors, 3x3/4x4 matrices,
    rigid and affine transforms, quaternions. These sit on every hot path.
@@ -83,12 +83,14 @@ Details:
 - `core-math` defines the project's vocabulary as type aliases over nalgebra
   so call sites stay short and a later swap stays local:
   `Point2 = nalgebra::Point2<f64>`, `Point3`, `Vector2`, `Vector3`,
-  `Vector4` (homogeneous), `Matrix3`, `Matrix4`, `Transform3 =
+  `Matrix3`, `Matrix4`, `Transform3 =
   nalgebra::Affine3<f64>`, `Rigid3 = nalgebra::Isometry3<f64>`,
   `UnitVector3 = nalgebra::Unit<Vector3>`. Scalar is `f64` and is not
-  generic at the public API.
-- Tolerance constants and comparison helpers (`Tolerance`, `approx_eq`) live
-  in `core-math` next to these aliases (ADR 0001 defines their values).
+  generic at the public API. The scaffold (PR #1) implements these
+  aliases. `Vector4`, for homogeneous NURBS control points, is to be added
+  with the NURBS work.
+- Tolerance constants and comparison helpers (`Tolerance` with its
+  `points_coincide` and `parallel` methods) live in `core-math` next to these aliases (ADR 0001 defines their values).
 - Robust orientation and incircle predicates come from the `robust` crate
   (Shewchuk's adaptive predicates), wrapped in `core-math`.
 - `render` converts `Point3`/`Matrix4` to `glam::Vec3`/`Mat4` at the upload

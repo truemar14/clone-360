@@ -92,7 +92,8 @@ fn main() {
         let b = cylinder_x(Point3::new(-1.0, 0.0, 0.0), r, 2.0);
         truck_shapeops::or(&a, &b, tol)
     });
-    report("cylZ ∪ cylX (perpendicular, r 0.3/0.2)", 0.0, || {
+    // Expected: 2π(0.3² + 0.2²) − 8∫₀^0.2 √(0.04−x²)√(0.09−x²) dx ≈ 0.7459.
+    report("cylZ ∪ cylX (perpendicular, r 0.3/0.2)", 0.7459, || {
         let a = cylinder_z(Point3::new(0.0, 0.0, -1.0), 0.3, 2.0);
         let b = cylinder_x(Point3::new(-1.0, 0.0, 0.0), 0.2, 2.0);
         truck_shapeops::or(&a, &b, tol)
@@ -114,7 +115,7 @@ fn main() {
         let b = cuboid(Point3::new(0.5, 0.0, 0.0), Vector3::new(1.0, 1.0, 1.0));
         truck_shapeops::or(&a, &b, tol)
     });
-    report("cube - cube (coplanar top face)", 0.75, || {
+    report("cube - cube (coplanar top face)", 0.875, || {
         let a = cuboid(Point3::origin(), Vector3::new(1.0, 1.0, 1.0));
         let mut b = cuboid(Point3::new(0.5, 0.5, 0.5), Vector3::new(1.0, 1.0, 0.5));
         b.not();
@@ -127,7 +128,7 @@ fn main() {
         truck_shapeops::or(&a, &b, tol)
     });
     // 7 boolean of a boolean result (chained): (cube - cyl) - cube
-    report("chained: (cube - cyl) - small cube", 1.0 - pi * 0.04 - 0.0, || {
+    report("chained: (cube - cyl) - small cube", 1.0 - pi * 0.04 - 0.008, || {
         let cube = cuboid(Point3::origin(), Vector3::new(1.0, 1.0, 1.0));
         let mut cyl = cylinder_z(Point3::new(0.5, 0.5, -0.5), 0.2, 2.0);
         cyl.not();
@@ -137,7 +138,7 @@ fn main() {
         truck_shapeops::and(&r1, &c2, tol)
     });
     // 8 tangent cylinders (cylinder touching cube face tangentially)
-    report("cube ∪ cyl tangent to face", 0.0, || {
+    report("cube ∪ cyl tangent to face", 1.0 + pi * 0.09 * 0.5, || {
         let a = cuboid(Point3::origin(), Vector3::new(1.0, 1.0, 1.0));
         let b = cylinder_z(Point3::new(1.3, 0.5, 0.2), 0.3, 0.5);
         truck_shapeops::or(&a, &b, tol)

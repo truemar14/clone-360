@@ -27,7 +27,7 @@ quality of the whole product. It is also the largest and riskiest single
 piece of work.
 
 Requirements, from the Fusion feature set (see the roadmap,
-`docs/roadmap/`):
+`docs/roadmap/`, in PR #2):
 
 - Solids and surfaces with exact geometry: lines, conics, planes, quadrics,
   tori, NURBS curves and surfaces, offset surfaces.
@@ -134,7 +134,7 @@ What the probe found (tolerance 0.05, unit cube and cylinders):
 |---|---|
 | cube − cylinder, through and blind holes | OK, closed solid, about 0.05–0.13 s |
 | cube ∩ cube and cube ∪ cube, general position | OK, exact volume |
-| perpendicular cylinders, radii 0.3 and 0.2 | OK |
+| perpendicular cylinders, radii 0.3 and 0.2 | OK, volume 0.738 against an analytic 0.746 |
 | perpendicular cylinders, equal radius | **fails** (`None`) |
 | cube ∪ cube sharing coplanar faces | **fails** |
 | cube − cube with a coplanar top face | **fails** |
@@ -215,7 +215,7 @@ Apache-2.0 §4 requires. `ruststep` (the STEP parser truck uses, also by
 RICOS) is evaluated as a direct dependency of `c360-io`.
 
 Note: SolidCraft is a working CAD application built on truck (see
-`docs/roadmap/LANDSCAPE.md`). That shows truck is usable for a constrained
+`docs/roadmap/LANDSCAPE.md` in PR #2). That shows truck is usable for a constrained
 product. It doesn't change the analysis for a Fusion-class one, which needs
 the degenerate boolean cases and persistent naming.
 
@@ -389,11 +389,19 @@ We adopt:
 | Internal length unit | millimetre | UI and files convert at the boundary |
 | `SIZE_BOX` | 1e6 mm (±500 m) | Largest coordinate a model may use |
 | `LINEAR_RESOLUTION` | 1e-6 mm | Two points closer than this are coincident |
-| `ANGULAR_RESOLUTION` | 1e-11 rad | Two directions closer than this are parallel |
+| `ANGULAR_RESOLUTION` | 1e-12 rad | Two directions closer than this are parallel |
 
-Check: at 1e6 mm, f64 spacing is about 1.2e-10 mm, four orders of magnitude
-below `LINEAR_RESOLUTION`, so arithmetic noise inside the size box never
-reaches the resolution.
+Checks:
+
+- At 1e6 mm, f64 spacing is about 1.2e-10 mm, four orders of magnitude
+  below `LINEAR_RESOLUTION`. Arithmetic noise inside the size box never
+  reaches the resolution.
+- `ANGULAR_RESOLUTION × SIZE_BOX = LINEAR_RESOLUTION`. Two directions
+  judged parallel never drift apart by more than the linear resolution
+  anywhere in the box. OCCT's `Precision::Angular()` is also 1e-12.
+- `c360_core_math::Tolerance::DEFAULT` currently uses 1e-6 linear and 1e-9
+  rad angular. Its angular value should move to 1e-12 when the geometry
+  work lands.
 
 Rules:
 
@@ -531,8 +539,9 @@ and the evidence confirms it rather than overturning it:
 - **Pure.** Inputs are borrowed, and outputs are new bodies.
 - **History on every operation**, so `c360-model` can implement persistent
   naming the way Fusion's timeline needs.
-- **Errors, not panics.** Library code has no `unwrap`; `clippy::unwrap_used`
-  is denied in `c360-kernel`.
+- **Errors, not panics.** Library code has no `unwrap`. `c360-kernel`
+  should deny `clippy::unwrap_used` once it has real code; it does not
+  yet.
 
 ```rust
 // crates/kernel/src/lib.rs (package c360-kernel)
