@@ -1,0 +1,88 @@
+//! Deterministic sampling of edges and loops into polylines.
+//!
+//! Each edge is discretised once, from its own curve and tolerance, so every face that
+//! uses the edge sees exactly the same points (bit for bit). Tessellation relies on this
+//! for watertight meshes; validation uses it to measure loop winding.
+
+use c360_core_math::{Point2, Point3};
+
+use crate::TopologyError;
+use crate::geom::{FaceSurface, SamplingTolerance};
+use crate::solid::{EdgeId, LoopId, Solid};
+
+/// One point of a sampled face boundary: its position in the face's parameter space and
+/// in model space.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BoundaryPoint {
+    /// Parameter-space position on the face's surface.
+    pub uv: Point2,
+    /// Model-space position (taken from the edge, not re-evaluated on the surface).
+    pub point: Point3,
+}
+
+impl Solid {
+    /// Curve parameters sampling edge `e` from start to end within `opts`.
+    pub fn edge_params(&self, e: EdgeId, opts: &SamplingTolerance) -> Vec<f64> {
+        let edge = self.edge(e);
+        edge.curve.sample_params(edge.t_start, edge.t_end, opts)
+    }
+
+    /// The edge as a polyline from its start vertex to its end vertex. The end points are
+    /// the vertices' exact positions.
+    pub fn edge_polyline(&self, e: EdgeId, opts: &SamplingTolerance) -> Vec<Point3> {
+        let edge = self.edge(e);
+        let ts = self.edge_params(e, opts);
+        let last = ts.len() - 1;
+        ts.iter()
+            .enumerate()
+            .map(|(i, &t)| match i {
+                0 => self.vertex(edge.start).point,
+                i if i == last => self.vertex(edge.end).point,
+                _ => edge.curve.point_at(t),
+            })
+            .collect()
+    }
+
+    /// The loop as a closed polyline on `surface` (the first point is not repeated at the
+    /// end). Parameter-space positions come from the coedges' p-curves, or by projection
+    /// on planes. A vertex loop yields an empty boundary.
+    pub fn loop_boundary(
+        &self,
+        l: LoopId,
+        surface: &FaceSurface,
+        opts: &SamplingTolerance,
+    ) -> Result<Vec<BoundaryPoint>, TopologyError> {
+        let mut out = Vec::new();
+        for c in self.loop_coedges(l) {
+            let co = self.coedge(c);
+            let mut ts = self.edge_params(co.edge, opts);
+            let mut pts = self.edge_polyline(co.edge, opts);
+            if !co.forward {
+                ts.reverse();
+                pts.reverse();
+            }
+            ts.pop();
+            pts.pop();
+            for (t, p) in ts.into_iter().zip(pts) {
+                let uv = match (&co.pcurve, surface.is_planar()) {
+                    (Some(pc), _) => pc.uv_at(t),
+                    (None, true) => surface.param_of(&p),
+                    (None, false) => return Err(TopologyError::MissingPCurve(c)),
+                };
+                out.push(BoundaryPoint { uv, point: p });
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Twice the signed area of a closed polygon (positive if counter-clockwise).
+pub fn signed_area2(poly: &[Point2]) -> f64 {
+    let n = poly.len();
+    (0..n)
+        .map(|i| {
+            let (a, b) = (poly[i], poly[(i + 1) % n]);
+            a.x * b.y - b.x * a.y
+        })
+        .sum()
+}

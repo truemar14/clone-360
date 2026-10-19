@@ -12,6 +12,7 @@ publish.workspace = true
 c360-core-math.workspace = true
 c360-geometry.workspace = true
 c360-topology.workspace = true
+spade.workspace = true
 thiserror.workspace = true
 
 [lints]
