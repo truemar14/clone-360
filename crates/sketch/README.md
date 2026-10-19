@@ -56,12 +56,16 @@ FreeCAD PlaneGCS's subsystem decomposition and Levenberg–Marquardt damping.
    and gives their variables a tiny step weight `W`, so the minimum-norm step satisfies the
    constraints by moving everything else first. The solve is warm-started from the previous
    frame's geometry and skips analysis, so it typically converges in 1–3 iterations.
-7. **Analysis.** After a full solve (or any failed solve), the Jacobian is reduced to sparse
-   row echelon form, rows taken in equation order (internal equations, then constraints in
-   creation order). A row that reduces to zero depends on earlier rows, so the *newest*
-   constraint of a dependent set is reported: as `redundant` if its equation holds, or as
-   `conflicting` if it does not and the iteration stalled at a least-squares minimum (running
-   out of iterations proves nothing and is reported as `Failed`). `dof = variables − rank`. A variable is determined when its
+7. **Analysis.** After a full solve (or any failed solve), the sketch is rebuilt *without*
+   substitution at the solved values, so substitution constraints become rows too, and the
+   Jacobian is reduced to sparse row echelon form with rows taken in creation order (internal
+   equations first). A row that reduces to zero depends on earlier rows, so the *newest*
+   constraint of a dependent set is reported. A constraint is `redundant` when all its rows
+   hold and are dependent or fixed-only (one trivially satisfied row, like a collinear
+   line's shared endpoint, does not make it redundant). It is `conflicting` when a fixed-only
+   row is violated, or a dependent row is violated and the iteration stalled at a
+   least-squares minimum; running out of iterations proves nothing and is reported as
+   `Failed`. `dof = variables − rank`. A variable is determined when its
    unit vector lies in the row space (its pivot row has no free-column entries); entities
    with an undetermined parameter are listed in `under_constrained` (Fusion's blue vs black
    geometry).
@@ -90,7 +94,7 @@ FreeCAD PlaneGCS's subsystem decomposition and Levenberg–Marquardt damping.
 | tangent line–circle/arc | signed centre distance `∓ r` |
 | tangent circle–circle | centre distance `− (r₁ + r₂)` or `− |r₁ − r₂|` |
 | tangent line–ellipse | signed centre distance `−` ellipse support function |
-| tangent at shared endpoint | cross product of unit end tangents (G1) |
+| tangent at shared endpoint | angle between one end tangent and the reverse of the other (G1; a cusp is not a root) |
 | curvature | G1 plus `κ₁ + κ₂ = 0` with curvatures signed along the direction away from the joint; a spline end reads only its three nearest control points |
 | equal | length difference / radius difference (substituted for circles, ellipses) |
 | symmetric | midpoint on the axis, connecting segment perpendicular to the axis |
@@ -111,8 +115,8 @@ Not yet implemented; see the follow-up commits on this PR.
 
 | Sketch | Solve | Solve + analysis | Drag frame |
 |---|---|---|---|
-| mixed chain (rectangles, circles, tangent lines; 504 constraints) | 0.6 ms | 0.8 ms | 0.6 ms |
-| coupled chain (no substitutions, one 504-equation component) | 1.8 ms | 2.2 ms | 1.8 ms |
+| mixed chain (rectangles, circles, tangent lines; 504 constraints) | 0.7 ms | 1.1 ms | 0.6 ms |
+| coupled chain (no substitutions, one 504-equation component) | 1.9 ms | 2.5 ms | 1.9 ms |
 
 ## Testing
 

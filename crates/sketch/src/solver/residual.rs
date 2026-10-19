@@ -71,7 +71,7 @@ impl End {
                 let c = [x[0], x[1]];
                 let s = [x[2], x[3]];
                 let p = if at_end { [x[4], x[5]] } else { s };
-                let r = dist(s, c);
+                let r = floor(dist(s, c));
                 let radial = sub(p, c);
                 // Counter-clockwise direction at p is perp(radial).
                 let ccw = [-radial[1], radial[0]];
@@ -84,7 +84,7 @@ impl End {
             Self::Spline { n, degree } => {
                 let ctrl: Vec<[R; 2]> = (0..n.min(3)).map(|i| [x[2 * i], x[2 * i + 1]]).collect();
                 let (d1, d2) = spline::start_derivatives(n, degree, &ctrl);
-                let speed = norm(d1);
+                let speed = floor(norm(d1));
                 (d1, cross(d1, d2) / (speed * speed * speed))
             }
         }
@@ -145,7 +145,8 @@ pub(crate) enum EqKind {
     },
     /// `[line(4), c(2), a, b, rot]`: line tangent to an ellipse on side `sign`.
     TangentLineEllipse { sign: f64 },
-    /// `[end_a, end_b]`: the curves leave the joint in opposite directions (G1).
+    /// `[end_a, end_b]`: the curves leave the joint in opposite directions (G1); the angle
+    /// between `t_a` and `-t_b`.
     EndTangent { a: End, b: End },
     /// `[end_a, end_b]`: curvature is continuous through the joint (G2, given G1).
     EndCurvature { a: End, b: End },
@@ -207,11 +208,11 @@ impl EqKind {
             }
             Parallel => {
                 let (d1, d2) = (sub(pt(2), pt(0)), sub(pt(6), pt(4)));
-                cross(d1, d2) / (norm(d1) * norm(d2))
+                cross(d1, d2) / (floor(norm(d1)) * floor(norm(d2)))
             }
             Perpendicular => {
                 let (d1, d2) = (sub(pt(2), pt(0)), sub(pt(6), pt(4)));
-                dot(d1, d2) / (norm(d1) * norm(d2))
+                dot(d1, d2) / (floor(norm(d1)) * floor(norm(d2)))
             }
             Angle { target } => {
                 let (d1, d2) = (sub(pt(2), pt(0)), sub(pt(6), pt(4)));
@@ -246,7 +247,7 @@ impl EqKind {
             TangentLineEllipse { sign } => {
                 let (l0, l1) = (pt(0), pt(2));
                 let d = sub(l1, l0);
-                let len = norm(d);
+                let len = floor(norm(d));
                 let n = [-d[1] / len, d[0] / len];
                 let c = pt(4);
                 let (a, b, rot) = (x[6], x[7], x[8]);
@@ -257,7 +258,10 @@ impl EqKind {
             EndTangent { a, b } => {
                 let (ta, _) = a.frame(x);
                 let (tb, _) = b.frame(&x[a.len()..]);
-                cross(ta, tb) / (norm(ta) * norm(tb))
+                // Angle between `ta` and `-tb`: zero only when the curves continue smoothly
+                // (a cusp, where the tangents point the same way, is ±π, not a root).
+                let tb = [-tb[0], -tb[1]];
+                cross(ta, tb).atan2(dot(ta, tb))
             }
             EndCurvature { a, b } => {
                 let (_, ka) = a.frame(x);
@@ -267,7 +271,7 @@ impl EqKind {
             ArcMidpoint { axis } => {
                 let (m, c, s, e) = (pt(0), pt(2), pt(4), pt(6));
                 let chord = sub(e, s);
-                let len = norm(chord);
+                let len = floor(norm(chord));
                 let n = [chord[1] / len, -chord[0] / len];
                 let r = dist(s, c);
                 m[axis] - (c[axis] + r * n[axis])
@@ -275,7 +279,7 @@ impl EqKind {
             SymmetricMid => line_dist(mid(pt(0), pt(2)), pt(4), pt(6)),
             SymmetricPerp => {
                 let d = sub(pt(6), pt(4));
-                dot(sub(pt(2), pt(0)), d) / norm(d)
+                dot(sub(pt(2), pt(0)), d) / floor(norm(d))
             }
         }
     }
@@ -328,7 +332,17 @@ fn dist<R: Real>(a: [R; 2], b: [R; 2]) -> R {
 /// Signed distance of `p` from the line through `a` and `b` (positive on the left).
 fn line_dist<R: Real>(p: [R; 2], a: [R; 2], b: [R; 2]) -> R {
     let d = sub(b, a);
-    cross(d, sub(p, a)) / norm(d)
+    cross(d, sub(p, a)) / floor(norm(d))
+}
+
+/// A length used as a divisor, kept away from zero so degenerate geometry (a zero-length
+/// line, a collapsed arc) yields finite residuals instead of NaN.
+fn floor<R: Real>(len: R) -> R {
+    if len.val() < 1e-12 {
+        R::cst(1e-12)
+    } else {
+        len
+    }
 }
 
 #[cfg(test)]

@@ -2,7 +2,7 @@
 
 use c360_sketch::{ConstraintSolver, SolveRequest, SolveStatus, Solver};
 
-#[path = "../benches/scenarios.rs"]
+#[path = "../benches/scenarios/mod.rs"]
 mod scenarios;
 
 #[test]

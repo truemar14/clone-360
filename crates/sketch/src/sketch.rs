@@ -385,6 +385,11 @@ impl Sketch {
         Ok(())
     }
 
+    /// One past the largest constraint index ever allocated.
+    pub fn constraint_capacity(&self) -> usize {
+        self.constraints.len()
+    }
+
     /// All live constraints in id order (which is creation order).
     pub fn constraints(&self) -> impl Iterator<Item = (ConstraintId, &Constraint)> + '_ {
         self.constraints

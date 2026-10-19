@@ -3,9 +3,13 @@
 //! Every point contributes two raw parameters (x, y); circles add their radius and ellipses
 //! their two semi-axes and rotation. Constraints that only say "this parameter equals that
 //! parameter" (coincident points, horizontal/vertical, concentric, equal circles) are not
-//! turned into equations: their parameters are merged with a union–find, as SolveSpace does,
-//! which shrinks the system and removes the most common source of redundancy. Every merged
-//! class that is not fixed becomes one solver variable.
+//! turned into equations when solving: their parameters are merged with a union–find, as
+//! SolveSpace does, which shrinks the system. Every merged class that is not fixed becomes one
+//! solver variable.
+//!
+//! For analysis the same sketch is built a second time without substitution, so every
+//! constraint (substitutions included) contributes rows in creation order and rank analysis
+//! can blame the newest constraint of a dependent set.
 
 use super::residual::{End, EqKind, Round, RoundTangency, wrap_angle};
 use super::{SkipReason, SolveRequest, SolverConfig};
@@ -31,6 +35,26 @@ pub(crate) struct Equation {
     pub slots: Vec<Slot>,
 }
 
+/// How a system is built.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Mode<'a> {
+    /// For solving: substitutions merge parameters; dragged points move to their targets.
+    Solve,
+    /// For analysis at the given raw parameter values: no substitution, no drag.
+    Analyze(&'a [f64]),
+}
+
+/// Per-constraint bookkeeping of rows whose inputs are all fixed.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct ConstantRows {
+    /// Rows emitted for the constraint, including constant ones.
+    pub total: u32,
+    /// Constant rows that hold.
+    pub holding: u32,
+    /// Whether a constant row (or a parameter merge) contradicts fixed values.
+    pub violated: bool,
+}
+
 /// The numeric system for one solve.
 #[derive(Debug)]
 pub(crate) struct System {
@@ -49,10 +73,8 @@ pub(crate) struct System {
     /// Per variable: step weight in the minimum-norm update (smaller = moves less).
     pub weights: Vec<f64>,
     pub equations: Vec<Equation>,
-    /// Constraints made redundant during substitution or by satisfied constant equations.
-    pub redundant: Vec<ConstraintId>,
-    /// Constraints contradicted by fixed geometry before solving.
-    pub conflicting: Vec<ConstraintId>,
+    /// Per constraint index: row counts for redundancy and conflict classification.
+    pub rows: Vec<ConstantRows>,
     /// Constraints that could not be applied.
     pub skipped: Vec<(ConstraintId, SkipReason)>,
     /// Fixed entities whose own geometry is inconsistent (an arc whose end is off its
@@ -63,6 +85,84 @@ pub(crate) struct System {
     /// Per equation: whether its component stopped at a point where no step reduced the
     /// residual (a least-squares minimum), as opposed to running out of iterations.
     pub stalled: Vec<bool>,
+}
+
+impl System {
+    /// Number of solver variables.
+    pub fn var_count(&self) -> usize {
+        self.vars.len()
+    }
+
+    /// Whether any constraint contradicts fixed geometry before solving.
+    pub fn has_fixed_conflict(&self) -> bool {
+        self.rows.iter().any(|r| r.violated)
+    }
+
+    /// The current value of every raw parameter.
+    pub fn raw_values(&self) -> Vec<f64> {
+        self.raw_class
+            .iter()
+            .map(|&class| match self.class_var[class as usize] {
+                Some(var) => self.vars[var as usize],
+                None => self.class_value[class as usize],
+            })
+            .collect()
+    }
+
+    /// The variables of an entity's own parameters and of its defining points.
+    pub fn entity_vars(&self, sketch: &Sketch, id: EntityId) -> Vec<u32> {
+        let mut raws = own_raws(sketch, &self.entity_first, id);
+        if let Some(e) = sketch.entity(id) {
+            for p in e.kind.defining_points() {
+                raws.extend(own_raws(sketch, &self.entity_first, p));
+            }
+        }
+        raws.into_iter()
+            .filter_map(|r| self.class_var[self.raw_class[r as usize] as usize])
+            .collect()
+    }
+
+    /// Copy the solved values back into the sketch.
+    pub fn write_back(&self, sketch: &mut Sketch) {
+        for (&(id, which), v) in self.raw_owner.iter().zip(self.raw_values()) {
+            let Some(e) = sketch.entity_mut(id) else {
+                continue;
+            };
+            match (&mut e.kind, which) {
+                (EntityKind::Point { position }, 0) => position.x = v,
+                (EntityKind::Point { position }, 1) => position.y = v,
+                (EntityKind::Circle { radius, .. }, 0) => *radius = v,
+                (EntityKind::Ellipse { major_radius, .. }, 0) => *major_radius = v,
+                (EntityKind::Ellipse { minor_radius, .. }, 1) => *minor_radius = v,
+                (EntityKind::Ellipse { rotation, .. }, 2) => *rotation = v,
+                _ => {}
+            }
+        }
+    }
+}
+
+/// The raw scalars an entity owns itself (not those of its defining points).
+fn own_values(kind: &EntityKind) -> Vec<f64> {
+    match kind {
+        EntityKind::Point { position } => vec![position.x, position.y],
+        EntityKind::Circle { radius, .. } => vec![*radius],
+        EntityKind::Ellipse {
+            major_radius,
+            minor_radius,
+            rotation,
+            ..
+        } => vec![*major_radius, *minor_radius, *rotation],
+        EntityKind::Line { .. } | EntityKind::Arc { .. } | EntityKind::Spline { .. } => Vec::new(),
+    }
+}
+
+/// Raw parameter indices an entity owns.
+fn own_raws(sketch: &Sketch, entity_first: &[u32], id: EntityId) -> Vec<u32> {
+    let first = entity_first.get(id.index()).copied().unwrap_or(u32::MAX);
+    match sketch.entity(id) {
+        Some(e) if first != u32::MAX => (first..first + own_values(&e.kind).len() as u32).collect(),
+        _ => Vec::new(),
+    }
 }
 
 struct Dsu {
@@ -81,90 +181,16 @@ impl Dsu {
     }
 }
 
-/// Outcome of merging two parameters.
-enum Merge {
-    Merged,
-    AlreadySame,
-    Conflict,
-}
-
-impl System {
-    /// Number of solver variables.
-    pub fn var_count(&self) -> usize {
-        self.vars.len()
-    }
-
-    /// The solver variable holding raw parameter `raw`, if it is not fixed.
-    fn var_of_raw(&self, raw: u32) -> Option<u32> {
-        self.class_var[self.raw_class[raw as usize] as usize]
-    }
-
-    /// The variables of an entity's own parameters and of its defining points.
-    pub fn entity_vars(&self, sketch: &Sketch, id: EntityId) -> Vec<u32> {
-        let mut raws = self.own_raws(sketch, id);
-        if let Some(e) = sketch.entity(id) {
-            for p in e.kind.defining_points() {
-                raws.extend(self.own_raws(sketch, p));
-            }
-        }
-        raws.into_iter()
-            .filter_map(|r| self.var_of_raw(r))
-            .collect()
-    }
-
-    fn own_raws(&self, sketch: &Sketch, id: EntityId) -> Vec<u32> {
-        let first = self
-            .entity_first
-            .get(id.index())
-            .copied()
-            .unwrap_or(u32::MAX);
-        if first == u32::MAX {
-            return Vec::new();
-        }
-        let n = sketch.entity(id).map_or(0, |e| own_param_count(&e.kind));
-        (first..first + n as u32).collect()
-    }
-
-    /// Copy the solved values back into the sketch.
-    pub fn write_back(&self, sketch: &mut Sketch) {
-        for (raw, &(id, which)) in self.raw_owner.iter().enumerate() {
-            let class = self.raw_class[raw] as usize;
-            let v = match self.class_var[class] {
-                Some(var) => self.vars[var as usize],
-                None => self.class_value[class],
-            };
-            let Some(e) = sketch.entity_mut(id) else {
-                continue;
-            };
-            match (&mut e.kind, which) {
-                (EntityKind::Point { position }, 0) => position.x = v,
-                (EntityKind::Point { position }, 1) => position.y = v,
-                (EntityKind::Circle { radius, .. }, 0) => *radius = v,
-                (EntityKind::Ellipse { major_radius, .. }, 0) => *major_radius = v,
-                (EntityKind::Ellipse { minor_radius, .. }, 1) => *minor_radius = v,
-                (EntityKind::Ellipse { rotation, .. }, 2) => *rotation = v,
-                _ => {}
-            }
-        }
-    }
-}
-
-fn own_param_count(kind: &EntityKind) -> usize {
-    match kind {
-        EntityKind::Point { .. } => 2,
-        EntityKind::Circle { .. } => 1,
-        EntityKind::Ellipse { .. } => 3,
-        _ => 0,
-    }
-}
-
 /// Builder state shared by the two passes.
 struct Builder<'a> {
     sketch: &'a Sketch,
     request: &'a SolveRequest<'a>,
-    tolerance: f64,
-    raw_values: Vec<f64>,
-    entity_first: Vec<u32>,
+    /// Largest residual of a fixed-only equation (or difference of two fixed values) that
+    /// still counts as holding.
+    fixed_tolerance: f64,
+    substitute: bool,
+    /// Union–find of raw parameters over substitution constraints. Always built (tangency
+    /// needs to know which endpoints coincide); only defines variables when substituting.
     dsu: Dsu,
     sys: System,
     /// Per entity index: the entity exists and every point it references is a live point.
@@ -172,29 +198,27 @@ struct Builder<'a> {
 }
 
 /// Build the system for `sketch`.
-pub(crate) fn build(sketch: &Sketch, request: &SolveRequest<'_>, config: &SolverConfig) -> System {
+pub(crate) fn build(
+    sketch: &Sketch,
+    request: &SolveRequest<'_>,
+    config: &SolverConfig,
+    mode: Mode<'_>,
+) -> System {
     let mut raw_owner = Vec::new();
     let mut raw_values = Vec::new();
     let mut entity_first = vec![u32::MAX; sketch.entity_capacity()];
     for (id, e) in sketch.entities() {
-        let vals: &[f64] = match &e.kind {
-            EntityKind::Point { position } => &[position.x, position.y],
-            EntityKind::Circle { radius, .. } => &[*radius],
-            EntityKind::Ellipse {
-                major_radius,
-                minor_radius,
-                rotation,
-                ..
-            } => &[*major_radius, *minor_radius, *rotation],
-            _ => &[],
-        };
+        let vals = own_values(&e.kind);
         if !vals.is_empty() {
             entity_first[id.index()] = raw_values.len() as u32;
         }
-        for (i, v) in vals.iter().enumerate() {
+        for (i, v) in vals.into_iter().enumerate() {
             raw_owner.push((id, i as u8));
-            raw_values.push(*v);
+            raw_values.push(v);
         }
+    }
+    if let Mode::Analyze(values) = mode {
+        raw_values.copy_from_slice(values);
     }
     let n_raw = raw_values.len();
 
@@ -212,71 +236,54 @@ pub(crate) fn build(sketch: &Sketch, request: &SolveRequest<'_>, config: &Solver
 
     // Fixed parameters: a fixed entity pins its own scalars and its defining points.
     let mut fixed = vec![false; n_raw];
-    let own = |id: EntityId| -> std::ops::Range<usize> {
-        let first = entity_first.get(id.index()).copied().unwrap_or(u32::MAX);
-        match sketch.entity(id) {
-            Some(e) if first != u32::MAX => {
-                first as usize..first as usize + own_param_count(&e.kind)
-            }
-            _ => 0..0,
-        }
-    };
     for (id, e) in sketch.entities() {
         if e.fixed {
-            for r in own(id) {
-                fixed[r] = true;
-            }
-            for p in e.kind.defining_points() {
-                for r in own(p) {
-                    fixed[r] = true;
-                }
+            let pinned = std::iter::once(id).chain(e.kind.defining_points());
+            for r in pinned.flat_map(|p| own_raws(sketch, &entity_first, p)) {
+                fixed[r as usize] = true;
             }
         }
     }
 
     // Dragged points take their target values and resist moving.
     let mut dragged = vec![false; n_raw];
-    for &(id, target) in request.drag {
-        if !matches!(
-            sketch.entity(id).map(|e| &e.kind),
-            Some(EntityKind::Point { .. })
-        ) {
-            continue;
+    if let Mode::Solve = mode {
+        for &(id, target) in request.drag {
+            if !sketch.entity(id).is_some_and(|e| e.kind.is_point()) {
+                continue;
+            }
+            let r = own_raws(sketch, &entity_first, id);
+            if fixed[r[0] as usize] {
+                continue;
+            }
+            for (raw, v) in r.into_iter().zip([target.x, target.y]) {
+                raw_values[raw as usize] = v;
+                dragged[raw as usize] = true;
+            }
         }
-        let r = own(id);
-        if r.is_empty() || fixed[r.start] {
-            continue;
-        }
-        raw_values[r.start] = target.x;
-        raw_values[r.start + 1] = target.y;
-        dragged[r.start] = true;
-        dragged[r.start + 1] = true;
     }
 
-    let dsu = Dsu {
-        parent: (0..n_raw as u32).collect(),
-        fixed: (0..n_raw)
-            .map(|r| fixed[r].then_some(raw_values[r]))
-            .collect(),
-    };
     let mut b = Builder {
         sketch,
         request,
-        tolerance: config.tolerance,
-        raw_values,
-        entity_first,
-        dsu,
+        fixed_tolerance: config.tolerance.max(1e-9),
+        substitute: matches!(mode, Mode::Solve),
+        dsu: Dsu {
+            parent: (0..n_raw as u32).collect(),
+            fixed: (0..n_raw)
+                .map(|r| fixed[r].then_some(raw_values[r]))
+                .collect(),
+        },
         sys: System {
             raw_owner,
             raw_class: Vec::new(),
             class_var: Vec::new(),
             class_value: Vec::new(),
-            entity_first: Vec::new(),
+            entity_first,
             vars: Vec::new(),
             weights: Vec::new(),
             equations: Vec::new(),
-            redundant: Vec::new(),
-            conflicting: Vec::new(),
+            rows: vec![ConstantRows::default(); sketch.constraint_capacity()],
             skipped: Vec::new(),
             inconsistent: Vec::new(),
             residuals: Vec::new(),
@@ -284,45 +291,57 @@ pub(crate) fn build(sketch: &Sketch, request: &SolveRequest<'_>, config: &Solver
         },
         valid,
     };
+    let applicable: Vec<(ConstraintId, &Constraint, bool)> = sketch
+        .constraints()
+        .map(|(cid, c)| (cid, c, b.applicable(c)))
+        .collect();
 
     // Pass 1: substitutions.
-    for (cid, c) in sketch.constraints() {
-        if b.applicable(c) {
-            b.substitute(cid, c);
+    for &(cid, c, ok) in &applicable {
+        if ok && let Some(pairs) = b.substitution_pairs(c) {
+            for (x, y) in pairs {
+                b.merge(cid, x, y);
+            }
         }
     }
 
     // Classes and variables. A class's starting value is its fixed value, else the mean of
-    // its dragged members, else the mean of all members.
-    let mut root_class = vec![u32::MAX; n_raw];
-    let mut sums: Vec<(f64, u32, f64, u32)> = Vec::new(); // (sum, count, dragged sum, dragged count)
+    // its dragged members, else the mean of all members. Without substitution every raw
+    // parameter is its own class.
+    let mut class_of_root = vec![u32::MAX; n_raw];
+    // (sum, count, dragged sum, dragged count, fixed value)
+    let mut sums: Vec<(f64, u32, f64, u32, Option<f64>)> = Vec::new();
     let mut raw_class = vec![0u32; n_raw];
     for r in 0..n_raw {
-        let root = b.dsu.find(r as u32) as usize;
-        if root_class[root] == u32::MAX {
-            root_class[root] = sums.len() as u32;
-            sums.push((0.0, 0, 0.0, 0));
+        let root = if b.substitute {
+            b.dsu.find(r as u32) as usize
+        } else {
+            r
+        };
+        if class_of_root[root] == u32::MAX {
+            class_of_root[root] = sums.len() as u32;
+            let fixed_value = if b.substitute {
+                b.dsu.fixed[root]
+            } else {
+                fixed[r].then_some(raw_values[r])
+            };
+            sums.push((0.0, 0, 0.0, 0, fixed_value));
         }
-        let c = root_class[root];
+        let c = class_of_root[root];
         raw_class[r] = c;
         let s = &mut sums[c as usize];
-        s.0 += b.raw_values[r];
+        s.0 += raw_values[r];
         s.1 += 1;
         if dragged[r] {
-            s.2 += b.raw_values[r];
+            s.2 += raw_values[r];
             s.3 += 1;
         }
     }
-    let mut class_root = vec![0usize; sums.len()];
-    for r in 0..n_raw {
-        class_root[raw_class[r] as usize] = b.dsu.find(r as u32) as usize;
-    }
-    for (c, s) in sums.iter().enumerate() {
-        let fixed_value = b.dsu.fixed[class_root[c]];
+    for &(sum, count, dsum, dcount, fixed_value) in &sums {
         let value = match fixed_value {
             Some(v) => v,
-            None if s.3 > 0 => s.2 / f64::from(s.3),
-            None => s.0 / f64::from(s.1),
+            None if dcount > 0 => dsum / f64::from(dcount),
+            None => sum / f64::from(count),
         };
         b.sys.class_value.push(value);
         if fixed_value.is_some() {
@@ -332,11 +351,10 @@ pub(crate) fn build(sketch: &Sketch, request: &SolveRequest<'_>, config: &Solver
             b.sys.vars.push(value);
             b.sys
                 .weights
-                .push(if s.3 > 0 { config.drag_weight } else { 1.0 });
+                .push(if dcount > 0 { config.drag_weight } else { 1.0 });
         }
     }
     b.sys.raw_class = raw_class;
-    b.sys.entity_first = b.entity_first.clone();
 
     // Pass 2: equations. Internal arc equations first, so rank analysis blames constraints.
     for (id, e) in sketch.entities() {
@@ -349,20 +367,23 @@ pub(crate) fn build(sketch: &Sketch, request: &SolveRequest<'_>, config: &Solver
             }
         }
     }
-    for (cid, c) in sketch.constraints() {
-        let result = if b.applicable(c) {
-            b.equations(cid, c)
-        } else {
+    for &(cid, c, ok) in &applicable {
+        let result = if !ok {
             Err(SkipReason::InvalidReference)
+        } else if let Some(pairs) = b.substitution_pairs(c) {
+            if !b.substitute {
+                for (x, y) in pairs {
+                    b.push(Some(cid), EqKind::Diff { target: 0.0 }, &[x, y]);
+                }
+            }
+            Ok(())
+        } else {
+            b.equations(cid, c)
         };
         if let Err(reason) = result {
             b.sys.skipped.push((cid, reason));
         }
     }
-    b.sys.redundant.sort_unstable();
-    b.sys.redundant.dedup();
-    b.sys.conflicting.sort_unstable();
-    b.sys.conflicting.dedup();
     b.sys
 }
 
@@ -375,30 +396,30 @@ impl Builder<'_> {
     /// valid entities, which `applicable` and `valid` have checked.
     fn point(&self, id: EntityId) -> [u32; 2] {
         debug_assert!(self.is_point(id), "{id:?} is not a point");
-        let f = self.entity_first[id.index()];
+        let f = self.sys.entity_first[id.index()];
         [f, f + 1]
     }
 
     fn first(&self, id: EntityId) -> u32 {
-        self.entity_first[id.index()]
+        self.sys.entity_first[id.index()]
     }
 
-    fn merge(&mut self, a: u32, b: u32) -> Merge {
+    /// Merge two raw parameters for constraint `cid`, unless that contradicts fixed values.
+    fn merge(&mut self, cid: ConstraintId, a: u32, b: u32) {
         let (ra, rb) = (self.dsu.find(a), self.dsu.find(b));
         if ra == rb {
-            return Merge::AlreadySame;
+            return;
         }
         let (fa, fb) = (self.dsu.fixed[ra as usize], self.dsu.fixed[rb as usize]);
-        if let (Some(x), Some(y)) = (fa, fb) {
-            if (x - y).abs() > self.tolerance {
-                return Merge::Conflict;
-            }
-            // Both fixed and equal: the constraint adds nothing.
-            return Merge::AlreadySame;
+        if let (Some(x), Some(y)) = (fa, fb)
+            && (x - y).abs() > self.fixed_tolerance
+        {
+            // Left unmerged so the solve can proceed; the analysis build reports it.
+            self.sys.rows[cid.index()].violated = true;
+            return;
         }
         self.dsu.parent[rb as usize] = ra;
         self.dsu.fixed[ra as usize] = fa.or(fb);
-        Merge::Merged
     }
 
     /// Whether a constraint's entities are all valid and of supported kinds.
@@ -409,67 +430,34 @@ impl Builder<'_> {
             && self.sketch.validate(c).is_ok()
     }
 
-    /// Merge parameter pairs for one constraint. It is redundant only if it merged nothing,
-    /// and conflicting if any pair contradicts fixed values.
-    fn same(&mut self, cid: ConstraintId, pairs: &[(u32, u32)]) {
-        let outcomes: Vec<Merge> = pairs.iter().map(|&(a, b)| self.merge(a, b)).collect();
-        if outcomes.iter().any(|m| matches!(m, Merge::Conflict)) {
-            self.sys.conflicting.push(cid);
-        } else if outcomes.iter().all(|m| matches!(m, Merge::AlreadySame)) {
-            self.sys.redundant.push(cid);
-        }
-    }
-
-    /// Pass 1: apply a constraint if it is a pure substitution.
-    fn substitute(&mut self, cid: ConstraintId, c: &Constraint) {
+    /// The raw parameter pairs a pure-substitution constraint equates, or `None` if the
+    /// constraint is not a substitution.
+    fn substitution_pairs(&self, c: &Constraint) -> Option<Vec<(u32, u32)>> {
         use Constraint::*;
-        let line_pts = |s: &Self, l: EntityId| match s.kind(l) {
-            Some(EntityKind::Line { start, end }) => Some((s.point(*start), s.point(*end))),
-            _ => None,
-        };
+        let coords = |pa: [u32; 2], pb: [u32; 2]| vec![(pa[0], pb[0]), (pa[1], pb[1])];
         match c {
-            Coincident(a, b) => {
-                if self.is_point(*a) && self.is_point(*b) {
-                    let (pa, pb) = (self.point(*a), self.point(*b));
-                    self.same(cid, &[(pa[0], pb[0]), (pa[1], pb[1])]);
-                }
+            Coincident(a, b) if self.is_point(*a) && self.is_point(*b) => {
+                Some(coords(self.point(*a), self.point(*b)))
             }
-            Horizontal(l) => {
-                if let Some((s, e)) = line_pts(self, *l) {
-                    self.same(cid, &[(s[1], e[1])]);
-                }
-            }
-            Vertical(l) => {
-                if let Some((s, e)) = line_pts(self, *l) {
-                    self.same(cid, &[(s[0], e[0])]);
-                }
-            }
-            HorizontalPoints(a, b) => {
-                let (pa, pb) = (self.point(*a), self.point(*b));
-                self.same(cid, &[(pa[1], pb[1])]);
-            }
-            VerticalPoints(a, b) => {
-                let (pa, pb) = (self.point(*a), self.point(*b));
-                self.same(cid, &[(pa[0], pb[0])]);
-            }
+            Horizontal(l) => self.line(*l).map(|v| vec![(v[1], v[3])]),
+            Vertical(l) => self.line(*l).map(|v| vec![(v[0], v[2])]),
+            HorizontalPoints(a, b) => Some(vec![(self.point(*a)[1], self.point(*b)[1])]),
+            VerticalPoints(a, b) => Some(vec![(self.point(*a)[0], self.point(*b)[0])]),
             Concentric(a, b) => {
-                if let (Some(ca), Some(cb)) = (self.center(*a), self.center(*b)) {
-                    let (pa, pb) = (self.point(ca), self.point(cb));
-                    self.same(cid, &[(pa[0], pb[0]), (pa[1], pb[1])]);
-                }
+                let (ca, cb) = (self.center(*a)?, self.center(*b)?);
+                Some(coords(self.point(ca), self.point(cb)))
             }
-            Equal(a, b) => match (self.kind(*a), self.kind(*b)) {
-                (Some(EntityKind::Circle { .. }), Some(EntityKind::Circle { .. })) => {
-                    let (ra, rb) = (self.first(*a), self.first(*b));
-                    self.same(cid, &[(ra, rb)]);
+            Equal(a, b) => match (self.kind(*a)?, self.kind(*b)?) {
+                (EntityKind::Circle { .. }, EntityKind::Circle { .. }) => {
+                    Some(vec![(self.first(*a), self.first(*b))])
                 }
-                (Some(EntityKind::Ellipse { .. }), Some(EntityKind::Ellipse { .. })) => {
+                (EntityKind::Ellipse { .. }, EntityKind::Ellipse { .. }) => {
                     let (ra, rb) = (self.first(*a), self.first(*b));
-                    self.same(cid, &[(ra, rb), (ra + 1, rb + 1)]);
+                    Some(vec![(ra, rb), (ra + 1, rb + 1)])
                 }
-                _ => {}
+                _ => None,
             },
-            _ => {}
+            _ => None,
         }
     }
 
@@ -514,14 +502,18 @@ impl Builder<'_> {
                 }
             })
             .collect();
+        if let Some(cid) = constraint {
+            self.sys.rows[cid.index()].total += 1;
+        }
         if slots.iter().all(|s| matches!(s, Slot::Const(_))) {
             // Nothing can move: the equation either already holds or contradicts fixed geometry.
-            let holds = self.eval(&kind, raws).abs() <= self.tolerance.max(1e-9);
+            let holds = self.eval(&kind, raws).abs() <= self.fixed_tolerance;
             if let Some(cid) = constraint {
+                let rows = &mut self.sys.rows[cid.index()];
                 if holds {
-                    self.sys.redundant.push(cid);
+                    rows.holding += 1;
                 } else {
-                    self.sys.conflicting.push(cid);
+                    rows.violated = true;
                 }
             }
             return holds;
@@ -624,13 +616,13 @@ impl Builder<'_> {
         }
     }
 
-    /// A pair of endpoints of `a` and `b` that are the same point after substitution.
+    /// A pair of endpoints of `a` and `b` that coincide through substitution constraints.
     fn shared_end(&mut self, a: EntityId, b: EntityId) -> Option<(bool, bool)> {
         for (pa, ea) in self.endpoints(a) {
             for (pb, eb) in self.endpoints(b) {
                 let (xa, xb) = (self.point(pa), self.point(pb));
-                if self.sys.raw_class[xa[0] as usize] == self.sys.raw_class[xb[0] as usize]
-                    && self.sys.raw_class[xa[1] as usize] == self.sys.raw_class[xb[1] as usize]
+                if self.dsu.find(xa[0]) == self.dsu.find(xb[0])
+                    && self.dsu.find(xa[1]) == self.dsu.find(xb[1])
                 {
                     return Some((ea, eb));
                 }
@@ -664,7 +656,7 @@ impl Builder<'_> {
         }
     }
 
-    /// Pass 2: emit the equations of a non-substitution constraint.
+    /// Pass 2: emit the equations of a constraint that is not a pure substitution.
     fn equations(&mut self, cid: ConstraintId, c: &Constraint) -> Result<(), SkipReason> {
         use Constraint::*;
         let id = Some(cid);
@@ -673,10 +665,9 @@ impl Builder<'_> {
         match c {
             Coincident(a, b) => {
                 let (p, curve) = match (self.is_point(*a), self.is_point(*b)) {
-                    (true, true) => return Ok(()),
                     (true, false) => (*a, *b),
                     (false, true) => (*b, *a),
-                    (false, false) => return Err(bad),
+                    _ => return Err(bad),
                 };
                 let pr = self.point(p);
                 if let Some(l) = self.line(curve) {
@@ -743,10 +734,9 @@ impl Builder<'_> {
                 if let (Some(la), Some(lb)) = (self.line(*a), self.line(*b)) {
                     self.push(id, EqKind::EqualLength, &cat(&la, &lb));
                 } else if let (Some((ka, ra)), Some((kb, rb))) = (self.round(*a), self.round(*b)) {
-                    if ka == Round::Circle && kb == Round::Circle {
-                        return Ok(()); // substituted
-                    }
                     self.push(id, EqKind::EqualRadius(ka, kb), &cat(&ra, &rb));
+                } else {
+                    return Err(bad);
                 }
             }
             Symmetric { a, b, axis } => {
@@ -852,9 +842,9 @@ impl Builder<'_> {
                     &r,
                 );
             }
-            // Pure substitutions were handled in pass 1.
+            // Pure substitutions never get here.
             Concentric(..) | Horizontal(..) | Vertical(..) | HorizontalPoints(..)
-            | VerticalPoints(..) => {}
+            | VerticalPoints(..) => return Err(bad),
         }
         Ok(())
     }

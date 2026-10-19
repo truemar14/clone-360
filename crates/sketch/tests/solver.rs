@@ -495,3 +495,128 @@ fn arc_midpoint_has_no_antipodal_branch() {
         assert!((q - expected).norm() < EPS, "{q} vs {expected}");
     }
 }
+
+#[test]
+fn constraint_with_one_trivial_row_is_not_redundant() {
+    let mut s = Sketch::default();
+    let l = s.add_polyline(&[p(0.0, 0.0), p(2.0, 0.1), p(4.0, 0.5)], false);
+    let r0 = solve(&mut s);
+    assert_eq!(r0.dof, Some(6));
+    // The shared endpoint's row is trivially satisfied; the other removes a DOF.
+    add(&mut s, Constraint::Collinear(l[0], l[1]));
+    let r = solve(&mut s);
+    assert_eq!(r.dof, Some(5));
+    assert!(r.redundant.is_empty(), "{r:?}");
+}
+
+#[test]
+fn the_newest_constraint_is_blamed_even_for_substitutions() {
+    let mut s = Sketch::default();
+    let l1 = s.add_line_between(p(0.0, 0.0), p(3.0, 0.2));
+    let l2 = s.add_line_between(p(0.0, 2.0), p(3.0, 2.3));
+    add(&mut s, Constraint::Horizontal(l1));
+    add(&mut s, Constraint::Parallel(l1, l2));
+    let newest = add(&mut s, Constraint::Horizontal(l2));
+    let r = solve(&mut s);
+    assert_eq!(r.status, SolveStatus::Solved);
+    assert_eq!(r.redundant, vec![newest]);
+}
+
+#[test]
+fn tangent_at_a_shared_endpoint_does_not_fold_into_a_cusp() {
+    let mut s = Sketch::default();
+    let spline = s
+        .add_spline(&[p(0.0, 0.0), p(2.0, 1.0), p(4.0, 1.0), p(6.0, 0.0)], 3)
+        .unwrap();
+    let EntityKind::Spline {
+        ref control_points, ..
+    } = s.entity(spline).unwrap().kind
+    else {
+        unreachable!()
+    };
+    let (c0, c1) = (control_points[0], control_points[1]);
+    // The line leaves the joint at a small angle to the spline's first leg: the nearest
+    // "parallel" configuration is a cusp, the smooth one is on the other side.
+    let a = s.add_point(p(3.0, 1.0));
+    let line = s.add_line(a, c0).unwrap();
+    s.set_fixed(c0, true).unwrap();
+    s.set_fixed(c1, true).unwrap();
+    add(&mut s, Constraint::Tangent(line, spline));
+    assert_eq!(solve(&mut s).status, SolveStatus::Solved);
+    let into_joint = pt(&s, c0) - pt(&s, a); // line direction arriving at the joint
+    let leg = pt(&s, c1) - pt(&s, c0); // spline direction leaving it
+    assert!(into_joint.normalize().dot(&leg.normalize()) > 1.0 - 1e-9);
+}
+
+#[test]
+fn degenerate_geometry_does_not_poison_the_solve() {
+    let mut s = Sketch::default();
+    let l1 = s.add_line_between(p(0.0, 0.0), p(1.0, 0.0));
+    let l2 = s.add_line_between(p(0.0, 2.0), p(3.0, 2.5));
+    let (a, b) = line_pts(&s, l1);
+    add(&mut s, Constraint::Coincident(a, b));
+    add(&mut s, Constraint::Parallel(l1, l2));
+    let c = s.add_circle(p(10.0, 0.0), 1.0);
+    add(
+        &mut s,
+        Constraint::Radius {
+            curve: c,
+            value: 2.0.into(),
+        },
+    );
+    let r = solve(&mut s);
+    assert_eq!(r.status, SolveStatus::Solved, "{r:?}");
+    assert!(
+        matches!(s.entity(c).unwrap().kind, EntityKind::Circle { radius, .. } if (radius - 2.0).abs() < EPS)
+    );
+}
+
+#[test]
+fn coincidence_between_fixed_points_still_connects_curves() {
+    let mut s = Sketch::default();
+    let line = s.add_line_between(p(-3.0, 0.0), p(0.0, 0.0));
+    s.set_fixed(line, true).unwrap();
+    let spline = s
+        .add_spline(&[p(0.0, 0.0), p(1.0, 0.0), p(2.0, 1.0), p(3.0, 1.0)], 3)
+        .unwrap();
+    let EntityKind::Spline {
+        ref control_points, ..
+    } = s.entity(spline).unwrap().kind
+    else {
+        unreachable!()
+    };
+    let first = control_points[0];
+    s.set_fixed(first, true).unwrap();
+    let (_, end) = line_pts(&s, line);
+    add(&mut s, Constraint::Coincident(end, first));
+    add(&mut s, Constraint::Tangent(line, spline));
+    let r = solve(&mut s);
+    assert_eq!(r.status, SolveStatus::Solved);
+    assert!(r.skipped.is_empty(), "{r:?}");
+}
+
+#[test]
+fn fixed_geometry_tolerance_is_consistent() {
+    for coincident in [true, false] {
+        let mut s = Sketch::default();
+        let a = s.add_point(p(0.0, 0.0));
+        let b = s.add_point(p(5e-10, 0.0));
+        s.set_fixed(a, true).unwrap();
+        s.set_fixed(b, true).unwrap();
+        let c = if coincident {
+            add(&mut s, Constraint::Coincident(a, b))
+        } else {
+            add(
+                &mut s,
+                Constraint::Distance {
+                    a,
+                    b,
+                    value: 0.0.into(),
+                },
+            )
+        };
+        let r = solve(&mut s);
+        assert_eq!(r.status, SolveStatus::Solved, "{r:?}");
+        assert_eq!(r.redundant, vec![c]);
+    }
+}

@@ -169,47 +169,22 @@ impl Solver {
 
 impl ConstraintSolver for Solver {
     fn solve(&self, sketch: &mut Sketch, request: &SolveRequest<'_>) -> SolveReport {
-        let mut sys = build::build(sketch, request, &self.config);
+        let mut sys = build::build(sketch, request, &self.config, build::Mode::Solve);
         let outcome = lm::solve(&mut sys, &self.config);
-        let mut redundant = std::mem::take(&mut sys.redundant);
-        let mut conflicting = std::mem::take(&mut sys.conflicting);
-        let skipped = std::mem::take(&mut sys.skipped);
-
         let inconsistent = std::mem::take(&mut sys.inconsistent);
-        let solved = outcome.converged && conflicting.is_empty() && inconsistent.is_empty();
+        let solved = outcome.converged && !sys.has_fixed_conflict() && inconsistent.is_empty();
+
+        let mut redundant = Vec::new();
+        let mut conflicting = Vec::new();
         let mut dof = None;
         let mut under_constrained = Vec::new();
         if request.analyze || !solved {
-            let rank = rank::analyze(&sys);
-            for &i in &rank.dependent {
-                let Some(cid) = sys.equations[i].constraint else {
-                    continue;
-                };
-                // A dependent equation that holds is redundant. One that does not is a
-                // conflict only if its component stalled at a least-squares minimum; running
-                // out of iterations proves nothing.
-                if sys.residuals[i].abs() <= self.config.tolerance {
-                    redundant.push(cid);
-                } else if sys.stalled[i] {
-                    conflicting.push(cid);
-                }
-            }
-            dof = Some((sys.var_count() - rank.rank) as u32);
-            for (id, _) in sketch.entities() {
-                if sys
-                    .entity_vars(sketch, id)
-                    .iter()
-                    .any(|&v| !rank.determined[v as usize])
-                {
-                    under_constrained.push(id);
-                }
-            }
+            let analysis = self.analyze(sketch, request, &sys);
+            redundant = analysis.redundant;
+            conflicting = analysis.conflicting;
+            dof = Some(analysis.dof);
+            under_constrained = analysis.under_constrained;
         }
-        redundant.sort_unstable();
-        redundant.dedup();
-        conflicting.sort_unstable();
-        conflicting.dedup();
-        redundant.retain(|c| conflicting.binary_search(c).is_err());
 
         let status = if solved {
             sys.write_back(sketch);
@@ -226,8 +201,85 @@ impl ConstraintSolver for Solver {
             max_residual: outcome.max_residual,
             redundant,
             conflicting,
-            skipped,
+            skipped: sys.skipped,
             inconsistent,
+            under_constrained,
+        }
+    }
+}
+
+/// Result of rank analysis.
+struct Analysis {
+    redundant: Vec<ConstraintId>,
+    conflicting: Vec<ConstraintId>,
+    dof: u32,
+    under_constrained: Vec<EntityId>,
+}
+
+impl Solver {
+    /// Rank analysis at the solved (or last) values of `solved`, on the sketch rebuilt
+    /// without substitution so every constraint's rows appear in creation order.
+    ///
+    /// A constraint is redundant when every one of its rows holds and is either fixed-only or
+    /// dependent on earlier rows. It conflicts when a fixed-only row is violated, or when a
+    /// dependent row is violated and its component stalled at a least-squares minimum (an
+    /// unconverged solve that merely ran out of iterations blames nothing).
+    fn analyze(
+        &self,
+        sketch: &Sketch,
+        request: &SolveRequest<'_>,
+        solved: &build::System,
+    ) -> Analysis {
+        let values = solved.raw_values();
+        let sys = build::build(sketch, request, &self.config, build::Mode::Analyze(&values));
+        let rank = rank::analyze(&sys);
+        let tolerance = self.config.tolerance.max(1e-9);
+
+        let mut stalled = vec![false; sketch.constraint_capacity()];
+        for (eq, &s) in solved.equations.iter().zip(&solved.stalled) {
+            if let Some(cid) = eq.constraint {
+                stalled[cid.index()] |= s;
+            }
+        }
+        let mut dependent_holding = vec![0u32; sketch.constraint_capacity()];
+        let mut violated: Vec<bool> = sys.rows.iter().map(|r| r.violated).collect();
+        let mut ev = lm::Evaluator::new();
+        for &i in &rank.dependent {
+            let eq = &sys.equations[i];
+            let Some(cid) = eq.constraint else {
+                continue;
+            };
+            if ev.value(eq, &sys.vars).abs() <= tolerance {
+                dependent_holding[cid.index()] += 1;
+            } else if stalled[cid.index()] {
+                violated[cid.index()] = true;
+            }
+        }
+
+        let mut redundant = Vec::new();
+        let mut conflicting = Vec::new();
+        for (cid, _) in sketch.constraints() {
+            let rows = sys.rows[cid.index()];
+            if violated[cid.index()] {
+                conflicting.push(cid);
+            } else if rows.total > 0 && rows.holding + dependent_holding[cid.index()] == rows.total
+            {
+                redundant.push(cid);
+            }
+        }
+        let under_constrained = sketch
+            .entities()
+            .filter(|(id, _)| {
+                sys.entity_vars(sketch, *id)
+                    .iter()
+                    .any(|&v| !rank.determined[v as usize])
+            })
+            .map(|(id, _)| id)
+            .collect();
+        Analysis {
+            redundant,
+            conflicting,
+            dof: (sys.var_count() - rank.rank) as u32,
             under_constrained,
         }
     }
