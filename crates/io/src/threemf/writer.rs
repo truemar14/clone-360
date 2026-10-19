@@ -47,7 +47,11 @@ pub fn write_3mf(
     }
 
     let mut zip = ZipWriter::new(sink);
-    let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+    // Level 3: on a 2M-triangle mesh, 3.5× faster than the default (6) for a 2% larger
+    // file; level 1 is faster still but nearly doubles the size.
+    let options = SimpleFileOptions::default()
+        .compression_method(CompressionMethod::Deflated)
+        .compression_level(Some(3));
     zip.start_file("[Content_Types].xml", options)
         .map_err(zip_error)?;
     zip.write_all(CONTENT_TYPES.as_bytes())?;
