@@ -1,9 +1,18 @@
 name: CI
 
+# Runner minutes policy: pull requests run rustfmt, cargo-deny and the
+# clippy/test/build job on Linux only. Pushes to main, the nightly schedule
+# and manual runs (workflow_dispatch) run the full Linux/Windows/macOS matrix,
+# so platform regressions still surface within a day. Job and check names are
+# the same for both, so required-check settings keep matching.
+
 on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -29,7 +38,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest"]' || '["ubuntu-latest", "windows-latest", "macos-latest"]') }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
