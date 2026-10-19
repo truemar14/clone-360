@@ -81,8 +81,9 @@ pub struct Shell {
     pub panels: Panels,
     /// Viewport display settings set by the navigation bar.
     pub view: ViewSettings,
-    /// Requests for the viewport (fit, look at), drained by the viewport each frame.
-    pub view_requests: Vec<ViewRequest>,
+    /// The latest camera request (fit, look at); the viewport takes it with
+    /// [`Shell::take_view_request`].
+    pending_view: Option<ViewRequest>,
     /// The user's theme choice.
     pub theme: ThemeChoice,
     active: Option<Box<dyn Command>>,
@@ -111,7 +112,7 @@ impl Shell {
             tab: RibbonTab::Solid,
             panels: Panels::default(),
             view: ViewSettings::default(),
-            view_requests: Vec::new(),
+            pending_view: None,
             theme: ThemeChoice::default(),
             active: None,
             command_error: None,
@@ -282,12 +283,14 @@ impl Shell {
         }
     }
 
-    /// Queue a camera request for the viewport. Repeats of a pending request are dropped,
-    /// so the queue stays bounded until the viewport drains it.
+    /// Ask the viewport to move the camera. The latest request wins.
     pub fn request_view(&mut self, request: ViewRequest) {
-        if !self.view_requests.contains(&request) {
-            self.view_requests.push(request);
-        }
+        self.pending_view = Some(request);
+    }
+
+    /// Take the pending camera request; called by the viewport each frame.
+    pub fn take_view_request(&mut self) -> Option<ViewRequest> {
+        self.pending_view.take()
     }
 
     fn delete_selection(&mut self, ctx: &egui::Context) {
@@ -303,20 +306,27 @@ impl Shell {
         let mut deleted = 0;
         self.edit("Delete", |design| {
             for entity in &targets {
-                let produced_by = |f: &&crate::design::Feature| {
-                    f.node
-                        .and_then(|n| design.root.find(n))
-                        .and_then(|n| n.entity())
-                        == Some(*entity)
-                };
-                if let Some(feature) = design.timeline.iter().find(produced_by) {
+                let kind_matches = design
+                    .root
+                    .find(entity.id)
+                    .is_some_and(|n| n.kind.entity_kind() == Some(entity.kind));
+                let feature = design.timeline.iter().find(|f| f.node == Some(entity.id));
+                if let (true, Some(feature)) = (kind_matches, feature) {
                     let id = feature.id;
                     deleted += usize::from(design.delete_feature(id));
                 }
             }
         });
         self.selection.clear();
-        self.notify(ctx, format!("Deleted {deleted} item(s)"));
+        let skipped = targets.len() - deleted;
+        let text = if skipped == 0 {
+            format!("Deleted {deleted} item(s)")
+        } else {
+            format!(
+                "Deleted {deleted} item(s); {skipped} not created by a timeline feature can't be deleted yet"
+            )
+        };
+        self.notify(ctx, text);
     }
 
     /// Draw all panels that take space from the viewport. Call before the central panel.

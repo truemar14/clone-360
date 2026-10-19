@@ -298,6 +298,8 @@ pub struct DesignView {
     /// Sketch being edited, if any (shows the contextual Sketch tab).
     pub active_sketch: Option<NodeId>,
     next_id: u64,
+    /// Highest index handed out per name prefix, so deleted names are never reused.
+    name_counters: std::collections::BTreeMap<&'static str, u64>,
 }
 
 /// Ids of well-known folders in [`DesignView::sample`].
@@ -331,6 +333,7 @@ impl DesignView {
             parameters: Vec::new(),
             active_sketch: None,
             next_id: 1000,
+            name_counters: Default::default(),
         }
     }
 
@@ -408,18 +411,23 @@ impl DesignView {
         first
     }
 
-    fn next_name(&self, prefix: &str) -> String {
-        let n = next_index(self.timeline.iter().map(|f| f.name.as_str()), prefix);
+    /// A fresh `{prefix}{n}` name: above every index used so far by features, browser
+    /// nodes and parameters, including deleted ones, so references never silently
+    /// re-attach to a new object.
+    fn unique_name(&mut self, prefix: &'static str) -> String {
+        let mut max = self.name_counters.get(prefix).copied().unwrap_or(0);
+        max = max.max(max_index(
+            self.timeline.iter().map(|f| f.name.as_str()),
+            prefix,
+        ));
+        max = max.max(max_index(
+            self.parameters.iter().map(|p| p.name.as_str()),
+            prefix,
+        ));
+        max = max.max(max_node_index(&self.root, prefix));
+        let n = max.saturating_add(1);
+        self.name_counters.insert(prefix, n);
         format!("{prefix}{n}")
-    }
-
-    fn next_body_name(&self) -> String {
-        let mut names = Vec::new();
-        collect_names(&self.root, NodeKind::Body, &mut names);
-        format!(
-            "Body{}",
-            next_index(names.iter().map(String::as_str), "Body")
-        )
     }
 
     /// Insert a feature at the rollback marker and create its browser node.
@@ -451,7 +459,7 @@ impl DesignView {
             FeatureKind::Joint => "Joint",
             FeatureKind::Other => "Feature",
         };
-        let name = self.next_name(prefix);
+        let name = self.unique_name(prefix);
         let node = match kind {
             FeatureKind::Sketch => Some((folder::SKETCHES, NodeKind::Sketch, name.clone())),
             FeatureKind::Construction => {
@@ -463,7 +471,7 @@ impl DesignView {
             | FeatureKind::Sweep
             | FeatureKind::Loft
             | FeatureKind::Primitive => {
-                Some((folder::BODIES, NodeKind::Body, self.next_body_name()))
+                Some((folder::BODIES, NodeKind::Body, self.unique_name("Body")))
             }
             _ => None,
         };
@@ -584,7 +592,7 @@ impl DesignView {
     }
 
     fn add_model_parameters(&mut self, feature: &str) {
-        let index = next_index(self.parameters.iter().map(|p| p.name.as_str()), "d");
+        let name = self.unique_name("d");
         // The feature's first input that evaluates as a length becomes its dimension.
         let lookup = |name: &str| self.parameter_value(name);
         let expression = self
@@ -592,14 +600,16 @@ impl DesignView {
             .iter()
             .find(|f| f.name == feature)
             .and_then(|f| {
+                // Bare numbers are skipped: they are as likely to be counts as lengths.
                 f.inputs.iter().find(|(_, v)| {
-                    units::evaluate(v, Dimension::Length, self.units, &lookup).is_ok()
+                    v.chars().any(char::is_alphabetic)
+                        && units::evaluate(v, Dimension::Length, self.units, &lookup).is_ok()
                 })
             })
             .map(|(_, v)| v.clone())
             .unwrap_or_else(|| "10 mm".to_owned());
         self.parameters.push(Parameter {
-            name: format!("d{index}"),
+            name,
             dimension: Dimension::Length,
             expression,
             value: Err(String::new()),
@@ -654,22 +664,20 @@ impl DesignView {
 /// Ids used by [`origin_folder`]: the folder plus its seven children.
 const ORIGIN_IDS: u64 = 8;
 
-/// One more than the largest `n` among names of the form `{prefix}{n}`.
-fn next_index<'a>(names: impl Iterator<Item = &'a str>, prefix: &str) -> u64 {
+/// The largest `n` among names of the form `{prefix}{n}`, or 0.
+fn max_index<'a>(names: impl Iterator<Item = &'a str>, prefix: &str) -> u64 {
     names
         .filter_map(|n| n.strip_prefix(prefix)?.parse::<u64>().ok())
         .max()
         .unwrap_or(0)
-        + 1
 }
 
-fn collect_names(node: &BrowserNode, kind: NodeKind, out: &mut Vec<String>) {
-    if node.kind == kind {
-        out.push(node.name.clone());
-    }
-    for child in &node.children {
-        collect_names(child, kind, out);
-    }
+fn max_node_index(node: &BrowserNode, prefix: &str) -> u64 {
+    let own = max_index(std::iter::once(node.name.as_str()), prefix);
+    node.children
+        .iter()
+        .map(|c| max_node_index(c, prefix))
+        .fold(own, u64::max)
 }
 
 /// The origin folder at `id` with its point, axes and planes at `id + 1 ..= id + 7`.
@@ -804,6 +812,23 @@ mod tests {
             "selection inputs are skipped"
         );
         assert_eq!(param.value, Ok(12.0));
+        // Deleting the newest feature does not free its name either.
+        d.delete_feature(id);
+        let again = d.add_feature(FeatureKind::Extrude, "extrude", vec![]);
+        assert_eq!(
+            d.timeline.iter().find(|f| f.id == again).unwrap().name,
+            "Extrude4"
+        );
+        // Names taken by renamed nodes are skipped.
+        let sketch = d.timeline[0].node.unwrap();
+        d.rename_node(sketch, "Sketch9");
+        let s = d.add_feature(FeatureKind::Sketch, "create_sketch", vec![]);
+        assert_eq!(
+            d.timeline.iter().find(|f| f.id == s).unwrap().name,
+            "Sketch10"
+        );
+        d.rename_node(sketch, &format!("Body{}", u64::MAX));
+        d.add_feature(FeatureKind::Primitive, "box", vec![]);
         let mut names: Vec<_> = d.parameters.iter().map(|p| p.name.clone()).collect();
         names.sort();
         let n = names.len();

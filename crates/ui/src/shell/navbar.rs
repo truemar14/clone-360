@@ -1,7 +1,7 @@
 //! The navigation bar at the bottom of the viewport: orbit, look at, pan, zoom, fit,
 //! display settings, grid and snaps, and viewport layout.
 //!
-//! It only records the user's choices in [`ViewSettings`] and queues [`ViewRequest`]s;
+//! It only records the user's choices in [`ViewSettings`] and posts [`ViewRequest`]s;
 //! the viewport (in `render`) reads both each frame.
 
 use egui::{RichText, Vec2};
