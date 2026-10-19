@@ -45,6 +45,9 @@ egui = "0.37"
 egui-wgpu = "0.37"
 wgpu = "30"
 naga = { version = "30", features = ["wgsl-in"] }
+# Headless rendering in c360-render (blocking on wgpu futures, PNG snapshots).
+pollster = "1"
+png = "0.18"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

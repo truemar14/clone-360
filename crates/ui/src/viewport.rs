@@ -1,0 +1,336 @@
+//! The 3D viewport panel: egui input → camera navigation, picking and selection, and the
+//! egui-wgpu paint callback that draws `c360_render`'s scene.
+//!
+//! Rendering happens in two steps per frame, matching [`ViewportRenderer`]: the callback's
+//! `prepare` records the 3D pass into the renderer's own MSAA targets, and `paint`
+//! composites the result into egui's render pass behind any widgets drawn on top.
+//!
+//! Mouse bindings are Fusion 360's (see [`NavigationController`]): middle drag pans,
+//! Shift + middle drag orbits, the wheel zooms about the cursor and a middle double-click
+//! fits the view. Left click selects (Ctrl or Shift toggles), and the ViewCube in the
+//! corner turns to the clicked face, edge or corner or orbits when dragged.
+
+use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
+
+use c360_render::glam::DVec2;
+use c360_render::{
+    Camera, FrameInput, MeshData, Modifiers, NavAction, NavigationController, PickHit, PickOptions,
+    PointerButton, Scene, SceneItem, ViewOptions, ViewportRenderer, pick, view_cube_hit,
+};
+use egui_wgpu::wgpu;
+
+/// Sample count of egui's own render pass, which the composite step draws into. eframe
+/// is started without MSAA (`NativeOptions::multisampling` = 0).
+const EGUI_SAMPLES: u32 = 1;
+
+/// What happened in the viewport this frame.
+#[derive(Debug)]
+pub struct ViewportResponse {
+    /// The egui response of the viewport area (for context menus and overlays).
+    pub response: egui::Response,
+    /// The item under the cursor, if any.
+    pub hovered: Option<PickHit>,
+    /// Whether a click changed the selection this frame.
+    pub selection_changed: bool,
+}
+
+/// The viewport panel. See the [module docs](self).
+#[derive(Debug)]
+pub struct ViewportPanel {
+    scene: Arc<RwLock<Scene>>,
+    camera: Camera,
+    navigation: NavigationController,
+    /// Display settings (visual style, grid, ViewCube).
+    pub options: ViewOptions,
+    /// Picking tolerances and filters.
+    pub pick_options: PickOptions,
+    hovered: Option<PickHit>,
+    cube_drag: bool,
+    fitted: bool,
+}
+
+impl ViewportPanel {
+    /// Create the panel and register its GPU renderer with eframe's wgpu renderer.
+    ///
+    /// The scene starts with a placeholder cube until the model feeds real bodies through
+    /// [`ViewportPanel::scene_mut`].
+    pub fn new(render_state: &egui_wgpu::RenderState) -> Self {
+        let renderer = ViewportRenderer::new(
+            &render_state.device,
+            render_state.target_format,
+            EGUI_SAMPLES,
+        );
+        render_state
+            .renderer
+            .write()
+            .callback_resources
+            .insert(renderer);
+        let mut scene = Scene::new();
+        let cube = MeshData::cuboid([-25.0, 0.0, -25.0].into(), [25.0, 50.0, 25.0].into());
+        if let Err(err) = scene.add_body(&cube) {
+            log::error!("placeholder body rejected: {err}");
+        }
+        Self {
+            scene: Arc::new(RwLock::new(scene)),
+            camera: Camera::new(),
+            navigation: NavigationController::new(),
+            options: ViewOptions::default(),
+            pick_options: PickOptions::default(),
+            hovered: None,
+            cube_drag: false,
+            fitted: false,
+        }
+    }
+
+    /// The scene, for reading.
+    pub fn scene(&self) -> RwLockReadGuard<'_, Scene> {
+        self.scene.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The scene, for adding, replacing or restyling bodies and changing the selection.
+    pub fn scene_mut(&self) -> RwLockWriteGuard<'_, Scene> {
+        self.scene.write().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The camera.
+    pub fn camera(&self) -> &Camera {
+        &self.camera
+    }
+
+    /// The camera, for the navigation bar (standard views, projection, fit).
+    pub fn camera_mut(&mut self) -> &mut Camera {
+        &mut self.camera
+    }
+
+    /// The navigation settings (wheel direction, transition speed).
+    pub fn navigation_mut(&mut self) -> &mut NavigationController {
+        &mut self.navigation
+    }
+
+    /// Draw the viewport into all of `ui`'s available space and handle its input.
+    pub fn show(&mut self, ui: &mut egui::Ui) -> ViewportResponse {
+        let rect = ui.max_rect();
+        let response = ui.allocate_rect(rect, egui::Sense::click_and_drag());
+        let ppp = ui.ctx().pixels_per_point();
+        let size_px = [
+            (rect.width() * ppp).round().max(1.0) as u32,
+            (rect.height() * ppp).round().max(1.0) as u32,
+        ];
+        let viewport = DVec2::new(f64::from(size_px[0]), f64::from(size_px[1]));
+        let to_px = |p: egui::Pos2| {
+            DVec2::new(
+                f64::from((p.x - rect.min.x) * ppp),
+                f64::from((p.y - rect.min.y) * ppp),
+            )
+        };
+        let (mods, pointer_delta, scroll, dt) = ui.input(|i| {
+            (
+                Modifiers {
+                    shift: i.modifiers.shift,
+                    ctrl: i.modifiers.command || i.modifiers.ctrl,
+                    alt: i.modifiers.alt,
+                },
+                i.pointer.delta(),
+                i.smooth_scroll_delta.y,
+                f64::from(i.stable_dt),
+            )
+        });
+        let delta = DVec2::new(
+            f64::from(pointer_delta.x * ppp),
+            f64::from(pointer_delta.y * ppp),
+        );
+        let cursor = response
+            .hover_pos()
+            .or(response.interact_pointer_pos())
+            .map(to_px);
+
+        let bounds = self.scene().bounds();
+        if !self.fitted
+            && let Some(bounds) = bounds
+        {
+            self.camera.fit(bounds, viewport);
+            self.fitted = true;
+        }
+
+        let cube_region = cursor.and_then(|c| {
+            self.options
+                .show_view_cube
+                .then(|| view_cube_hit(&self.camera, c, size_px, ppp))
+                .flatten()
+        });
+        let mut selection_changed = false;
+
+        // Navigation drags.
+        let button = [
+            (egui::PointerButton::Middle, PointerButton::Middle),
+            (egui::PointerButton::Primary, PointerButton::Primary),
+        ]
+        .into_iter()
+        .find(|(b, _)| response.drag_started_by(*b));
+        if let (Some((_, button)), Some(start)) = (button, cursor) {
+            if button == PointerButton::Primary && cube_region.is_some() {
+                self.navigation
+                    .drag_start_action(NavAction::Orbit, start, None);
+                self.cube_drag = true;
+            } else {
+                let orbiting = self.navigation.binding(button, mods) == Some(NavAction::Orbit);
+                // Orbit about the point under the cursor when there is one, as Fusion does.
+                let pivot = orbiting
+                    .then(|| {
+                        pick(
+                            &self.scene(),
+                            &self.camera,
+                            start,
+                            viewport,
+                            &PickOptions::default(),
+                        )
+                    })
+                    .flatten()
+                    .map(|hit| hit.point);
+                self.navigation.drag_start(button, mods, start, pivot);
+            }
+        }
+        if self.navigation.active_drag().is_some() {
+            self.navigation.drag_move(&mut self.camera, delta, viewport);
+            if !(response.dragged_by(egui::PointerButton::Middle)
+                || response.dragged_by(egui::PointerButton::Primary))
+            {
+                self.navigation.drag_end();
+                self.cube_drag = false;
+            }
+        }
+
+        if response.hovered()
+            && scroll != 0.0
+            && let Some(c) = cursor
+        {
+            // egui reports wheel motion in points; one notch is about 40 points.
+            self.navigation
+                .scroll(&mut self.camera, f64::from(scroll) / 40.0, c, viewport);
+        }
+        if response.double_clicked_by(egui::PointerButton::Middle) {
+            let bounds = self.scene().bounds();
+            self.navigation
+                .double_click(&mut self.camera, PointerButton::Middle, bounds, viewport);
+        }
+
+        // Clicks: the ViewCube first, then selection.
+        if response.clicked_by(egui::PointerButton::Primary) {
+            if let Some(region) = cube_region {
+                self.camera
+                    .animate_to_direction(region.direction(), self.navigation.transition_seconds);
+            } else {
+                let hit = cursor.and_then(|c| {
+                    pick(&self.scene(), &self.camera, c, viewport, &self.pick_options)
+                });
+                let mut scene = self.scene_mut();
+                let selected = &mut scene.selection.selected;
+                match hit.map(|h| h.item) {
+                    Some(item) if mods.ctrl || mods.shift => {
+                        if !selected.remove(&item) {
+                            selected.insert(item);
+                        }
+                    }
+                    Some(item) => {
+                        selected.clear();
+                        selected.insert(item);
+                    }
+                    None if !(mods.ctrl || mods.shift) => selected.clear(),
+                    None => {}
+                }
+                selection_changed = true;
+            }
+        }
+
+        // Hover highlight (skipped while navigating, where it would only flicker).
+        let navigating = self.navigation.active_drag().is_some() || self.camera.is_animating();
+        self.hovered = match cursor {
+            Some(c) if !navigating && cube_region.is_none() && response.hovered() => {
+                pick(&self.scene(), &self.camera, c, viewport, &self.pick_options)
+            }
+            _ => None,
+        };
+        let hovered_item: Option<SceneItem> = self.hovered.map(|h| h.item);
+        {
+            let mut scene = self.scene_mut();
+            if scene.selection.hovered != hovered_item {
+                scene.selection.hovered = hovered_item;
+            }
+        }
+        self.options.view_cube_hover = if navigating && !self.cube_drag {
+            None
+        } else {
+            cube_region
+        };
+
+        if self.camera.update(dt) {
+            ui.ctx().request_repaint();
+        }
+
+        ui.painter().add(egui_wgpu::Callback::new_paint_callback(
+            rect,
+            ViewportCallback {
+                scene: self.scene.clone(),
+                camera: self.camera.clone(),
+                options: self.options,
+                size: size_px,
+                pixels_per_point: ppp,
+            },
+        ));
+
+        ViewportResponse {
+            response,
+            hovered: self.hovered,
+            selection_changed,
+        }
+    }
+}
+
+/// Per-frame snapshot handed to egui-wgpu.
+struct ViewportCallback {
+    scene: Arc<RwLock<Scene>>,
+    camera: Camera,
+    options: ViewOptions,
+    size: [u32; 2],
+    pixels_per_point: f32,
+}
+
+impl egui_wgpu::CallbackTrait for ViewportCallback {
+    fn prepare(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        _screen_descriptor: &egui_wgpu::ScreenDescriptor,
+        egui_encoder: &mut wgpu::CommandEncoder,
+        resources: &mut egui_wgpu::CallbackResources,
+    ) -> Vec<wgpu::CommandBuffer> {
+        let Some(renderer) = resources.get_mut::<ViewportRenderer>() else {
+            return Vec::new();
+        };
+        let scene = self.scene.read().unwrap_or_else(|e| e.into_inner());
+        renderer.prepare(
+            device,
+            queue,
+            egui_encoder,
+            &FrameInput {
+                scene: &scene,
+                camera: &self.camera,
+                options: &self.options,
+                size: self.size,
+                pixels_per_point: self.pixels_per_point,
+            },
+        );
+        Vec::new()
+    }
+
+    fn paint(
+        &self,
+        _info: egui::PaintCallbackInfo,
+        render_pass: &mut wgpu::RenderPass<'static>,
+        resources: &egui_wgpu::CallbackResources,
+    ) {
+        if let Some(renderer) = resources.get::<ViewportRenderer>() {
+            renderer.paint(render_pass);
+        }
+    }
+}

@@ -34,11 +34,10 @@ pub mod shell;
 pub mod theme;
 pub mod units;
 
-use std::sync::Arc;
+mod viewport;
 
 use c360_model::Document;
-use c360_render::ViewportRenderer;
-use egui_wgpu::wgpu;
+pub use viewport::{ViewportPanel, ViewportResponse};
 
 pub use shell::Shell;
 
@@ -50,6 +49,7 @@ pub const APP_NAME: &str = "Clone 360";
 pub struct Clone360App {
     document: Document,
     shell: Shell,
+    viewport: ViewportPanel,
 }
 
 impl Clone360App {
@@ -61,17 +61,12 @@ impl Clone360App {
             .wgpu_render_state
             .as_ref()
             .ok_or("Clone 360 requires the wgpu renderer")?;
-        let viewport = ViewportRenderer::new(&render_state.device, render_state.target_format, 1);
-        render_state
-            .renderer
-            .write()
-            .callback_resources
-            .insert(Arc::new(viewport));
         let shell = Shell::default();
         theme::apply(&cc.egui_ctx, shell.theme);
         Ok(Self {
             document: Document::new(),
             shell,
+            viewport: ViewportPanel::new(render_state),
         })
     }
 }
@@ -82,36 +77,9 @@ impl eframe::App for Clone360App {
         let viewport = egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ui, |ui| {
-                let rect = ui.max_rect();
-                ui.painter().add(egui_wgpu::Callback::new_paint_callback(
-                    rect,
-                    ViewportCallback,
-                ));
-                ui.painter().text(
-                    rect.center(),
-                    egui::Align2::CENTER_CENTER,
-                    APP_NAME,
-                    egui::FontId::proportional(32.0),
-                    egui::Color32::from_gray(60),
-                );
+                self.viewport.show(ui);
             });
         self.shell.show_overlays(ui.ctx(), viewport.response.rect);
         log::trace!("{} model features", self.document.timeline.len());
-    }
-}
-
-/// Paint callback that draws the wgpu viewport behind egui's widgets.
-struct ViewportCallback;
-
-impl egui_wgpu::CallbackTrait for ViewportCallback {
-    fn paint(
-        &self,
-        _info: egui::PaintCallbackInfo,
-        render_pass: &mut wgpu::RenderPass<'static>,
-        resources: &egui_wgpu::CallbackResources,
-    ) {
-        if let Some(viewport) = resources.get::<Arc<ViewportRenderer>>() {
-            viewport.paint(render_pass);
-        }
     }
 }
