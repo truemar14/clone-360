@@ -1,0 +1,102 @@
+# c360-sketch
+
+2D sketches for Clone 360: entities on a plane, Fusion 360's constraint set, a numeric
+constraint solver, and profile extraction for the modeling kernel.
+
+## Document model
+
+- A `Sketch` lives on a `SketchPlane` (model-space origin plus orthonormal x/y axes) and owns
+  entities and constraints in id-indexed tables. Ids (`EntityId`, `ConstraintId`) are never
+  reused, so a deleted entity's id cannot silently point at newer geometry.
+- Entities: point, line, circle, arc (centre/start/end, counter-clockwise), ellipse (centre,
+  semi-axes, rotation), control-point spline (clamped uniform B-spline). Curves reference
+  their defining points by id; connected curves share a point entity, as in Fusion.
+  `add_polyline` and `add_rectangle` build shared-corner geometry; `add_rectangle` also adds
+  the horizontal/vertical constraints Fusion adds.
+- Flags: `construction` (solved normally, never bounds a profile) and `fixed` (Fusion's
+  Fix/Unfix; fixing a curve pins its defining points too).
+- Constraints: coincident (point–point and point-on-curve), collinear, concentric, midpoint,
+  parallel, perpendicular, horizontal, vertical (lines or point pairs), tangent, equal,
+  symmetric, curvature (G2), and the dimensions distance, length, horizontal/vertical
+  distance, radius, diameter and angle.
+- Dimension values are a `Dimension`: a literal `f64` or an expression string. Expressions are
+  resolved at solve time by a `ParameterResolver` (any `Fn(&str) -> Option<f64>`), which is
+  how `c360-model` plugs in user parameters without this crate knowing about them.
+  Lengths are in sketch units (mm), angles in radians.
+
+## Solver
+
+The design follows SolveSpace (substitution, minimum-norm Newton steps, rank tests) with
+FreeCAD PlaneGCS's subsystem decomposition and Levenberg–Marquardt damping.
+
+1. **Parameters.** Every point contributes `(x, y)`; circles their radius; ellipses their
+   semi-axes and rotation. Arcs are three points plus an internal equation keeping the end on
+   the circle through the start. Fixed entities make their parameters constants.
+2. **Substitution.** Constraints that only equate two parameters (point–point coincident,
+   horizontal, vertical, concentric, equal circles/ellipses) merge those parameters with a
+   union–find instead of becoming equations. A typical rectangle goes from 8 unknowns and 4
+   equations to 4 unknowns and 0 equations. Merging two parameters that are already merged
+   is a redundant constraint; merging two fixed parameters with different values is a
+   conflict. Each merged, non-fixed class becomes one solver variable.
+3. **Equations.** Every other constraint becomes one or more scalar residuals
+   (`solver/residual.rs`), each written once, generically over a `Real` trait. Evaluating with
+   `f64` gives the residual; evaluating with a forward-mode dual number gives an exact
+   Jacobian entry, so there are no finite-difference step sizes to tune and no hand-written
+   derivatives to get wrong. Orientation choices (which side of a line, internal vs external
+   tangency, which angle quadrant, which endpoints pair under symmetry) are taken from the
+   current geometry when the system is built, so a solve never flips the sketch.
+4. **Decomposition.** Variables connected through equations form independent components
+   (PlaneGCS "subsystems"); each is solved on its own.
+5. **Iteration.** Damped minimum-norm Gauss–Newton: `dx = W Jᵀ (J W Jᵀ + λI)⁻¹ (−f)`.
+   Sketches are nearly always under-constrained, and the minimum-norm step moves geometry as
+   little as possible, so unconstrained entities stay where the user drew them. `λ` follows
+   Levenberg–Marquardt (shrink on success, grow on failure); it also keeps the step defined
+   when equations are redundant. Convergence is `max |f| ≤ 1e-10`.
+6. **Dragging.** A drag frame (`SolveRequest::drag`) moves the dragged points to the cursor
+   and gives their variables a tiny step weight `W`, so the minimum-norm step satisfies the
+   constraints by moving everything else first. The solve is warm-started from the previous
+   frame's geometry and skips analysis, so it typically converges in 1–3 iterations.
+7. **Analysis.** After a full solve (or any failed solve), the Jacobian is reduced to sparse
+   row echelon form, rows taken in equation order (internal equations, then constraints in
+   creation order). A row that reduces to zero depends on earlier rows, so the *newest*
+   constraint of a dependent set is reported: as `redundant` if the solve converged, or
+   `conflicting` if it did not. `dof = variables − rank`. A variable is determined when its
+   unit vector lies in the row space (its pivot row has no free-column entries); entities
+   with an undetermined parameter are listed in `under_constrained` (Fusion's blue vs black
+   geometry).
+8. **Failure handling.** If the solve does not converge the sketch is left unchanged and the
+   report says why (`OverConstrained` with the conflicting constraints, or `Failed`).
+   Constraints that cannot be applied (unresolved expression, tangency between curve types
+   that need a shared endpoint) are listed in `skipped` and do not block the rest.
+
+### Residuals
+
+| Constraint | Residual(s) |
+|---|---|
+| coincident point–line | signed distance from the line |
+| coincident point–circle/arc | `|p − c| − r` |
+| coincident point–ellipse | distance-scaled implicit form, exact on circles |
+| collinear | both endpoints of line 2 on line 1 |
+| midpoint (line) | `p − (a + b)/2` per axis |
+| midpoint (arc) | on the circle and equidistant from the endpoints |
+| parallel / perpendicular | sine / cosine of the angle between the lines |
+| tangent line–circle/arc | signed centre distance `∓ r` |
+| tangent circle–circle | centre distance `− (r₁ + r₂)` or `− |r₁ − r₂|` |
+| tangent line–ellipse | signed centre distance `−` ellipse support function |
+| tangent at shared endpoint | cross product of unit end tangents (G1) |
+| curvature | G1 plus `κ₁ + κ₂ = 0` with curvatures signed along the direction away from the joint |
+| equal | length difference / radius difference (substituted for circles, ellipses) |
+| symmetric | midpoint on the axis, connecting segment perpendicular to the axis |
+| distance / length | `|a − b| − d`; point–line and line–line use the signed distance with the current side |
+| horizontal/vertical distance | coordinate difference with the current sign |
+| radius / diameter | `r − d`, `2r − d` |
+| angle | `atan2(cross, dot) − θ`, wrapped, nearest quadrant kept |
+
+## Profiles
+
+Not yet implemented; see the follow-up commits on this PR.
+
+## Testing
+
+`cargo test -p c360-sketch` runs unit tests (dual numbers vs finite differences for every
+residual, spline evaluation, model editing) and end-to-end solver tests in `tests/`.

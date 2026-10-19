@@ -1,0 +1,135 @@
+//! Rank analysis of the constraint Jacobian: degrees of freedom, redundant equations and
+//! which variables are fully determined.
+//!
+//! Rows are processed in equation order (internal equations, then constraints in creation
+//! order) and reduced against the rows accepted so far, keeping the accepted set in reduced
+//! row echelon form. A row that reduces to (numerically) zero depends on earlier rows, so the
+//! *later* constraint is the one reported, which is what a user who just added it expects.
+//! Everything stays sparse; sketch Jacobians have a handful of entries per row and little
+//! fill-in.
+
+use super::build::System;
+use super::lm::Evaluator;
+
+/// Relative threshold below which a reduced row counts as zero.
+const DEPENDENT: f64 = 1e-8;
+/// Entries smaller than this are dropped to limit fill-in.
+const DROP: f64 = 1e-14;
+
+/// Result of [`analyze`].
+#[derive(Debug, Clone)]
+pub(crate) struct Rank {
+    /// Rank of the Jacobian.
+    pub rank: usize,
+    /// Indices of equations that depend on earlier ones.
+    pub dependent: Vec<usize>,
+    /// Per variable: whether the constraints pin it down locally.
+    pub determined: Vec<bool>,
+}
+
+type Row = Vec<(u32, f64)>;
+
+/// `r + alpha * b` for sparse rows sorted by column.
+fn axpy(r: &Row, alpha: f64, b: &Row) -> Row {
+    let mut out = Vec::with_capacity(r.len() + b.len());
+    let (mut i, mut j) = (0, 0);
+    while i < r.len() || j < b.len() {
+        let (c, v) = match (r.get(i), b.get(j)) {
+            (Some(&(ci, vi)), Some(&(cj, vj))) if ci == cj => {
+                i += 1;
+                j += 1;
+                (ci, vi + alpha * vj)
+            }
+            (Some(&(ci, vi)), Some(&(cj, _))) if ci < cj => {
+                i += 1;
+                (ci, vi)
+            }
+            (Some(&(ci, vi)), None) => {
+                i += 1;
+                (ci, vi)
+            }
+            (_, Some(&(cj, vj))) => {
+                j += 1;
+                (cj, alpha * vj)
+            }
+            (None, None) => unreachable!(),
+        };
+        if v.abs() > DROP {
+            out.push((c, v));
+        }
+    }
+    out
+}
+
+fn get(r: &Row, c: u32) -> f64 {
+    r.binary_search_by_key(&c, |e| e.0).map_or(0.0, |k| r[k].1)
+}
+
+/// Analyse the Jacobian of `sys` at its current variable values.
+pub(crate) fn analyze(sys: &System) -> Rank {
+    let n = sys.var_count();
+    let mut ev = Evaluator::new();
+    let mut basis: Vec<Row> = Vec::new();
+    let mut pivot_of_col: Vec<Option<usize>> = vec![None; n];
+    let mut pivot_cols: Vec<u32> = Vec::new();
+    let mut dependent = Vec::new();
+
+    for (index, eq) in sys.equations.iter().enumerate() {
+        let mut r: Row = Vec::new();
+        ev.gradient(eq, &sys.vars, &mut r);
+        r.retain(|e| e.1 != 0.0);
+        r.sort_unstable_by_key(|e| e.0);
+        let norm = r.iter().map(|e| e.1 * e.1).sum::<f64>().sqrt();
+        if norm < 1e-12 {
+            dependent.push(index);
+            continue;
+        }
+        for e in &mut r {
+            e.1 /= norm;
+        }
+        // Eliminate existing pivots. Basis rows are zero in every other pivot column, so the
+        // pivots present now are all that need eliminating.
+        let present: Vec<(usize, f64)> = r
+            .iter()
+            .filter_map(|&(c, v)| pivot_of_col[c as usize].map(|k| (k, v)))
+            .collect();
+        for (k, v) in present {
+            r = axpy(&r, -v, &basis[k]);
+        }
+        let Some(&(pc, pv)) = r.iter().max_by(|a, b| a.1.abs().total_cmp(&b.1.abs())) else {
+            dependent.push(index);
+            continue;
+        };
+        if pv.abs() < DEPENDENT {
+            dependent.push(index);
+            continue;
+        }
+        for e in &mut r {
+            e.1 /= pv;
+        }
+        for b in &mut basis {
+            let v = get(b, pc);
+            if v != 0.0 {
+                *b = axpy(b, -v, &r);
+            }
+        }
+        pivot_of_col[pc as usize] = Some(basis.len());
+        pivot_cols.push(pc);
+        basis.push(r);
+    }
+
+    // In reduced row echelon form, e_c lies in the row space exactly when the pivot row of
+    // column c has no entries in free columns.
+    let mut determined = vec![false; n];
+    for (k, row) in basis.iter().enumerate() {
+        let c = pivot_cols[k];
+        determined[c as usize] = row
+            .iter()
+            .all(|&(cc, v)| cc == c || pivot_of_col[cc as usize].is_some() || v.abs() < 1e-9);
+    }
+    Rank {
+        rank: basis.len(),
+        dependent,
+        determined,
+    }
+}

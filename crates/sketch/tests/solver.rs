@@ -1,0 +1,346 @@
+//! End-to-end solver tests: build a sketch, solve, check the geometry.
+
+use c360_core_math::Point2;
+use c360_sketch::{
+    Constraint, ConstraintSolver, Dimension, EntityId, EntityKind, Sketch, SkipReason, SolveReport,
+    SolveRequest, SolveStatus, Solver,
+};
+
+const EPS: f64 = 1e-8;
+
+fn p(x: f64, y: f64) -> Point2 {
+    Point2::new(x, y)
+}
+
+fn solve(s: &mut Sketch) -> SolveReport {
+    Solver::default().solve(s, &SolveRequest::default())
+}
+
+fn pt(s: &Sketch, id: EntityId) -> Point2 {
+    s.point(id).expect("point")
+}
+
+fn line_pts(s: &Sketch, line: EntityId) -> (EntityId, EntityId) {
+    match s.entity(line).unwrap().kind {
+        EntityKind::Line { start, end } => (start, end),
+        ref k => panic!("not a line: {k:?}"),
+    }
+}
+
+fn line_vec(s: &Sketch, line: EntityId) -> (Point2, Point2) {
+    let (a, b) = line_pts(s, line);
+    (pt(s, a), pt(s, b))
+}
+
+fn len(s: &Sketch, line: EntityId) -> f64 {
+    let (a, b) = line_vec(s, line);
+    (b - a).norm()
+}
+
+fn add(s: &mut Sketch, c: Constraint) -> c360_sketch::ConstraintId {
+    s.add_constraint(c).expect("valid constraint")
+}
+
+/// Rectangle with a fixed corner and two dimensions: exact size, fully constrained.
+fn dimensioned_rectangle() -> (Sketch, [EntityId; 4]) {
+    let mut s = Sketch::default();
+    let lines = s.add_rectangle(p(0.3, -0.2), p(8.7, 4.4));
+    let (corner, _) = line_pts(&s, lines[0]);
+    s.set_fixed(corner, true).unwrap();
+    add(
+        &mut s,
+        Constraint::Length {
+            line: lines[0],
+            value: 10.0.into(),
+        },
+    );
+    add(
+        &mut s,
+        Constraint::Length {
+            line: lines[1],
+            value: 5.0.into(),
+        },
+    );
+    (s, lines)
+}
+
+#[test]
+fn rectangle_solves_to_exact_dimensions() {
+    let (mut s, lines) = dimensioned_rectangle();
+    let r = solve(&mut s);
+    assert_eq!(r.status, SolveStatus::Solved, "{r:?}");
+    assert_eq!(r.dof, Some(0));
+    assert!(r.redundant.is_empty() && r.conflicting.is_empty());
+    assert!(r.under_constrained.is_empty(), "{:?}", r.under_constrained);
+    let corners: Vec<Point2> = lines.iter().map(|l| pt(&s, line_pts(&s, *l).0)).collect();
+    let expected = [p(0.3, -0.2), p(10.3, -0.2), p(10.3, 4.8), p(0.3, 4.8)];
+    for (c, e) in corners.iter().zip(expected) {
+        assert!((c - e).norm() < EPS, "{c} vs {e}");
+    }
+}
+
+#[test]
+fn unconstrained_rectangle_reports_dof_and_free_entities() {
+    let mut s = Sketch::default();
+    let lines = s.add_rectangle(p(0.0, 0.0), p(2.0, 1.0));
+    let r = solve(&mut s);
+    assert_eq!(r.status, SolveStatus::Solved);
+    // 8 coordinates - 4 horizontal/vertical constraints.
+    assert_eq!(r.dof, Some(4));
+    assert!(lines.iter().all(|l| !r.is_fully_constrained(*l)));
+}
+
+#[test]
+fn drag_keeps_constraints_and_follows_the_cursor() {
+    let mut s = Sketch::default();
+    let lines = s.add_rectangle(p(0.0, 0.0), p(10.0, 5.0));
+    add(
+        &mut s,
+        Constraint::Length {
+            line: lines[0],
+            value: 10.0.into(),
+        },
+    );
+    add(
+        &mut s,
+        Constraint::Length {
+            line: lines[1],
+            value: 5.0.into(),
+        },
+    );
+    let (corner, _) = line_pts(&s, lines[2]); // top-right corner
+    let solver = Solver::default();
+    let mut target = pt(&s, corner);
+    for step in 0..20 {
+        target += c360_core_math::Vector2::new(0.7, -0.3 + 0.05 * step as f64);
+        let r = solver.solve(&mut s, &SolveRequest::drag(&[(corner, target)]));
+        assert_eq!(r.status, SolveStatus::Solved, "{r:?}");
+        assert!(
+            r.iterations <= 10,
+            "warm start should converge quickly: {}",
+            r.iterations
+        );
+        // The rectangle can translate, so the dragged corner reaches the cursor exactly.
+        assert!((pt(&s, corner) - target).norm() < 1e-4);
+        assert!((len(&s, lines[0]) - 10.0).abs() < EPS);
+        assert!((len(&s, lines[1]) - 5.0).abs() < EPS);
+        let (a, b) = line_vec(&s, lines[0]);
+        assert!((a.y - b.y).abs() < EPS, "bottom stays horizontal");
+    }
+}
+
+#[test]
+fn drag_against_fixed_geometry_moves_the_free_part_only() {
+    let mut s = Sketch::default();
+    let a = s.add_point(p(0.0, 0.0));
+    s.set_fixed(a, true).unwrap();
+    let b = s.add_point(p(3.0, 0.0));
+    let l = s.add_line(a, b).unwrap();
+    add(
+        &mut s,
+        Constraint::Length {
+            line: l,
+            value: 3.0.into(),
+        },
+    );
+    // Drag b toward (0, 10): it can only swing around a on the circle of radius 3.
+    let r = Solver::default().solve(&mut s, &SolveRequest::drag(&[(b, p(0.0, 10.0))]));
+    assert_eq!(r.status, SolveStatus::Solved);
+    let q = pt(&s, b);
+    assert!((q.coords.norm() - 3.0).abs() < EPS);
+    assert!(q.y > 2.9, "b swung toward the cursor: {q}");
+    assert_eq!(pt(&s, a), p(0.0, 0.0));
+}
+
+#[test]
+fn conflicting_dimension_is_reported_and_sketch_untouched() {
+    let (mut s, lines) = dimensioned_rectangle();
+    assert_eq!(solve(&mut s).status, SolveStatus::Solved);
+    let before = s.clone();
+    let top = add(
+        &mut s,
+        Constraint::Length {
+            line: lines[2],
+            value: 12.0.into(),
+        },
+    );
+    let r = solve(&mut s);
+    assert_eq!(r.status, SolveStatus::OverConstrained, "{r:?}");
+    assert_eq!(r.conflicting, vec![top]);
+    assert_eq!(
+        s.entities().collect::<Vec<_>>(),
+        before.entities().collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn consistent_duplicate_dimension_is_redundant() {
+    let (mut s, lines) = dimensioned_rectangle();
+    let top = add(
+        &mut s,
+        Constraint::Length {
+            line: lines[2],
+            value: 10.0.into(),
+        },
+    );
+    let r = solve(&mut s);
+    assert_eq!(r.status, SolveStatus::Solved, "{r:?}");
+    assert_eq!(r.redundant, vec![top]);
+    assert_eq!(r.dof, Some(0));
+}
+
+#[test]
+fn redundant_substitution_is_reported() {
+    let mut s = Sketch::default();
+    let lines = s.add_rectangle(p(0.0, 0.0), p(2.0, 1.0));
+    let (a, b) = line_pts(&s, lines[0]);
+    // The bottom line is already horizontal.
+    let extra = add(&mut s, Constraint::HorizontalPoints(a, b));
+    let r = solve(&mut s);
+    assert_eq!(r.status, SolveStatus::Solved);
+    assert_eq!(r.redundant, vec![extra]);
+}
+
+#[test]
+fn conflicting_fixed_points_are_reported() {
+    let mut s = Sketch::default();
+    let a = s.add_point(p(0.0, 0.0));
+    let b = s.add_point(p(1.0, 0.0));
+    s.set_fixed(a, true).unwrap();
+    s.set_fixed(b, true).unwrap();
+    let c = add(&mut s, Constraint::Coincident(a, b));
+    let r = solve(&mut s);
+    assert_eq!(r.status, SolveStatus::OverConstrained);
+    assert_eq!(r.conflicting, vec![c]);
+}
+
+#[test]
+fn coincident_points_merge() {
+    let mut s = Sketch::default();
+    let l1 = s.add_line_between(p(0.0, 0.0), p(1.0, 0.0));
+    let l2 = s.add_line_between(p(1.2, 0.1), p(2.0, 1.0));
+    let (_, e1) = line_pts(&s, l1);
+    let (s2, _) = line_pts(&s, l2);
+    add(&mut s, Constraint::Coincident(e1, s2));
+    assert_eq!(solve(&mut s).status, SolveStatus::Solved);
+    assert!((pt(&s, e1) - pt(&s, s2)).norm() < EPS);
+    assert!((pt(&s, e1) - p(1.1, 0.05)).norm() < EPS, "meets halfway");
+}
+
+#[test]
+fn horizontal_and_vertical_distance_keep_their_side() {
+    let mut s = Sketch::default();
+    let a = s.add_point(p(5.0, 5.0));
+    let b = s.add_point(p(1.0, 9.0));
+    add(
+        &mut s,
+        Constraint::HorizontalDistance {
+            a,
+            b,
+            value: 2.0.into(),
+        },
+    );
+    add(
+        &mut s,
+        Constraint::VerticalDistance {
+            a,
+            b,
+            value: 3.0.into(),
+        },
+    );
+    assert_eq!(solve(&mut s).status, SolveStatus::Solved);
+    let (pa, pb) = (pt(&s, a), pt(&s, b));
+    assert!((pa.x - pb.x - 2.0).abs() < EPS);
+    assert!((pb.y - pa.y - 3.0).abs() < EPS);
+}
+
+#[test]
+fn point_distances() {
+    let mut s = Sketch::default();
+    let a = s.add_point(p(0.0, 0.0));
+    let b = s.add_point(p(1.0, 1.0));
+    s.set_fixed(a, true).unwrap();
+    add(
+        &mut s,
+        Constraint::Distance {
+            a,
+            b,
+            value: 5.0.into(),
+        },
+    );
+    let l = s.add_line_between(p(-1.0, 3.0), p(4.0, 3.5));
+    let c = s.add_point(p(2.0, 0.5));
+    add(
+        &mut s,
+        Constraint::Distance {
+            a: c,
+            b: l,
+            value: 1.0.into(),
+        },
+    );
+    assert_eq!(solve(&mut s).status, SolveStatus::Solved);
+    assert!((pt(&s, b).coords.norm() - 5.0).abs() < EPS);
+    let (l0, l1) = line_vec(&s, l);
+    let d = l1 - l0;
+    let dist = (d.x * (pt(&s, c).y - l0.y) - d.y * (pt(&s, c).x - l0.x)) / d.norm();
+    assert!(
+        (dist - (-1.0)).abs() < EPS,
+        "c stays below the line: {dist}"
+    );
+}
+
+#[test]
+fn parameter_expressions_resolve_through_callback() {
+    let mut s = Sketch::default();
+    let lines = s.add_rectangle(p(0.0, 0.0), p(3.0, 2.0));
+    add(
+        &mut s,
+        Constraint::Length {
+            line: lines[0],
+            value: "width".into(),
+        },
+    );
+    let h = add(
+        &mut s,
+        Constraint::Length {
+            line: lines[1],
+            value: "width / 2".into(),
+        },
+    );
+    let params = |e: &str| match e {
+        "width" => Some(40.0),
+        "width / 2" => Some(20.0),
+        _ => None,
+    };
+    let r = Solver::default().solve(&mut s, &SolveRequest::with_parameters(&params));
+    assert_eq!(r.status, SolveStatus::Solved);
+    assert!((len(&s, lines[0]) - 40.0).abs() < EPS);
+    assert!((len(&s, lines[1]) - 20.0).abs() < EPS);
+
+    s.set_dimension(h, Dimension::Expression("depth".into()))
+        .unwrap();
+    let r = Solver::default().solve(&mut s, &SolveRequest::with_parameters(&params));
+    assert_eq!(
+        r.skipped,
+        vec![(h, SkipReason::UnresolvedParameter("depth".into()))]
+    );
+}
+
+#[test]
+fn independent_components_solve_separately() {
+    let mut s = Sketch::default();
+    for i in 0..5 {
+        let x = f64::from(i) * 20.0;
+        let lines = s.add_rectangle(p(x, 0.0), p(x + 3.0, 2.0));
+        add(
+            &mut s,
+            Constraint::Length {
+                line: lines[0],
+                value: (4.0 + f64::from(i)).into(),
+            },
+        );
+    }
+    let r = solve(&mut s);
+    assert_eq!(r.status, SolveStatus::Solved);
+    assert_eq!(r.dof, Some(5 * 3));
+}
