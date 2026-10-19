@@ -54,6 +54,11 @@ pub struct ViewportPanel {
     fitted: bool,
     /// What a primary-button drag does outside the ViewCube (the navigation bar's mode).
     primary_drag: Option<NavAction>,
+    /// The navigation bar settings last applied, so the camera and options are only
+    /// overwritten when the user changes them there.
+    applied_settings: Option<ViewSettings>,
+    /// The item most recently added to the selection by a click (Look At prefers it).
+    last_selected: Option<SceneItem>,
 }
 
 /// Inputs of the last hover pick.
@@ -98,6 +103,8 @@ impl ViewportPanel {
             cube_drag: false,
             fitted: false,
             primary_drag: None,
+            applied_settings: None,
+            last_selected: None,
         }
     }
 
@@ -127,36 +134,53 @@ impl ViewportPanel {
     }
 
     /// Apply the navigation bar's display settings (visual style, projection, grid and
-    /// the primary-drag mode). Cheap; call every frame.
-    pub fn apply_view_settings(&mut self, settings: &ViewSettings) {
-        self.options.visual_style = match settings.visual_style {
-            ShellStyle::Shaded => VisualStyle::Shaded,
-            // Dashed hidden edges are not drawn yet; show the visible ones.
-            ShellStyle::ShadedWithEdges | ShellStyle::ShadedHiddenEdges => {
-                VisualStyle::ShadedWithEdges
-            }
-            ShellStyle::Wireframe => VisualStyle::Wireframe,
-        };
-        self.options.show_grid = settings.show_grid;
-        self.camera.projection = if settings.perspective {
-            Projection::Perspective
-        } else {
-            Projection::Orthographic
-        };
-        self.primary_drag = match settings.nav_mode {
-            NavMode::Select => None,
-            NavMode::Orbit | NavMode::OrbitConstrained => Some(NavAction::Orbit),
-            NavMode::Pan => Some(NavAction::Pan),
-            NavMode::Zoom => Some(NavAction::Zoom),
-        };
-        match settings.nav_mode {
-            NavMode::Orbit => self.camera.orbit_mode = OrbitMode::Free,
-            NavMode::OrbitConstrained => self.camera.orbit_mode = OrbitMode::Constrained,
-            _ => {}
+    /// the primary-drag mode). Only settings that changed since the last call are applied,
+    /// so changes made through [`ViewportPanel::camera_mut`] and [`ViewportPanel::options`]
+    /// stick until the user changes the bar. Returns whether anything changed (the caller
+    /// should repaint).
+    pub fn apply_view_settings(&mut self, settings: &ViewSettings) -> bool {
+        let old = self.applied_settings.replace(*settings);
+        let changed =
+            |f: fn(&ViewSettings) -> bool| old.as_ref().is_none_or(|o| f(o) != f(settings));
+        if old.is_none_or(|o| o.visual_style != settings.visual_style) {
+            self.options.visual_style = match settings.visual_style {
+                ShellStyle::Shaded => VisualStyle::Shaded,
+                // Dashed hidden edges are not drawn yet; show the visible ones.
+                ShellStyle::ShadedWithEdges | ShellStyle::ShadedHiddenEdges => {
+                    VisualStyle::ShadedWithEdges
+                }
+                ShellStyle::Wireframe => VisualStyle::Wireframe,
+            };
         }
+        if changed(|s| s.show_grid) {
+            self.options.show_grid = settings.show_grid;
+        }
+        if changed(|s| s.perspective) {
+            self.camera.projection = if settings.perspective {
+                Projection::Perspective
+            } else {
+                Projection::Orthographic
+            };
+        }
+        if old.is_none_or(|o| o.nav_mode != settings.nav_mode) {
+            self.primary_drag = match settings.nav_mode {
+                NavMode::Select => None,
+                NavMode::Orbit | NavMode::OrbitConstrained => Some(NavAction::Orbit),
+                NavMode::Pan => Some(NavAction::Pan),
+                NavMode::Zoom => Some(NavAction::Zoom),
+            };
+            // Free orbit only while that mode is chosen; turntable is the default.
+            self.camera.orbit_mode = if settings.nav_mode == NavMode::Orbit {
+                OrbitMode::Free
+            } else {
+                OrbitMode::Constrained
+            };
+        }
+        old.as_ref() != Some(settings)
     }
 
     /// Carry out a one-shot camera request from the navigation bar or a shortcut.
+    /// `viewport` is the viewport's size in physical pixels.
     pub fn handle_view_request(&mut self, request: ViewRequest, viewport: egui::Vec2) {
         let size = DVec2::new(
             f64::from(viewport.x.max(1.0)),
@@ -180,16 +204,27 @@ impl ViewportPanel {
                 }
             }
             ViewRequest::LookAtSelection => {
-                let normal = scene
-                    .selection
-                    .selected
-                    .iter()
-                    .find_map(|item| match *item {
-                        SceneItem::Face { instance, face } => scene.face_normal(instance, face),
+                // Prefer the face clicked last, then any selected face. Planes are not in
+                // the render scene yet; edges and vertices have no single view direction.
+                let selected = &scene.selection.selected;
+                let target = self
+                    .last_selected
+                    .filter(|item| selected.contains(item))
+                    .into_iter()
+                    .chain(selected.iter().copied())
+                    .find_map(|item| match item {
+                        SceneItem::Face { instance, face } => Some((
+                            scene.face_normal(instance, face)?,
+                            scene.face_bounds(instance, face)?,
+                        )),
                         _ => None,
                     });
-                if let Some(n) = normal {
-                    self.camera.animate_to_world_direction(n, seconds);
+                match target {
+                    Some((normal, face_bounds)) => {
+                        self.camera
+                            .animate_look_at(normal, face_bounds, size, seconds);
+                    }
+                    None => log::info!("Look At needs a selected flat face"),
                 }
             }
         }
@@ -262,12 +297,14 @@ impl ViewportPanel {
                 self.navigation
                     .drag_start_action(NavAction::Orbit, start, None);
                 self.cube_drag = true;
-            } else if let (PointerButton::Primary, Some(action)) = (button, self.primary_drag) {
-                self.navigation.drag_start_action(action, start, None);
             } else {
-                let orbiting = self.navigation.binding(button, mods) == Some(NavAction::Orbit);
+                // The navigation bar's mode turns a left drag into navigation.
+                let action = match (button, self.primary_drag) {
+                    (PointerButton::Primary, Some(action)) => Some(action),
+                    _ => self.navigation.binding(button, mods),
+                };
                 // Orbit about the point under the cursor when there is one, as Fusion does.
-                let pivot = orbiting
+                let pivot = (action == Some(NavAction::Orbit))
                     .then(|| {
                         pick(
                             &self.scene(),
@@ -279,7 +316,9 @@ impl ViewportPanel {
                     })
                     .flatten()
                     .map(|hit| hit.point);
-                self.navigation.drag_start(button, mods, start, pivot);
+                if let Some(action) = action {
+                    self.navigation.drag_start_action(action, start, pivot);
+                }
             }
         }
         if self.navigation.active_drag().is_some() {
@@ -315,17 +354,20 @@ impl ViewportPanel {
                 let hit = cursor.and_then(|c| {
                     pick(&self.scene(), &self.camera, c, viewport, &self.pick_options)
                 });
-                let mut scene = self.scene_mut();
+                let shared = Arc::clone(&self.scene);
+                let mut scene = shared.write().unwrap_or_else(|e| e.into_inner());
                 let selected = &mut scene.selection.selected;
                 match hit.map(|h| h.item) {
                     Some(item) if mods.ctrl || mods.shift => {
                         if !selected.remove(&item) {
                             selected.insert(item);
+                            self.last_selected = Some(item);
                         }
                     }
                     Some(item) => {
                         selected.clear();
                         selected.insert(item);
+                        self.last_selected = Some(item);
                     }
                     None if !(mods.ctrl || mods.shift) => selected.clear(),
                     None => {}

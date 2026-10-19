@@ -463,11 +463,22 @@ impl Camera {
         self.animate_to(to, duration);
     }
 
-    /// Animate to look from `target + world_direction` towards the target (e.g. along a
-    /// face normal for "look at").
-    pub fn animate_to_world_direction(&mut self, world_direction: DVec3, duration: f64) {
+    /// Animate to look from `world_direction` at `bounds` and frame them (Fusion's Look At
+    /// on a selected face, with the face normal as the direction).
+    pub fn animate_look_at(
+        &mut self,
+        world_direction: DVec3,
+        bounds: Aabb,
+        viewport: DVec2,
+        duration: f64,
+    ) {
         let cube = self.cube_to_world().transpose() * world_direction;
-        self.animate_to_direction(cube, duration);
+        let rotated = Pose {
+            rotation: self.rotation_for(cube),
+            ..self.pose()
+        };
+        let to = self.fitted(rotated, bounds, viewport);
+        self.animate_to(to, duration);
     }
 
     /// Animate to a standard view over `duration` seconds.

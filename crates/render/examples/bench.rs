@@ -12,8 +12,8 @@ use std::time::Instant;
 
 use c360_core_math::{Point3, Vector3, nalgebra};
 use c360_render::{
-    BodyStyle, Camera, EdgePolyline, FrameInput, HeadlessRenderer, MeshData, Scene, StandardView,
-    ViewOptions, glam::DVec2,
+    BodyStyle, Camera, EdgePolyline, FrameInput, HeadlessRenderer, MSAA_SAMPLES, MeshData, Scene,
+    StandardView, ViewOptions, glam::DVec2,
 };
 
 /// A UV sphere with about `triangles` triangles, split into 8 faces by longitude, with
@@ -124,14 +124,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or(1_000_000);
     let width = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(1920);
     let height = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(1080);
-    let frames = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(60);
+    let frames: u32 = args
+        .get(4)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(60)
+        .max(1);
 
     let mut renderer = HeadlessRenderer::new()?;
     let info = renderer.adapter_info().clone();
     println!(
-        "adapter: {} ({:?}, {}) at {width}x{height}, 4x MSAA",
-        info.name, info.backend, info.driver_info
+        "adapter: {} ({:?}, {}) at {width}x{height}, {}x MSAA",
+        info.name, info.backend, info.driver_info, MSAA_SAMPLES
     );
+
+    // Warm up: allocate the render targets for this size and let the driver compile its
+    // pipelines, so the first scene's upload time is comparable with the second's.
+    let mut warm = Scene::new();
+    warm.add_body(&sphere(Point3::origin(), 1.0, 1_000))?;
+    measure(&mut renderer, "warm-up", &warm, [width, height], 1);
 
     let mut big = Scene::new();
     big.add_body(&sphere(Point3::origin(), 100.0, triangles))?;

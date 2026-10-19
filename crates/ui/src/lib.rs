@@ -77,14 +77,20 @@ impl eframe::App for Clone360App {
         let viewport = egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ui, |ui| {
-                self.viewport.apply_view_settings(&self.shell.view);
-                if let Some(request) = self.shell.take_view_request() {
-                    let size = ui.max_rect().size() * ui.ctx().pixels_per_point();
-                    self.viewport.handle_view_request(request, size);
-                }
                 self.viewport.show(ui);
             });
         self.shell.show_overlays(ui.ctx(), viewport.response.rect);
+        // The navigation bar is drawn over the viewport, after it, so its changes reach the
+        // camera here and show on the next frame, which is requested right away.
+        let mut changed = self.viewport.apply_view_settings(&self.shell.view);
+        if let Some(request) = self.shell.take_view_request() {
+            let size = viewport.response.rect.size() * ui.ctx().pixels_per_point();
+            self.viewport.handle_view_request(request, size);
+            changed = true;
+        }
+        if changed {
+            ui.ctx().request_repaint();
+        }
         log::trace!("{} model features", self.document.timeline.len());
     }
 }

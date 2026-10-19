@@ -648,23 +648,49 @@ impl Scene {
     }
 
     /// The area-weighted average normal of a body's face in model space (unit length), or
-    /// `None` if the body or face does not exist or the face is degenerate. Used for
+    /// `None` if the body or face does not exist or the face has no overall direction
+    /// (degenerate, or curved all the way round like a full cylinder side). Used for
     /// "look at" on a selected face.
     pub fn face_normal(&self, instance: InstanceId, face: u32) -> Option<DVec3> {
-        let inst = self.instances.get(&instance)?;
-        let (m, mesh) = self.instance_matrix(inst)?;
-        let range = find_range(&mesh.faces, face)?;
-        let indices = &mesh.indices[range.start as usize..(range.start + range.count) as usize];
-        let sum: Vec3 = indices
+        let (m, mesh, indices) = self.face_triangles(instance, face)?;
+        let (sum, area) = indices
             .chunks_exact(3)
             .map(|t| {
                 let [a, b, c] =
                     [0, 1, 2].map(|k| Vec3::from(mesh.vertices[t[k] as usize].position));
-                (b - a).cross(c - a)
+                (b - a).cross(c - a).as_dvec3()
             })
-            .sum();
+            .fold((DVec3::ZERO, 0.0), |(sum, area), n| {
+                (sum + n, area + n.length())
+            });
+        // Opposite sides of a closed or wrapped face cancel up to f32 rounding; treat a
+        // sum that is tiny relative to the face's area as "no direction".
+        if sum.length() <= area * 1e-3 {
+            return None;
+        }
         let normal_matrix = glam::DMat3::from_mat4(m).inverse().transpose();
-        (normal_matrix * sum.as_dvec3()).try_normalize()
+        (normal_matrix * sum).try_normalize()
+    }
+
+    /// The model-space bounds of a body's face, or `None` if it does not exist.
+    pub fn face_bounds(&self, instance: InstanceId, face: u32) -> Option<Aabb> {
+        let (m, mesh, indices) = self.face_triangles(instance, face)?;
+        Aabb::from_points(indices.iter().map(|&i| {
+            m.transform_point3(Vec3::from(mesh.vertices[i as usize].position).as_dvec3())
+        }))
+    }
+
+    /// An instance's matrix, mesh and the triangle indices of one of its faces.
+    fn face_triangles(
+        &self,
+        instance: InstanceId,
+        face: u32,
+    ) -> Option<(DMat4, &Arc<MeshGeometry>, &[u32])> {
+        let inst = self.instances.get(&instance)?;
+        let (m, mesh) = self.instance_matrix(inst)?;
+        let range = find_range(&mesh.faces, face)?;
+        let indices = &mesh.indices[range.start as usize..(range.start + range.count) as usize];
+        Some((m, mesh, indices))
     }
 
     /// The model-space transform of an instance including its mesh origin offset, i.e. the
@@ -811,6 +837,19 @@ mod tests {
         let n = scene.face_normal(id, 1).unwrap();
         assert!((n - DVec3::Y).length() < 1e-6, "{n}");
         assert!(scene.face_normal(id, 42).is_none());
+        let b = scene.face_bounds(id, 1).unwrap();
+        assert!((b.min.y - b.max.y).abs() < 1e-6, "{b:?}");
+    }
+
+    #[test]
+    fn wrapped_faces_have_no_normal() {
+        let mut scene = Scene::new();
+        let cylinder = MeshData::cylinder(Point3::new(3.0, 1.0, -2.0), 5.0, 10.0, 1, 48);
+        let id = scene.add_body(&cylinder).unwrap();
+        // Face 0 is the side, which wraps all the way round; the caps are flat.
+        assert!(scene.face_normal(id, 0).is_none());
+        let cap = scene.face_normal(id, 1).unwrap();
+        assert!(cap.y.abs() > 0.999, "{cap}");
     }
 
     #[test]
