@@ -43,9 +43,10 @@ impl Ellipse3 {
         self.frame.origin
     }
 
-    /// The arc between two eccentric angles.
+    /// The counter-clockwise arc between two eccentric angles, wrapping through zero when
+    /// `end ≤ start`.
     pub fn arc(&self, start: f64, end: f64) -> Trimmed<Self> {
-        Trimmed::new(*self, Interval::new(start, end))
+        Trimmed::new(*self, crate::curve::ccw_range(start, end))
     }
 
     /// The foci, on the major axis.
@@ -99,8 +100,8 @@ impl Curve3 for Ellipse3 {
     fn transformed(&self, xf: &Similarity3) -> Self {
         Self {
             frame: self.frame.transformed_similarity(xf),
-            major_radius: self.major_radius * xf.scaling(),
-            minor_radius: self.minor_radius * xf.scaling(),
+            major_radius: self.major_radius * xf.scaling().abs(),
+            minor_radius: self.minor_radius * xf.scaling().abs(),
         }
     }
 }
@@ -139,9 +140,10 @@ impl Ellipse2 {
         })
     }
 
-    /// The arc between two eccentric angles.
+    /// The counter-clockwise arc between two eccentric angles, wrapping through zero when
+    /// `end ≤ start`.
     pub fn arc(&self, start: f64, end: f64) -> Trimmed<Self> {
-        Trimmed::new(*self, Interval::new(start, end))
+        Trimmed::new(*self, crate::curve::ccw_range(start, end))
     }
 
     fn axes(&self) -> (Vector2, Vector2) {
@@ -194,9 +196,11 @@ impl Curve2 for Ellipse2 {
     fn transformed(&self, xf: &Similarity2) -> Self {
         Self {
             center: xf * self.center,
-            major_axis: xf.isometry.rotation * self.major_axis,
-            major_radius: self.major_radius * xf.scaling(),
-            minor_radius: self.minor_radius * xf.scaling(),
+            major_axis: UnitVector2::new_unchecked(
+                (xf.isometry.rotation * self.major_axis.into_inner()) * xf.scaling().signum(),
+            ),
+            major_radius: self.major_radius * xf.scaling().abs(),
+            minor_radius: self.minor_radius * xf.scaling().abs(),
         }
     }
 }

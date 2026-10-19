@@ -179,14 +179,30 @@ impl Aabb3 {
         ]
     }
 
-    /// A box containing this box after `xf`: the bounds of its transformed corners. Exact
-    /// for axis-aligned scaling, conservative for rotations.
+    /// A box containing this box after `xf` (the bounds of its transformed corners).
+    /// Exact for axis-aligned scaling, conservative for rotations. Infinite extents stay
+    /// infinite where the matrix couples them and never become NaN.
     pub fn transformed(&self, xf: &Transform3) -> Self {
         if self.is_empty() {
             return *self;
         }
-        let corners = self.corners().map(|c| xf * c);
-        Self::from_points(&corners)
+        let m = xf.matrix();
+        let mut out = Self::EMPTY;
+        for i in 0..3 {
+            let (mut lo, mut hi) = (m[(i, 3)], m[(i, 3)]);
+            for j in 0..3 {
+                let c = m[(i, j)];
+                if c == 0.0 {
+                    continue;
+                }
+                let (a, b) = (c * self.min[j], c * self.max[j]);
+                lo += a.min(b);
+                hi += a.max(b);
+            }
+            out.min[i] = lo;
+            out.max[i] = hi;
+        }
+        out
     }
 }
 
@@ -230,5 +246,16 @@ mod tests {
         for c in b.corners() {
             assert!(t.expanded(1e-12).contains(&(xf * c)));
         }
+        let corners = Aabb3::from_points(&b.corners().map(|c| xf * c));
+        assert!((t.min - corners.min).norm() < 1e-12 && (t.max - corners.max).norm() < 1e-12);
+    }
+
+    #[test]
+    fn transformed_infinite_box_has_no_nan() {
+        let inf = f64::INFINITY;
+        let b = Aabb3::new(Point3::new(-inf, 2.0, 3.0), Point3::new(inf, 2.0, 3.0));
+        let t = b.transformed(&Transform3::identity());
+        assert_eq!(t, b);
+        assert!(!t.is_empty());
     }
 }

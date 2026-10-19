@@ -2,6 +2,7 @@
 
 use c360_core_math::Interval;
 
+use crate::GeometryError;
 use crate::curve::{Curve2, Curve3};
 use crate::numeric::gauss_legendre;
 
@@ -15,7 +16,7 @@ use crate::numeric::gauss_legendre;
 /// # use c360_core_math::{Frame3, Interval};
 /// # use c360_geometry::{ArcLength, Circle3, Curve3};
 /// let circle = Circle3::new(Frame3::world(), 2.0).unwrap();
-/// let table = ArcLength::new(&circle, circle.domain());
+/// let table = ArcLength::new(&circle, circle.domain()).unwrap();
 /// assert!((table.length() - 4.0 * std::f64::consts::PI).abs() < 1e-9);
 /// let t = table.parameter_at(std::f64::consts::PI); // a quarter of the way round
 /// assert!((t - std::f64::consts::FRAC_PI_2).abs() < 1e-9);
@@ -26,37 +27,46 @@ pub struct ArcLength {
     params: Vec<f64>,
     /// Cumulative length at each breakpoint; `lengths[0] = 0`.
     lengths: Vec<f64>,
-    /// Speeds at each segment's ends, for the inverse's quadratic length model.
-    speeds: Vec<SegmentSpeed>,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct SegmentSpeed {
-    /// Speeds at the segment's two ends, used to bound Newton steps.
-    start: f64,
-    end: f64,
+    /// Speed `|C'|` at each breakpoint, for the inverse's quadratic length model.
+    speeds: Vec<f64>,
 }
 
 const MAX_DEPTH: u32 = 30;
 
 impl ArcLength {
-    /// Build the table for a 3D curve over `range` (must be finite).
-    pub fn new<C: Curve3 + ?Sized>(curve: &C, range: Interval) -> Self {
+    /// Build the table for a 3D curve over `range`. Fails if the range is not finite and
+    /// non-empty (an infinite line has no total length) or the speed is not finite.
+    pub fn new<C: Curve3 + ?Sized>(curve: &C, range: Interval) -> Result<Self, GeometryError> {
         Self::from_speed(|t| curve.tangent_at(t).norm(), range, curve.sample_hint())
     }
 
-    /// Build the table for a 2D curve over `range` (must be finite).
-    pub fn new_2d<C: Curve2 + ?Sized>(curve: &C, range: Interval) -> Self {
+    /// Build the table for a 2D curve over `range`; see [`ArcLength::new`].
+    pub fn new_2d<C: Curve2 + ?Sized>(curve: &C, range: Interval) -> Result<Self, GeometryError> {
         Self::from_speed(|t| curve.tangent_at(t).norm(), range, curve.sample_hint())
     }
 
-    /// Build the table from a speed function `|C'(t)|`.
-    pub fn from_speed(speed: impl Fn(f64) -> f64, range: Interval, segments: usize) -> Self {
+    /// Build the table from a speed function `|C'(t)|`; see [`ArcLength::new`].
+    pub fn from_speed(
+        speed: impl Fn(f64) -> f64,
+        range: Interval,
+        segments: usize,
+    ) -> Result<Self, GeometryError> {
+        if !(range.is_finite() && range.length() > 0.0) {
+            return Err(GeometryError::InvalidInput(
+                "arc length needs a finite, non-empty range".into(),
+            ));
+        }
+        let total = gauss_legendre(&speed, range);
+        if !total.is_finite() {
+            return Err(GeometryError::InvalidInput(
+                "curve speed is not finite".into(),
+            ));
+        }
         let mut params = vec![range.min];
         let mut lengths = vec![0.0];
-        let mut speeds = Vec::new();
+        let mut speeds = vec![speed(range.min)];
         let n = segments.max(4);
-        let total_scale = gauss_legendre(&speed, range).abs().max(f64::MIN_POSITIVE);
+        let total_scale = total.abs().max(f64::MIN_POSITIVE);
         for i in 0..n {
             let seg = Interval {
                 min: range.lerp(i as f64 / n as f64),
@@ -67,17 +77,14 @@ impl ArcLength {
                 let last = *lengths.last().expect("lengths starts non-empty");
                 params.push(s.max);
                 lengths.push(last + len);
-                speeds.push(SegmentSpeed {
-                    start: speed(s.min),
-                    end: speed(s.max),
-                });
+                speeds.push(speed(s.max));
             });
         }
-        Self {
+        Ok(Self {
             params,
             lengths,
             speeds,
-        }
+        })
     }
 
     /// Total arc length of the range.
@@ -114,13 +121,13 @@ impl ArcLength {
         if l1 <= l0 {
             return t0;
         }
-        // Hermite-style correction: the speeds at the ends give the slope dt/ds.
         let f = (s - l0) / (l1 - l0);
-        let sp = self.speeds[i];
-        if sp.start > 0.0 && sp.end > 0.0 {
-            // Inverse of a quadratic length model l(τ) = l0 + a τ + b τ².
+        let start_speed = self.speeds[i];
+        if start_speed > 0.0 {
+            // Inverse of the quadratic length model l(τ) = l0 + a τ + b τ² whose slope at
+            // the segment start matches the speed there.
             let h = t1 - t0;
-            let a = sp.start * h;
+            let a = start_speed * h;
             let b = (l1 - l0) - a;
             let target = s - l0;
             let tau = if b.abs() < 1e-14 * (l1 - l0) {
@@ -178,7 +185,9 @@ fn subdivide(
 ) {
     let (l, r) = seg.split_at(seg.mid());
     let (gl, gr) = (gauss_legendre(speed, l), gauss_legendre(speed, r));
-    if depth >= MAX_DEPTH || (gl + gr - whole).abs() <= abs_tol {
+    let err = (gl + gr - whole).abs();
+    // A NaN estimate (non-finite speed) stops the recursion rather than recursing forever.
+    if depth >= MAX_DEPTH || err.is_nan() || err <= abs_tol {
         emit(l, gl);
         emit(r, gr);
         return;
@@ -201,16 +210,23 @@ mod tests {
             &Tolerance::DEFAULT,
         )
         .unwrap();
-        let t = ArcLength::new(&l, Interval::UNIT);
+        let t = ArcLength::new(&l, Interval::UNIT).unwrap();
         assert!((t.length() - 5.0).abs() < 1e-12);
         assert!((t.parameter_at(2.5) - 0.5).abs() < 1e-12);
+    }
+
+    #[test]
+    fn rejects_unbounded_ranges() {
+        let l = Line3::new(Point3::origin(), c360_core_math::Vector3::x()).unwrap();
+        assert!(ArcLength::new(&l, l.domain()).is_err());
+        assert!(ArcLength::new(&l, Interval::EMPTY).is_err());
     }
 
     #[test]
     fn ellipse_perimeter_matches_ramanujan_series() {
         let (a, b) = (5.0, 3.0);
         let e = Ellipse3::new(Frame3::world(), a, b).unwrap();
-        let table = ArcLength::new(&e, e.domain());
+        let table = ArcLength::new(&e, e.domain()).unwrap();
         // Ramanujan II is accurate to ~1e-10 relative at this eccentricity; compare with
         // a very fine trapezoid instead for a tight bound.
         let n = 200_000;
@@ -227,7 +243,7 @@ mod tests {
     #[test]
     fn exact_inverse_round_trips() {
         let e = Ellipse3::new(Frame3::world(), 7.0, 1.0).unwrap();
-        let table = ArcLength::new(&e, e.domain());
+        let table = ArcLength::new(&e, e.domain()).unwrap();
         let speed = |t: f64| e.tangent_at(t).norm();
         for &frac in &[0.0, 0.1, 0.37, 0.5, 0.92, 1.0] {
             let s = frac * table.length();

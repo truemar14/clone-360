@@ -110,13 +110,19 @@ impl Frame3 {
     }
 
     /// The frame moved by a similarity. Axes stay unit length (the scale only moves the
-    /// origin); callers scale any radii by `sim.scaling()` themselves.
+    /// origin); callers scale any radii by `sim.scaling().abs()` themselves.
+    ///
+    /// A negative scale is a point reflection composed with the rotation: `x` and `y` are
+    /// negated so that `origin + a·x + b·y` maps to `origin' + |s|(a·x' + b·y')`, and
+    /// `z = x × y` keeps the frame right-handed.
     pub fn transformed_similarity(&self, sim: &Similarity3) -> Self {
+        let rot = sim.isometry.rotation;
+        let sign = if sim.scaling() < 0.0 { -1.0 } else { 1.0 };
         Self {
             origin: sim * self.origin,
-            x: sim.isometry.rotation * self.x,
-            y: sim.isometry.rotation * self.y,
-            z: sim.isometry.rotation * self.z,
+            x: UnitVector3::new_unchecked(rot * self.x.into_inner() * sign),
+            y: UnitVector3::new_unchecked(rot * self.y.into_inner() * sign),
+            z: rot * self.z,
         }
     }
 

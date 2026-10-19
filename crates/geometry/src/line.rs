@@ -90,6 +90,9 @@ impl Curve3 for Line3 {
     }
 
     fn closest_point(&self, p: &Point3, range: Interval) -> CurveProjection3 {
+        if range.is_empty() {
+            return crate::curve::NO_PROJECTION3;
+        }
         let t = range.clamp(self.parameter_at(p));
         let point = self.point_at(t);
         CurveProjection3 {
@@ -194,6 +197,9 @@ impl Curve2 for Line2 {
     }
 
     fn closest_point(&self, p: &Point2, range: Interval) -> CurveProjection2 {
+        if range.is_empty() {
+            return crate::curve::NO_PROJECTION2;
+        }
         let t = range.clamp(self.parameter_at(p));
         let point = self.point_at(t);
         CurveProjection2 {

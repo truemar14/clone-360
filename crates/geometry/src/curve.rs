@@ -116,7 +116,7 @@ pub trait Curve3: std::fmt::Debug + Send + Sync {
 
     /// The point of the curve, restricted to `range` (clipped like
     /// [`Curve3::bounding_box`]), nearest to `p`. The returned parameter lies in the clipped
-    /// range.
+    /// range; if that range is empty, `t` and `point` are NaN and `distance` is infinite.
     ///
     /// The default implementation samples the range ([`Curve3::sample_hint`] samples), then
     /// polishes every sampled local minimum with Newton's method; analytic curves override
@@ -266,6 +266,9 @@ pub trait Curve2: std::fmt::Debug + Send + Sync {
 /// intersected with the domain.
 pub(crate) fn clip_range(domain: Interval, period: Option<f64>, range: Interval) -> Interval {
     match period {
+        _ if range.is_empty() => Interval::EMPTY,
+        // An unbounded query on a periodic curve means "anywhere": one full period.
+        Some(_) if !range.min.is_finite() => domain,
         Some(p) if range.length() > p => Interval {
             min: range.min,
             max: range.min + p,
@@ -274,6 +277,55 @@ pub(crate) fn clip_range(domain: Interval, period: Option<f64>, range: Interval)
         None => range.intersection(&domain),
     }
 }
+
+/// The counter-clockwise angular range from `start` to `end`, adding whole turns to `end`
+/// until it is greater than `start` (so `(5.5, 0.5)` is `[5.5, 0.5 + 2π]`).
+pub(crate) fn ccw_range(start: f64, mut end: f64) -> Interval {
+    let tau = std::f64::consts::TAU;
+    if end <= start {
+        end += ((start - end) / tau).floor() * tau + tau;
+    }
+    Interval {
+        min: start,
+        max: end,
+    }
+}
+
+/// Intersect a query range with a trim range on a curve that may be periodic: the query
+/// is first shifted by whole periods to overlap the trim if it can.
+pub(crate) fn trim_intersection(period: Option<f64>, trim: Interval, query: Interval) -> Interval {
+    let direct = query.intersection(&trim);
+    let Some(p) = period else { return direct };
+    if !direct.is_empty() || !query.is_finite() {
+        return direct;
+    }
+    let k = ((trim.min - query.min) / p).ceil();
+    for shift in [k * p, (k - 1.0) * p] {
+        let q = Interval {
+            min: query.min + shift,
+            max: query.max + shift,
+        };
+        let r = q.intersection(&trim);
+        if !r.is_empty() {
+            return r;
+        }
+    }
+    direct
+}
+
+/// The projection result for an empty query range: no point, infinite distance.
+pub(crate) const NO_PROJECTION3: CurveProjection3 = CurveProjection3 {
+    t: f64::NAN,
+    point: Point3::new(f64::NAN, f64::NAN, f64::NAN),
+    distance: f64::INFINITY,
+};
+
+/// The 2D counterpart of [`NO_PROJECTION3`].
+pub(crate) const NO_PROJECTION2: CurveProjection2 = CurveProjection2 {
+    t: f64::NAN,
+    point: Point2::new(f64::NAN, f64::NAN),
+    distance: f64::INFINITY,
+};
 
 /// A curve restricted to a sub-interval of its parameter domain: a line segment, a
 /// circular arc, a piece of a spline.
@@ -291,7 +343,8 @@ pub struct Trimmed<C> {
 impl<C> Trimmed<C> {
     /// Restrict `basis` to `range`. For periodic curves `range.max` may exceed the domain's
     /// end (an arc crossing angle zero is `[5.5, 7.0]` on a circle); its length must not
-    /// exceed one period.
+    /// exceed one period. Queries on a trimmed periodic curve are shifted by whole periods
+    /// to meet the trim range, so `[0, 0.5]` addresses the same piece as `[2π, 2π + 0.5]`.
     pub fn new(basis: C, range: Interval) -> Self {
         Self { basis, range }
     }
@@ -307,11 +360,19 @@ impl<C: Curve3> Curve3 for Trimmed<C> {
     }
 
     fn bounding_box(&self, range: Interval) -> Aabb3 {
-        self.basis.bounding_box(range.intersection(&self.range))
+        let r = trim_intersection(self.basis.period(), self.range, range);
+        if r.is_empty() {
+            return Aabb3::EMPTY;
+        }
+        self.basis.bounding_box(r)
     }
 
     fn closest_point(&self, p: &Point3, range: Interval) -> CurveProjection3 {
-        self.basis.closest_point(p, range.intersection(&self.range))
+        let r = trim_intersection(self.basis.period(), self.range, range);
+        if r.is_empty() {
+            return NO_PROJECTION3;
+        }
+        self.basis.closest_point(p, r)
     }
 
     fn sample_hint(&self) -> usize {
@@ -336,11 +397,19 @@ impl<C: Curve2> Curve2 for Trimmed<C> {
     }
 
     fn bounding_box(&self, range: Interval) -> Aabb2 {
-        self.basis.bounding_box(range.intersection(&self.range))
+        let r = trim_intersection(self.basis.period(), self.range, range);
+        if r.is_empty() {
+            return Aabb2::EMPTY;
+        }
+        self.basis.bounding_box(r)
     }
 
     fn closest_point(&self, p: &Point2, range: Interval) -> CurveProjection2 {
-        self.basis.closest_point(p, range.intersection(&self.range))
+        let r = trim_intersection(self.basis.period(), self.range, range);
+        if r.is_empty() {
+            return NO_PROJECTION2;
+        }
+        self.basis.closest_point(p, r)
     }
 
     fn sample_hint(&self) -> usize {

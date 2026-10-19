@@ -124,11 +124,11 @@ impl Interval {
         )
     }
 
-    /// `n + 1` evenly spaced values from `min` to `max` inclusive. The interval must be
-    /// finite.
+    /// `n + 1` evenly spaced values from `min` to `max` inclusive (just `min` when
+    /// `n == 0`). The interval must be finite.
     pub fn samples(&self, n: usize) -> impl Iterator<Item = f64> + '_ {
-        let n = n.max(1);
-        (0..=n).map(move |i| self.lerp(i as f64 / n as f64))
+        let d = n.max(1) as f64;
+        (0..=n).map(move |i| self.lerp(i as f64 / d))
     }
 }
 
@@ -166,6 +166,7 @@ mod tests {
     fn samples_cover_both_ends() {
         let v: Vec<f64> = Interval::new(0.0, 1.0).samples(4).collect();
         assert_eq!(v, vec![0.0, 0.25, 0.5, 0.75, 1.0]);
+        assert_eq!(Interval::UNIT.samples(0).collect::<Vec<_>>(), vec![0.0]);
         let (l, r) = Interval::UNIT.split_at(0.3);
         assert_eq!((l.max, r.min), (0.3, 0.3));
     }
