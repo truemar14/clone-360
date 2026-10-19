@@ -14,10 +14,13 @@ use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use c360_render::glam::DVec2;
 use c360_render::{
-    Camera, FrameInput, MeshData, Modifiers, NavAction, NavigationController, PickHit, PickOptions,
-    PointerButton, Scene, SceneItem, ViewOptions, ViewportRenderer, pick, view_cube_hit,
+    Camera, FrameInput, MeshData, Modifiers, NavAction, NavigationController, OrbitMode, PickHit,
+    PickOptions, PointerButton, Projection, Scene, SceneItem, StandardView, ViewOptions,
+    ViewportRenderer, VisualStyle, pick, view_cube_hit,
 };
 use egui_wgpu::wgpu;
+
+use crate::shell::{NavMode, ViewRequest, ViewSettings, VisualStyle as ShellStyle};
 
 /// Sample count of egui's own render pass, which the composite step draws into. eframe
 /// is started without MSAA (`NativeOptions::multisampling` = 0).
@@ -49,6 +52,8 @@ pub struct ViewportPanel {
     hover_cache: Option<PickHit>,
     cube_drag: bool,
     fitted: bool,
+    /// What a primary-button drag does outside the ViewCube (the navigation bar's mode).
+    primary_drag: Option<NavAction>,
 }
 
 /// Inputs of the last hover pick.
@@ -92,6 +97,7 @@ impl ViewportPanel {
             hover_cache: None,
             cube_drag: false,
             fitted: false,
+            primary_drag: None,
         }
     }
 
@@ -118,6 +124,75 @@ impl ViewportPanel {
     /// The navigation settings (wheel direction, transition speed).
     pub fn navigation_mut(&mut self) -> &mut NavigationController {
         &mut self.navigation
+    }
+
+    /// Apply the navigation bar's display settings (visual style, projection, grid and
+    /// the primary-drag mode). Cheap; call every frame.
+    pub fn apply_view_settings(&mut self, settings: &ViewSettings) {
+        self.options.visual_style = match settings.visual_style {
+            ShellStyle::Shaded => VisualStyle::Shaded,
+            // Dashed hidden edges are not drawn yet; show the visible ones.
+            ShellStyle::ShadedWithEdges | ShellStyle::ShadedHiddenEdges => {
+                VisualStyle::ShadedWithEdges
+            }
+            ShellStyle::Wireframe => VisualStyle::Wireframe,
+        };
+        self.options.show_grid = settings.show_grid;
+        self.camera.projection = if settings.perspective {
+            Projection::Perspective
+        } else {
+            Projection::Orthographic
+        };
+        self.primary_drag = match settings.nav_mode {
+            NavMode::Select => None,
+            NavMode::Orbit | NavMode::OrbitConstrained => Some(NavAction::Orbit),
+            NavMode::Pan => Some(NavAction::Pan),
+            NavMode::Zoom => Some(NavAction::Zoom),
+        };
+        match settings.nav_mode {
+            NavMode::Orbit => self.camera.orbit_mode = OrbitMode::Free,
+            NavMode::OrbitConstrained => self.camera.orbit_mode = OrbitMode::Constrained,
+            _ => {}
+        }
+    }
+
+    /// Carry out a one-shot camera request from the navigation bar or a shortcut.
+    pub fn handle_view_request(&mut self, request: ViewRequest, viewport: egui::Vec2) {
+        let size = DVec2::new(
+            f64::from(viewport.x.max(1.0)),
+            f64::from(viewport.y.max(1.0)),
+        );
+        let seconds = self.navigation.transition_seconds;
+        let scene = self.scene.read().unwrap_or_else(|e| e.into_inner());
+        let bounds = scene.bounds();
+        match request {
+            ViewRequest::FitAll => {
+                if let Some(b) = bounds {
+                    self.camera.animate_fit(b, size, seconds);
+                }
+            }
+            ViewRequest::Home => {
+                if let Some(b) = bounds {
+                    self.camera
+                        .animate_to_view_fit(StandardView::Home, b, size, seconds);
+                } else {
+                    self.camera.animate_to_view(StandardView::Home, seconds);
+                }
+            }
+            ViewRequest::LookAtSelection => {
+                let normal = scene
+                    .selection
+                    .selected
+                    .iter()
+                    .find_map(|item| match *item {
+                        SceneItem::Face { instance, face } => scene.face_normal(instance, face),
+                        _ => None,
+                    });
+                if let Some(n) = normal {
+                    self.camera.animate_to_world_direction(n, seconds);
+                }
+            }
+        }
     }
 
     /// Draw the viewport into all of `ui`'s available space and handle its input.
@@ -187,6 +262,8 @@ impl ViewportPanel {
                 self.navigation
                     .drag_start_action(NavAction::Orbit, start, None);
                 self.cube_drag = true;
+            } else if let (PointerButton::Primary, Some(action)) = (button, self.primary_drag) {
+                self.navigation.drag_start_action(action, start, None);
             } else {
                 let orbiting = self.navigation.binding(button, mods) == Some(NavAction::Orbit);
                 // Orbit about the point under the cursor when there is one, as Fusion does.

@@ -647,6 +647,26 @@ impl Scene {
         bodies.chain(curves).reduce(Aabb::union)
     }
 
+    /// The area-weighted average normal of a body's face in model space (unit length), or
+    /// `None` if the body or face does not exist or the face is degenerate. Used for
+    /// "look at" on a selected face.
+    pub fn face_normal(&self, instance: InstanceId, face: u32) -> Option<DVec3> {
+        let inst = self.instances.get(&instance)?;
+        let (m, mesh) = self.instance_matrix(inst)?;
+        let range = find_range(&mesh.faces, face)?;
+        let indices = &mesh.indices[range.start as usize..(range.start + range.count) as usize];
+        let sum: Vec3 = indices
+            .chunks_exact(3)
+            .map(|t| {
+                let [a, b, c] =
+                    [0, 1, 2].map(|k| Vec3::from(mesh.vertices[t[k] as usize].position));
+                (b - a).cross(c - a)
+            })
+            .sum();
+        let normal_matrix = glam::DMat3::from_mat4(m).inverse().transpose();
+        (normal_matrix * sum.as_dvec3()).try_normalize()
+    }
+
     /// The model-space transform of an instance including its mesh origin offset, i.e. the
     /// matrix that maps the mesh's GPU (origin-relative) coordinates to model space.
     pub(crate) fn instance_matrix(&self, inst: &Instance) -> Option<(DMat4, &Arc<MeshGeometry>)> {
@@ -774,6 +794,23 @@ mod tests {
         let expected = t.transform_point(&p);
         let got = to_dmat4(&t).transform_point3(DVec3::new(p.x, p.y, p.z));
         assert!((got - DVec3::new(expected.x, expected.y, expected.z)).length() < 1e-12);
+    }
+
+    #[test]
+    fn face_normals_follow_transforms() {
+        let mut scene = Scene::new();
+        let mesh = scene.add_mesh(&unit_box()).unwrap();
+        let turn: Transform3 = nalgebra::convert(nalgebra::Rotation3::from_axis_angle(
+            &Vector3::z_axis(),
+            std::f64::consts::FRAC_PI_2,
+        ));
+        let id = scene
+            .add_instance(mesh, turn, BodyStyle::default())
+            .unwrap();
+        // Face 1 is +X; a quarter turn about Z points it along +Y.
+        let n = scene.face_normal(id, 1).unwrap();
+        assert!((n - DVec3::Y).length() < 1e-6, "{n}");
+        assert!(scene.face_normal(id, 42).is_none());
     }
 
     #[test]

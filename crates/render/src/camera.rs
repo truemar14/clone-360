@@ -463,6 +463,13 @@ impl Camera {
         self.animate_to(to, duration);
     }
 
+    /// Animate to look from `target + world_direction` towards the target (e.g. along a
+    /// face normal for "look at").
+    pub fn animate_to_world_direction(&mut self, world_direction: DVec3, duration: f64) {
+        let cube = self.cube_to_world().transpose() * world_direction;
+        self.animate_to_direction(cube, duration);
+    }
+
     /// Animate to a standard view over `duration` seconds.
     pub fn animate_to_view(&mut self, view: StandardView, duration: f64) {
         self.animate_to_direction(view.cube_direction(), duration);
