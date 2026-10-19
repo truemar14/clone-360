@@ -107,7 +107,7 @@ impl ModelingKernel for RustKernel {
             };
             Ok(mass_properties_of_mesh(&tessellate(body, &params)?))
         };
-        let (coarse, fine) = (at(8.0)?, at(4.0)?);
+        let (coarse, fine) = (at(6.0)?, at(3.0)?);
         let x = |c: f64, f: f64| (4.0 * f - c) / 3.0;
         Ok(MassProperties {
             volume: x(coarse.volume, fine.volume),
