@@ -37,7 +37,8 @@ exception: `ui` (layer 6) uses `render` (layer 5). Concretely:
 - `geometry` knows nothing about B-rep topology; `topology` knows nothing about modeling
   operations; `kernel` knows nothing about the feature tree or the document.
 - `model` knows nothing about files, GPUs or widgets.
-- `io`, `render` and `cam` do not depend on each other.
+- `io`, `render` and `cam` do not depend on each other. Anything two of them need (such as
+  triangle meshes from tessellation) is produced below them, in `kernel`.
 - Only `app` is allowed to know about every crate.
 
 If a lower crate seems to need something from a higher one, the type belongs lower, or the
@@ -56,10 +57,14 @@ that add an upward edge to the dependency graph.
 - **kernel**: modeling operations (extrude, revolve, sweep, loft, booleans, fillet, chamfer,
   shell) behind the `ModelingKernel` trait. Everything above uses the trait, so the
   implementation can be replaced or run side by side with another kernel for testing.
+  Also owns **tessellation** (B-rep → `f64` triangle mesh with chordal/angular tolerance),
+  because both `io` (STL/3MF export) and `render` consume meshes and neither may depend on
+  the other.
 - **model**: the parametric document: feature timeline, parameters/expressions, persistent
   naming, components/assemblies, command-based undo/redo.
 - **io**: STEP, STL, OBJ and the native project format behind `Importer`/`Exporter`.
-- **render**: wgpu pipelines for the viewport, B-rep → mesh tessellation, GPU picking.
+- **render**: wgpu pipelines for the viewport, upload of kernel-tessellated meshes as `f32`
+  GPU buffers, GPU picking. Render does not tessellate.
 - **ui**: the egui shell (menus, browser tree, timeline, property panels, viewport widget).
 - **cam**: manufacturing (setups, toolpaths, post-processors). Stub for now.
 - **app**: the `clone-360` binary; window creation and wiring only.

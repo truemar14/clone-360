@@ -33,10 +33,10 @@ core-math → geometry → topology → kernel → model → io / render / ui �
 | [`crates/geometry`](crates/geometry) | `c360-geometry` | Curves and surfaces: lines, arcs, NURBS, analytic surfaces |
 | [`crates/topology`](crates/topology) | `c360-topology` | B-rep: vertices, edges, faces, shells, solids |
 | [`crates/sketch`](crates/sketch) | `c360-sketch` | 2D sketch entities, constraints, solver API |
-| [`crates/kernel`](crates/kernel) | `c360-kernel` | Modeling operations behind the `ModelingKernel` trait |
+| [`crates/kernel`](crates/kernel) | `c360-kernel` | Modeling operations behind the `ModelingKernel` trait, B-rep tessellation |
 | [`crates/model`](crates/model) | `c360-model` | Feature timeline, document, parameters, undo/redo |
 | [`crates/io`](crates/io) | `c360-io` | STEP, STL, OBJ, native project files |
-| [`crates/render`](crates/render) | `c360-render` | wgpu viewport, tessellation, picking |
+| [`crates/render`](crates/render) | `c360-render` | wgpu viewport, GPU mesh upload, picking |
 | [`crates/ui`](crates/ui) | `c360-ui` | egui application shell |
 | [`crates/cam`](crates/cam) | `c360-cam` | Manufacturing (stub) |
 | [`crates/app`](crates/app) | `c360-app` | The `clone-360` binary |

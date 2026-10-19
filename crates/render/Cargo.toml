@@ -10,7 +10,7 @@ publish.workspace = true
 
 [dependencies]
 c360-core-math.workspace = true
-c360-topology.workspace = true
+c360-kernel.workspace = true
 c360-model.workspace = true
 wgpu.workspace = true
 bytemuck.workspace = true

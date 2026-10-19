@@ -8,9 +8,10 @@
 //!
 //! - [`ViewportRenderer`] holds GPU pipelines and per-frame state; it is created once per
 //!   device and drawn every frame.
-//! - [`Mesh`] is the GPU-facing triangle format (glam `f32`). Tessellation converts
-//!   `f64` B-rep faces from `topology` into meshes with a chordal/angular tolerance; this
-//!   is the only place `f64 → f32` conversion happens (see `docs/adr/0002`).
+//! - [`Mesh`] is the GPU-facing triangle format (glam `f32`). It is built from the `f64`
+//!   meshes that `kernel` tessellates (render never tessellates B-rep itself, so `io` can
+//!   export the same meshes); this is the only place `f64 → f32` conversion happens (see
+//!   `docs/adr/0002`).
 //! - Picking (screen position → face/edge/vertex) is answered here from GPU id buffers.
 
 use glam::Vec3;

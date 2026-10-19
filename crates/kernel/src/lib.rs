@@ -6,6 +6,9 @@
 //! or a binding to an external kernel for comparison testing) without touching `model`,
 //! `io` or the UI.
 //!
+//! The kernel also tessellates B-rep bodies into `f64` triangle meshes. Both `io` (STL/3MF
+//! export) and `render` consume those meshes, so tessellation must live below them.
+//!
 //! # API direction
 //!
 //! - Operations are pure: they take input bodies and parameters and return new bodies or
