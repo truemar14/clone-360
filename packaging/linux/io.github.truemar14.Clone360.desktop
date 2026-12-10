@@ -1,0 +1,19 @@
+[Desktop Entry]
+# Desktop entry for Clone 360. Installed as
+# share/applications/io.github.truemar14.Clone360.desktop by the AppImage and Flatpak builds.
+# Validate with: desktop-file-validate packaging/linux/io.github.truemar14.Clone360.desktop
+Type=Application
+Version=1.5
+Name=Clone 360
+GenericName=Parametric CAD
+Comment=Parametric 3D CAD modeling
+Icon=io.github.truemar14.Clone360
+Exec=clone-360 %F
+Terminal=false
+Categories=Graphics;Engineering;3DGraphics;
+Keywords=CAD;3D;modeling;parametric;sketch;STEP;STL;mechanical;
+# application/x-clone360 is the (future) native .c360 project format.
+MimeType=application/x-clone360;model/step;model/stl;
+# Must match the window app id / WM_CLASS the app sets, so docks group windows correctly.
+StartupWMClass=io.github.truemar14.Clone360
+StartupNotify=true

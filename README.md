@@ -79,6 +79,28 @@ Both X11 and Wayland sessions are supported. To force X11 on Wayland, run with
 
 Install Rust with rustup and run `cargo run`. No extra system packages are needed.
 
+## Packaging
+
+Desktop integration files and package recipes live in [`packaging/`](packaging); the app id is
+`io.github.truemar14.Clone360`.
+
+- `packaging/linux/`: `.desktop` entry, AppStream metainfo and the hicolor icon set (SVG plus
+  rendered PNGs; re-render with `packaging/linux/render-icons.sh`).
+- `packaging/appimage/build-appimage.sh`: builds an AppImage from a compiled binary.
+- `packaging/flatpak/`: Flatpak manifest; see its [README](packaging/flatpak/README.md).
+- [`.github/workflows/release.yml`](.github/workflows/release.yml): pushing a `v*` tag builds
+  Linux (tar.gz, AppImage), Windows (zip) and macOS (`.app` in a tar.gz) packages and
+  publishes them as a GitHub Release with SHA-256 checksums.
+
+To build an AppImage locally (the pinned appimagetool is downloaded and verified unless one is
+on `PATH`):
+
+```sh
+cargo build --release --locked
+packaging/appimage/build-appimage.sh target/release/clone-360 dist/
+./dist/Clone_360-*-x86_64.AppImage
+```
+
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md).

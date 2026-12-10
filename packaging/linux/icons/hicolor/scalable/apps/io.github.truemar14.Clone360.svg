@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Clone 360 application icon: an isometric cube (blue/orange faces) circled by an
+     orbit arc, on a rounded dark square. Original artwork, MIT OR Apache-2.0.
+     The PNG sizes and packaging/icon-256.png are rendered from this file by
+     packaging/linux/render-icons.sh. -->
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2b3445"/>
+      <stop offset="1" stop-color="#151a24"/>
+    </linearGradient>
+    <linearGradient id="top" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#f4f7fb"/>
+      <stop offset="1" stop-color="#d3dbe6"/>
+    </linearGradient>
+    <linearGradient id="left" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#3b8cf0"/>
+      <stop offset="1" stop-color="#1f62c4"/>
+    </linearGradient>
+    <linearGradient id="right" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ff9a3c"/>
+      <stop offset="1" stop-color="#e66a12"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Rounded-square tile. -->
+  <rect x="4" y="4" width="120" height="120" rx="26" ry="26" fill="url(#bg)"/>
+
+  <!-- Orbit arc behind the cube (the "360"). -->
+  <path d="M 20.5 78 A 46 17 0 0 1 107.5 78" fill="none" stroke="#8fa3bf"
+        stroke-width="3.5" stroke-linecap="round" opacity="0.55"/>
+
+  <!-- Isometric cube: top, left (blue) and right (orange) faces. -->
+  <g stroke="#0f1420" stroke-width="1.5" stroke-linejoin="round">
+    <polygon points="64,22 99,42 64,62 29,42" fill="url(#top)"/>
+    <polygon points="29,42 64,62 64,103 29,83" fill="url(#left)"/>
+    <polygon points="64,62 99,42 99,83 64,103" fill="url(#right)"/>
+  </g>
+
+  <!-- Orbit arc in front of the cube, with an arrowhead to suggest rotation. -->
+  <path d="M 107.5 78 A 46 17 0 0 1 30 92" fill="none" stroke="#e8eef7"
+        stroke-width="3.5" stroke-linecap="round"/>
+  <polygon points="22,88.5 33.5,86.5 30.5,97" fill="#e8eef7"/>
+</svg>

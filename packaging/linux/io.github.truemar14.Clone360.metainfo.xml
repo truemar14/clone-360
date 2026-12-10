@@ -1,0 +1,77 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- AppStream metadata for software centres (GNOME Software, KDE Discover, Flathub).
+     Installed as share/metainfo/io.github.truemar14.Clone360.metainfo.xml.
+     Validate with `appstreamcli validate` (pass its no-net flag offline). -->
+<component type="desktop-application">
+  <id>io.github.truemar14.Clone360</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT OR Apache-2.0</project_license>
+
+  <name>Clone 360</name>
+  <summary>Parametric 3D CAD modeling</summary>
+  <developer id="io.github.truemar14">
+    <name>The Clone 360 contributors</name>
+  </developer>
+
+  <description>
+    <p>
+      Clone 360 is a parametric solid modeler for mechanical design, written in Rust and
+      running natively on Linux, Windows and macOS. No account or internet connection is
+      required.
+    </p>
+    <p>Planned and in-progress features:</p>
+    <ul>
+      <li>Constraint-driven 2D sketches</li>
+      <li>A feature timeline: extrude, revolve, sweep, loft, fillet, chamfer, shell and booleans, all editable after the fact</li>
+      <li>Assemblies with components and joints</li>
+      <li>STEP, STL and OBJ import and export</li>
+      <li>A fast GPU viewport on Vulkan, Metal or DirectX 12</li>
+    </ul>
+    <p>The project is at an early stage; expect missing features.</p>
+  </description>
+
+  <launchable type="desktop-id">io.github.truemar14.Clone360.desktop</launchable>
+  <provides>
+    <binary>clone-360</binary>
+    <mediatype>application/x-clone360</mediatype>
+    <mediatype>model/step</mediatype>
+    <mediatype>model/stl</mediatype>
+  </provides>
+
+  <url type="homepage">https://github.com/truemar14/clone-360</url>
+  <url type="bugtracker">https://github.com/truemar14/clone-360/issues</url>
+  <url type="vcs-browser">https://github.com/truemar14/clone-360</url>
+
+  <categories>
+    <category>Graphics</category>
+    <category>Engineering</category>
+    <category>3DGraphics</category>
+  </categories>
+  <keywords>
+    <keyword>CAD</keyword>
+    <keyword>3D</keyword>
+    <keyword>parametric</keyword>
+    <keyword>modeling</keyword>
+    <keyword>sketch</keyword>
+    <keyword>STEP</keyword>
+    <keyword>STL</keyword>
+  </keywords>
+
+  <requires>
+    <display_length compare="ge">768</display_length>
+  </requires>
+  <recommends>
+    <control>pointing</control>
+    <control>keyboard</control>
+  </recommends>
+
+  <content_rating type="oars-1.1"/>
+
+  <releases>
+    <release version="0.1.0" date="2026-10-19">
+      <description>
+        <p>First packaged preview: the application window and viewport.</p>
+      </description>
+    </release>
+  </releases>
+</component>
