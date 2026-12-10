@@ -738,10 +738,10 @@ impl Ssi<'_> {
                     let d = start.point - cur.point;
                     let pa = Self::predict(self.a, cur.uv_a, &d);
                     let pb = Self::predict(self.b, cur.uv_b, &d);
-                    if let Some(end) = self.refine(pa, pb, Some((start.point, tan))) {
-                        if !self.jumped(&cur, &end) {
-                            out.push(end);
-                        }
+                    if let Some(end) = self.refine(pa, pb, Some((start.point, tan)))
+                        && !self.jumped(&cur, &end)
+                    {
+                        out.push(end);
                     }
                     return (out, false);
                 }
