@@ -1,0 +1,23 @@
+Clone 360 third-party licenses
+==============================
+
+Clone 360 is licensed under MIT OR Apache-2.0 (see LICENSE-MIT and LICENSE-APACHE).
+It includes the open-source components listed below, under the licenses that follow.
+
+Overview
+--------
+{{#each overview}}
+- {{name}} ({{count}})
+{{/each}}
+
+{{#each licenses}}
+--------------------------------------------------------------------------------
+{{name}} ({{id}})
+
+Used by:
+{{#each used_by}}  {{crate.name}} {{crate.version}}{{#if crate.repository}} ({{crate.repository}}){{/if}}
+{{/each}}
+
+{{{text}}}
+
+{{/each}}

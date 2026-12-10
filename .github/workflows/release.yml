@@ -28,8 +28,32 @@ defaults:
     shell: bash
 
 jobs:
+  # Third-party notices for every package: the binary links several hundred MIT, Apache,
+  # BSD, zlib and font-licensed components whose licenses ask for their notices to ship.
+  licenses:
+    name: third-party licenses
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - name: Install cargo-about
+        run: cargo install cargo-about --locked --features cli --version 0.9.3
+      - name: Generate THIRD-PARTY-LICENSES.txt
+        run: |
+          cargo about generate --locked --fail \
+            --config packaging/licenses/about.toml \
+            packaging/licenses/third-party.hbs -o THIRD-PARTY-LICENSES.txt
+          grep -c '^Used by:' THIRD-PARTY-LICENSES.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: third-party-licenses
+          path: THIRD-PARTY-LICENSES.txt
+          if-no-files-found: error
+
   build:
     name: build (${{ matrix.target }})
+    needs: licenses
     strategy:
       fail-fast: false
       matrix:
@@ -99,6 +123,17 @@ jobs:
       - name: Build
         run: cargo build --release --locked --package c360-app --target "$TARGET"
 
+      - uses: actions/download-artifact@v4
+        with:
+          name: third-party-licenses
+          path: ${{ runner.temp }}/licenses
+
+      - name: Collect license files
+        run: |
+          mkdir -p "$RUNNER_TEMP/doc"
+          cp LICENSE-MIT LICENSE-APACHE "$RUNNER_TEMP/licenses/THIRD-PARTY-LICENSES.txt" "$RUNNER_TEMP/doc/"
+          echo "DOC_DIR=$RUNNER_TEMP/doc" >> "$GITHUB_ENV"
+
       # --- Linux ------------------------------------------------------------------------------
       - name: Package Linux tar.gz and AppImage
         if: runner.os == 'Linux'
@@ -107,13 +142,13 @@ jobs:
           bin="target/$TARGET/release/clone-360"
           mkdir -p dist "$PKG/share/applications" "$PKG/share/metainfo" "$PKG/share/mime/packages"
           install -m755 "$bin" "$PKG/"
-          cp README.md "$PKG/"
+          cp README.md "$DOC_DIR"/* "$PKG/"
           cp "packaging/linux/$APP_ID.desktop" "$PKG/share/applications/"
           cp "packaging/linux/$APP_ID.metainfo.xml" "$PKG/share/metainfo/"
           cp "packaging/linux/$APP_ID.mime.xml" "$PKG/share/mime/packages/$APP_ID.xml"
           cp -r packaging/linux/icons "$PKG/share/"
           tar -czf "dist/$PKG.tar.gz" "$PKG"
-          VERSION="$VERSION" UPDATE_INFO="gh-releases-zsync|${GITHUB_REPOSITORY/\//|}|latest|Clone_360-*-x86_64.AppImage.zsync" \
+          VERSION="$VERSION" THIRD_PARTY="$DOC_DIR/THIRD-PARTY-LICENSES.txt" UPDATE_INFO="gh-releases-zsync|${GITHUB_REPOSITORY/\//|}|latest|Clone_360-*-x86_64.AppImage.zsync" \
             packaging/appimage/build-appimage.sh "$bin" dist
 
       # --- Windows ----------------------------------------------------------------------------
@@ -124,6 +159,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path dist, $env:PKG | Out-Null
           Copy-Item "target/$env:TARGET/release/clone-360.exe" $env:PKG
           Copy-Item README.md $env:PKG
+          Copy-Item "$env:DOC_DIR/*" $env:PKG
           Compress-Archive -Path $env:PKG -DestinationPath "dist/$env:PKG.zip"
 
       # --- macOS ------------------------------------------------------------------------------
@@ -133,7 +169,8 @@ jobs:
           app="$PKG/Clone 360.app"
           mkdir -p dist "$app/Contents/MacOS" "$app/Contents/Resources"
           install -m755 "target/$TARGET/release/clone-360" "$app/Contents/MacOS/clone-360"
-          cp README.md "$PKG/"
+          cp README.md "$DOC_DIR"/* "$PKG/"
+          cp "$DOC_DIR"/* "$app/Contents/Resources/"
 
           # Icon: build an .icns from the rendered PNGs. Optional; the bundle works without it.
           icons=packaging/linux/icons/hicolor

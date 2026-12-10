@@ -20,6 +20,8 @@
 #                     (x86_64 hosts only)
 #   APPIMAGE_RUNTIME  path to a type2 runtime file, passed as --runtime-file so appimagetool
 #                     does not download one
+#   THIRD_PARTY       path to THIRD-PARTY-LICENSES.txt (from cargo-about, see
+#                     packaging/licenses/); bundled with LICENSE-MIT and LICENSE-APACHE
 #   UPDATE_INFO       AppImage update information, e.g.
 #                     "gh-releases-zsync|truemar14|clone-360|latest|Clone_360-*-x86_64.AppImage.zsync"
 set -euo pipefail
@@ -86,6 +88,9 @@ install -Dm644 "$linux_dir/$app_id.desktop" "$appdir/usr/share/applications/$app
 install -Dm644 "$linux_dir/$app_id.metainfo.xml" "$appdir/usr/share/metainfo/$app_id.metainfo.xml"
 install -Dm644 "$linux_dir/$app_id.mime.xml" "$appdir/usr/share/mime/packages/$app_id.xml"
 cp -r "$linux_dir/icons" "$appdir/usr/share/"
+doc="$appdir/usr/share/doc/$bin_name"
+install -Dm644 -t "$doc" "$repo_root/LICENSE-MIT" "$repo_root/LICENSE-APACHE"
+[[ -n "${THIRD_PARTY:-}" ]] && install -Dm644 "$THIRD_PARTY" "$doc/THIRD-PARTY-LICENSES.txt"
 
 # appimagetool wants the desktop file and icon at the AppDir root too.
 ln -s "usr/share/applications/$app_id.desktop" "$appdir/$app_id.desktop"

@@ -28,7 +28,8 @@
 //! # Not here yet
 //!
 //! Conversion between the neutral exchange types and the `topology`/`model` types arrives
-//! with those crates' first real bodies.
+//! with those crates' first real bodies. Sketches already convert to and from
+//! [`Drawing2d`] (DXF insert and export) in [`sketch`].
 
 pub mod brep;
 pub mod drawing;
@@ -36,6 +37,7 @@ pub mod dxf;
 pub mod mesh;
 pub mod native;
 pub mod obj;
+pub mod sketch;
 pub mod step;
 pub mod stl;
 pub mod threemf;

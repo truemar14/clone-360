@@ -12,7 +12,10 @@ publish.workspace = true
 # Exchange formats work on io's own neutral types (`Mesh`, `BrepExchange`, `Drawing2d`);
 # the native `.c360` format (src/native) stores `c360-model` documents.
 c360-core-math.workspace = true
+c360-geometry.workspace = true
 c360-model.workspace = true
+# Sketch insert/export (DXF); io is above sketch in the layering.
+c360-sketch.workspace = true
 postcard.workspace = true
 serde.workspace = true
 serde_json.workspace = true
