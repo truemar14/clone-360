@@ -3,7 +3,7 @@
 use egui::{Color32, RichText, Stroke};
 
 use super::{Behavior, Command, CommandContext, CommandError, CommandSpec, InputKind, InputSpec};
-use crate::design::{DesignView, Feature, FeatureKind};
+use crate::design::DesignView;
 use crate::icons;
 use crate::selection::{EntityRef, PickMode};
 use crate::theme::Palette;
@@ -47,54 +47,6 @@ impl Field {
             InputKind::Text { default } => FieldValue::Text(default.to_owned()),
         };
         Self { spec, value }
-    }
-
-    /// The text stored on the feature for "Edit Feature".
-    fn stored_text(&self, design: &DesignView) -> String {
-        match (&self.value, self.spec.kind) {
-            (
-                FieldValue::Selection {
-                    picked,
-                    keep_existing,
-                },
-                _,
-            ) => {
-                if picked.is_empty() {
-                    keep_existing.clone().unwrap_or_default()
-                } else {
-                    picked
-                        .iter()
-                        .map(|e| design.entity_name(*e))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                }
-            }
-            (FieldValue::Value { text }, _) | (FieldValue::Text(text), _) => text.clone(),
-            (FieldValue::Choice(i), InputKind::Choice { options, .. }) => {
-                options.get(*i).copied().unwrap_or_default().to_owned()
-            }
-            (FieldValue::Choice(i), _) => i.to_string(),
-            (FieldValue::Toggle(b), _) => if *b { "Yes" } else { "No" }.to_owned(),
-        }
-    }
-
-    /// Restore from a stored text (the inverse of [`Self::stored_text`]).
-    fn restore(&mut self, text: &str) {
-        match (&mut self.value, self.spec.kind) {
-            (FieldValue::Selection { keep_existing, .. }, _) => {
-                *keep_existing = Some(text.to_owned()).filter(|t| !t.is_empty());
-            }
-            (FieldValue::Value { text: t }, _) | (FieldValue::Text(t), _) => {
-                *t = text.to_owned();
-            }
-            (FieldValue::Choice(i), InputKind::Choice { options, .. }) => {
-                if let Some(found) = options.iter().position(|o| *o == text) {
-                    *i = found;
-                }
-            }
-            (FieldValue::Choice(_), _) => {}
-            (FieldValue::Toggle(b), _) => *b = text == "Yes",
-        }
     }
 
     fn evaluate(&self, design: &DesignView) -> Option<Result<f64, ExprError>> {
@@ -142,8 +94,6 @@ pub struct DialogCommand {
     fields: Vec<Field>,
     /// Index of the selection field receiving picks.
     active: Option<usize>,
-    /// Feature being edited, if this is "Edit Feature".
-    editing: Option<u64>,
 }
 
 impl DialogCommand {
@@ -157,25 +107,7 @@ impl DialogCommand {
             spec,
             fields: inputs.iter().copied().map(Field::new).collect(),
             active: None,
-            editing: None,
         }
-    }
-
-    /// Re-open `feature` for editing with its stored inputs.
-    pub fn edit(spec: &'static CommandSpec, feature: &Feature) -> Self {
-        let mut command = Self::new(spec);
-        for field in &mut command.fields {
-            if let Some((_, text)) = feature.inputs.iter().find(|(l, _)| l == field.spec.label) {
-                field.restore(text);
-            }
-        }
-        command.editing = Some(feature.id);
-        command
-    }
-
-    /// Feature id being edited, if any.
-    pub fn editing(&self) -> Option<u64> {
-        self.editing
     }
 
     fn selection_bounds(
@@ -353,20 +285,6 @@ impl DialogCommand {
             self.activate(activate, cx, false);
         }
     }
-
-    fn feature_kind(&self) -> Option<FeatureKind> {
-        match self.spec.behavior {
-            Behavior::Dialog { feature, .. } => feature,
-            _ => None,
-        }
-    }
-
-    fn stored_inputs(&self, design: &DesignView) -> Vec<(String, String)> {
-        self.fields
-            .iter()
-            .map(|f| (f.spec.label.to_owned(), f.stored_text(design)))
-            .collect()
-    }
 }
 
 /// `10`, `10 mm`: no need to echo the evaluated value next to the field.
@@ -443,29 +361,13 @@ impl Command for DialogCommand {
     fn commit(&mut self, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
         self.sync_active(cx);
         self.validate(cx.design)?;
-        let inputs = self.stored_inputs(cx.design);
-        let design = &mut *cx.design;
-        if let Some(id) = self.editing {
-            design.edit_feature(id, inputs);
-            *cx.message = Some(format!("Edited {}", self.spec.name));
-        } else if let Some(kind) = self.feature_kind() {
-            let id = design.add_feature(kind, self.spec.id, inputs);
-            let feature = design.timeline.iter().find(|f| f.id == id);
-            let name = feature.map(|f| f.name.clone()).unwrap_or_default();
-            if kind == FeatureKind::Sketch {
-                design.active_sketch = feature.and_then(|f| f.node);
-            }
-            *cx.message = Some(format!("Created {name}"));
-        } else if let Behavior::Sketch { .. } = self.spec.behavior {
-            let sketch = design
-                .active_sketch
-                .and_then(|id| design.root.find(id))
-                .map(|n| n.name.clone())
-                .unwrap_or_default();
-            *cx.message = Some(format!("{} added to {sketch}", self.spec.name));
-        } else {
-            *cx.message = Some(format!("{} done", self.spec.name));
-        }
+        // This generic dialog has no modeling behind it: it used to edit sample data,
+        // which the real document replaced. Commands that build features (sketch,
+        // extrude, revolve first) get their own command types as they are wired up.
+        *cx.message = Some(format!(
+            "{} is not available yet; nothing was changed",
+            self.spec.name
+        ));
         cx.selection.set_command_filter(None);
         cx.selection.clear();
         Ok(())
@@ -482,17 +384,30 @@ mod tests {
     use super::*;
     use crate::command::registry;
     use crate::selection::{EntityKind, Selection};
+    use c360_model::Document;
 
     struct Harness {
         design: DesignView,
+        document: Document,
         selection: Selection,
         message: Option<String>,
     }
 
     impl Harness {
         fn new() -> Self {
+            let mut document = Document::new();
+            document
+                .add_user_parameter("width", "40 mm", c360_model::Unit::Millimeter, "")
+                .unwrap();
+            let regen = c360_model::Regeneration::default();
             Self {
-                design: DesignView::sample(),
+                design: DesignView::project(
+                    &document,
+                    &regen,
+                    "Test",
+                    &crate::design::NodeStates::default(),
+                ),
+                document,
                 selection: Selection::default(),
                 message: None,
             }
@@ -500,64 +415,26 @@ mod tests {
 
         fn cx(&mut self) -> CommandContext<'_> {
             CommandContext {
-                design: &mut self.design,
+                design: &self.design,
+                document: &mut self.document,
                 selection: &mut self.selection,
                 message: &mut self.message,
             }
         }
     }
 
-    fn sketch_ref(h: &Harness) -> EntityRef {
-        let node = h.design.timeline[0].node.unwrap();
-        EntityRef::new(EntityKind::Sketch, node)
-    }
-
-    #[test]
-    fn extrude_requires_a_profile_then_adds_a_feature() {
-        let mut h = Harness::new();
-        let spec = registry::find("extrude").unwrap();
-        let mut cmd = DialogCommand::new(spec);
-        cmd.begin(&mut h.cx());
-        assert!(cmd.hint().contains("select profile"));
-        assert!(matches!(
-            cmd.validate(&h.design),
-            Err(CommandError::NeedsSelection { .. })
-        ));
-        // A body is not a valid profile.
-        let body = h.design.timeline[1].node.unwrap();
-        assert!(
-            !h.selection
-                .pick(EntityRef::new(EntityKind::Body, body), PickMode::Add)
-        );
-        let sketch = sketch_ref(&h);
-        assert!(h.selection.pick(sketch, PickMode::Add));
-        let before = h.design.timeline.len();
-        cmd.commit(&mut h.cx()).unwrap();
-        assert_eq!(h.design.timeline.len(), before + 1);
-        let feature = h.design.timeline.last().unwrap();
-        assert_eq!(feature.name, "Extrude3");
-        assert!(
-            feature
-                .inputs
-                .contains(&("Profile".into(), "Sketch1".into()))
-        );
-        assert!(
-            feature
-                .inputs
-                .contains(&("Distance".into(), "10 mm".into()))
-        );
-        assert_eq!(h.selection.filter(), crate::selection::SelectionFilter::ALL);
-        assert_eq!(h.message.as_deref(), Some("Created Extrude3"));
-    }
+    const XY_PLANE: u64 = 15;
 
     #[test]
     fn preselection_is_kept() {
         let mut h = Harness::new();
-        let sketch = sketch_ref(&h);
-        h.selection.pick(sketch, PickMode::Replace);
-        let mut cmd = DialogCommand::new(registry::find("extrude").unwrap());
+        h.selection.pick(
+            EntityRef::new(EntityKind::SketchProfile, 7),
+            PickMode::Replace,
+        );
+        let mut cmd = DialogCommand::new(registry::find("press_pull").unwrap());
         cmd.begin(&mut h.cx());
-        assert!(cmd.validate(&h.design).is_ok());
+        assert!(cmd.hint().contains("select"));
     }
 
     #[test]
@@ -565,8 +442,10 @@ mod tests {
         let mut h = Harness::new();
         let mut cmd = DialogCommand::new(registry::find("offset_plane").unwrap());
         cmd.begin(&mut h.cx());
-        h.selection
-            .pick(EntityRef::new(EntityKind::Construction, 15), PickMode::Add);
+        h.selection.pick(
+            EntityRef::new(EntityKind::Construction, XY_PLANE),
+            PickMode::Add,
+        );
         if let FieldValue::Value { text } = &mut cmd.fields[1].value {
             *text = "nope * 2".into();
         }
@@ -582,7 +461,8 @@ mod tests {
             *text = "width / 4".into();
         }
         cmd.commit(&mut h.cx()).unwrap();
-        assert_eq!(h.design.timeline.last().unwrap().name, "Plane2");
+        assert!(h.message.as_deref().unwrap().contains("not available yet"));
+        assert_eq!(h.selection.filter(), crate::selection::SelectionFilter::ALL);
     }
 
     #[test]
@@ -591,9 +471,8 @@ mod tests {
         let mut cmd = DialogCommand::new(registry::find("split_body").unwrap());
         cmd.begin(&mut h.cx());
         assert_eq!(cmd.active, Some(0));
-        let body = h.design.timeline[1].node.unwrap();
         h.selection
-            .pick(EntityRef::new(EntityKind::Body, body), PickMode::Add);
+            .pick(EntityRef::new(EntityKind::Body, 1 << 41), PickMode::Add);
         cmd.sync_active(&mut h.cx());
         assert_eq!(cmd.active, Some(1), "full single-pick field hands over");
         assert!(
@@ -603,60 +482,14 @@ mod tests {
     }
 
     #[test]
-    fn edit_feature_round_trips_inputs() {
-        let mut h = Harness::new();
-        let feature = h.design.timeline[1].clone();
-        let spec = registry::find(feature.command).unwrap();
-        let mut cmd = DialogCommand::edit(spec, &feature);
-        cmd.begin(&mut h.cx());
-        assert_eq!(cmd.editing(), Some(feature.id));
-        // The sample's Extrude1 has no stored profile; editing still validates once the
-        // user picks one.
-        let sketch = sketch_ref(&h);
-        h.selection.pick(sketch, PickMode::Add);
-        if let FieldValue::Value { text } = &mut cmd.fields[4].value {
-            *text = "thickness * 2".into();
-        }
-        let before = h.design.timeline.len();
-        cmd.commit(&mut h.cx()).unwrap();
-        assert_eq!(
-            h.design.timeline.len(),
-            before,
-            "edit does not add a feature"
-        );
-        let edited = h
-            .design
-            .timeline
-            .iter()
-            .find(|f| f.id == feature.id)
-            .unwrap();
-        assert!(
-            edited
-                .inputs
-                .contains(&("Distance".into(), "thickness * 2".into()))
-        );
-    }
-
-    #[test]
     fn sketch_tools_need_an_active_sketch() {
         let mut h = Harness::new();
-        let mut line = DialogCommand::new(registry::find("line").unwrap());
+        let mut line = DialogCommand::new(registry::find("polygon").unwrap());
         line.begin(&mut h.cx());
         assert!(matches!(
             line.validate(&h.design),
             Err(CommandError::Unavailable(_))
         ));
-
-        let mut sketch = DialogCommand::new(registry::find("create_sketch").unwrap());
-        sketch.begin(&mut h.cx());
-        h.selection
-            .pick(EntityRef::new(EntityKind::Construction, 15), PickMode::Add);
-        sketch.commit(&mut h.cx()).unwrap();
-        assert!(h.design.active_sketch.is_some());
-        let mut line = DialogCommand::new(registry::find("line").unwrap());
-        line.begin(&mut h.cx());
-        line.commit(&mut h.cx()).unwrap();
-        assert_eq!(h.message.as_deref(), Some("Line added to Sketch4"));
     }
 
     #[test]

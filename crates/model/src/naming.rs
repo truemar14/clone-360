@@ -296,9 +296,9 @@ impl fmt::Display for EntityKey {
 pub enum OriginPlane {
     /// The XY plane (normal +Z).
     XY,
-    /// The XZ plane (normal −Y, as in Fusion 360's "front" plane).
+    /// The XZ plane: the ground in the Y-up view (normal +Y, sketch y along −Z).
     XZ,
-    /// The YZ plane (normal +X).
+    /// The YZ plane (normal +X, sketch x along −Z).
     YZ,
 }
 

@@ -129,13 +129,26 @@ fn parameters(shell: &mut Shell, ctx: &egui::Context, viewport: egui::Rect) {
                     }
                 });
         });
-    apply_param_edits(shell, edits);
+    apply_param_edits(shell, ctx, edits);
     if let Some((name, expression)) = add {
-        shell.dialogs.new_error = validate_new_parameter(&shell.design, &name, &expression).err();
+        let checked = validate_new_parameter(&shell.design, &name, &expression);
+        shell.dialogs.new_error = match checked {
+            Ok(dimension) => {
+                let unit = match dimension {
+                    Dimension::Length => crate::design::model_unit(shell.design.units),
+                    Dimension::Angle => c360_model::Unit::Degree,
+                    Dimension::Scalar => c360_model::Unit::Unitless,
+                };
+                shell
+                    .document
+                    .add_user_parameter(&name, &expression, unit, "")
+                    .err()
+                    .map(|e| e.to_string())
+            }
+            Err(e) => Some(e),
+        };
+        shell.sync();
         if shell.dialogs.new_error.is_none() {
-            shell.edit("Add Parameter", |d| {
-                d.add_user_parameter(&name, &expression, "")
-            });
             shell.dialogs.new_name.clear();
             shell.dialogs.new_expression.clear();
         }
@@ -147,32 +160,38 @@ fn parameters(shell: &mut Shell, ctx: &egui::Context, viewport: egui::Rect) {
     }
 }
 
-fn apply_param_edits(shell: &mut Shell, edits: ParamEdits) {
+fn apply_param_edits(shell: &mut Shell, ctx: &egui::Context, edits: ParamEdits) {
+    let find = |shell: &Shell, name: &str| {
+        shell
+            .design
+            .parameters
+            .iter()
+            .find(|p| p.name == name)
+            .map(|p| (p.id, p.favorite))
+    };
     for (name, expression) in edits.expressions {
-        shell.edit("Change Parameter", |d| {
-            if let Some(p) = d.parameters.iter_mut().find(|p| p.name == name) {
-                p.expression = expression;
-            }
-            d.recompute_parameters();
-        });
+        if let Some((id, _)) = find(shell, &name) {
+            shell.edit_document(ctx, |d| d.set_parameter_expression(id, &expression));
+        }
     }
-    if let Some(name) = edits.favorite {
-        shell.edit("Favorite Parameter", |d| {
-            if let Some(p) = d.parameters.iter_mut().find(|p| p.name == name) {
-                p.favorite = !p.favorite;
-            }
-        });
+    if let Some(name) = edits.favorite
+        && let Some((id, favorite)) = find(shell, &name)
+    {
+        shell.edit_document(ctx, |d| d.set_parameter_favorite(id, !favorite));
     }
-    if let Some(name) = edits.delete {
-        shell.edit("Delete Parameter", |d| {
-            d.parameters.retain(|p| p.name != name);
-            d.recompute_parameters();
-        });
+    if let Some(name) = edits.delete
+        && let Some((id, _)) = find(shell, &name)
+    {
+        shell.edit_document(ctx, |d| d.delete_parameter(id));
     }
 }
 
-/// Check a new user parameter's name and expression.
-fn validate_new_parameter(design: &DesignView, name: &str, expression: &str) -> Result<(), String> {
+/// Check a new user parameter's name and expression; returns the quantity it measures.
+fn validate_new_parameter(
+    design: &DesignView,
+    name: &str,
+    expression: &str,
+) -> Result<Dimension, String> {
     let mut chars = name.chars();
     let valid_start = chars.next().is_some_and(|c| c.is_alphabetic() || c == '_');
     if !valid_start || !chars.all(|c| c.is_alphanumeric() || c == '_') {
@@ -182,9 +201,16 @@ fn validate_new_parameter(design: &DesignView, name: &str, expression: &str) -> 
         return Err(format!("A parameter named {name} already exists"));
     }
     let lookup = |n: &str| design.parameter_value(n);
-    units::evaluate(expression, Dimension::Length, design.units, &lookup)
-        .map(|_| ())
-        .map_err(|e| e.to_string())
+    let mut first_error = None;
+    for dimension in [Dimension::Length, Dimension::Angle, Dimension::Scalar] {
+        match units::evaluate(expression, dimension, design.units, &lookup) {
+            Ok(_) => return Ok(dimension),
+            Err(e) => {
+                first_error.get_or_insert(e.to_string());
+            }
+        }
+    }
+    Err(first_error.unwrap_or_default())
 }
 
 fn add_row(
@@ -245,7 +271,11 @@ fn table(
                     edits.favorite = Some(p.name.clone());
                 }
                 ui.label(&p.name);
-                ui.label(design.units.symbol());
+                ui.label(match p.dimension {
+                    Dimension::Length => design.units.symbol(),
+                    Dimension::Angle => "deg",
+                    Dimension::Scalar => "",
+                });
                 // Typing goes to a buffer and is applied when the field loses focus, so
                 // each keystroke is not its own undo step.
                 let key = (id.to_owned(), p.name.clone());
@@ -485,10 +515,36 @@ fn shortcut_section(spec: &crate::command::CommandSpec) -> &'static str {
 mod tests {
     use super::*;
 
+    /// A shell whose document has the user parameters `width` and `thickness`.
+    fn param_shell() -> Shell {
+        let mut doc = c360_model::Document::new();
+        let mm = c360_model::Unit::Millimeter;
+        doc.add_user_parameter("width", "40 mm", mm, "").unwrap();
+        doc.add_user_parameter("thickness", "4 mm", mm, "").unwrap();
+        Shell::new(doc, "Params")
+    }
+
+    fn id(shell: &Shell, name: &str) -> c360_model::ParamId {
+        shell
+            .design
+            .parameters
+            .iter()
+            .find(|p| p.name == name)
+            .unwrap()
+            .id
+    }
+
     #[test]
     fn new_parameter_validation() {
-        let d = DesignView::sample();
-        assert!(validate_new_parameter(&d, "depth", "width / 4").is_ok());
+        let d = param_shell().design;
+        assert_eq!(
+            validate_new_parameter(&d, "depth", "width / 4"),
+            Ok(Dimension::Length)
+        );
+        assert_eq!(
+            validate_new_parameter(&d, "tilt", "30 deg"),
+            Ok(Dimension::Angle)
+        );
         assert!(validate_new_parameter(&d, "2depth", "1").is_err());
         assert!(validate_new_parameter(&d, "de pth", "1").is_err());
         assert!(
@@ -547,45 +603,43 @@ mod tests {
     #[test]
     fn typing_in_a_favorite_edits_once() {
         let ctx = egui::Context::default();
-        let mut shell = Shell::default();
-        shell.edit("Favorite", |d| {
-            d.parameters
-                .iter_mut()
-                .find(|p| p.name == "thickness")
-                .unwrap()
-                .favorite = true;
-        });
+        let mut shell = param_shell();
+        let thickness = id(&shell, "thickness");
+        shell.edit_document(&ctx, |d| d.set_parameter_favorite(thickness, true));
         for table in ["favorites", "user"] {
             focus_field(&mut shell, &ctx, table, "thickness");
             frame(
                 &mut shell,
                 &ctx,
-                vec![key(egui::Key::End), egui::Event::Text("0".into())],
+                vec![key(egui::Key::Home), egui::Event::Text("1".into())],
             );
             frame(&mut shell, &ctx, vec![key(egui::Key::Enter)]);
             frame(&mut shell, &ctx, vec![]);
         }
-        assert_eq!(expression(&shell, "thickness"), "4 mm00");
+        assert_eq!(expression(&shell, "thickness"), "114 mm");
     }
 
     #[test]
     fn escape_discards_the_edit() {
         let ctx = egui::Context::default();
-        let mut shell = Shell::default();
-        let undo = shell.history.undo_label().map(str::to_owned);
+        let mut shell = param_shell();
+        let undo = shell.document.history().undo_label().map(str::to_owned);
         focus_field(&mut shell, &ctx, "user", "width");
         frame(&mut shell, &ctx, vec![egui::Event::Text("5".into())]);
         frame(&mut shell, &ctx, vec![key(egui::Key::Escape)]);
         frame(&mut shell, &ctx, vec![]);
         assert_eq!(expression(&shell, "width"), "40 mm");
-        assert_eq!(shell.history.undo_label().map(str::to_owned), undo);
+        assert_eq!(
+            shell.document.history().undo_label().map(str::to_owned),
+            undo
+        );
     }
 
     #[test]
     fn escape_in_a_field_keeps_the_running_command() {
         let ctx = egui::Context::default();
-        let mut shell = Shell::default();
-        shell.run_id(&ctx, "extrude");
+        let mut shell = param_shell();
+        shell.run_id(&ctx, "fillet");
         focus_field(&mut shell, &ctx, "user", "width");
         frame(&mut shell, &ctx, vec![key(egui::Key::Escape)]);
         assert!(shell.active_command().is_some());
@@ -596,32 +650,30 @@ mod tests {
     #[test]
     fn undo_while_a_field_is_focused_is_not_reverted() {
         let ctx = egui::Context::default();
-        let mut shell = Shell::default();
-        shell.edit("Change Parameter", |d| {
-            d.parameters
-                .iter_mut()
-                .find(|p| p.name == "width")
-                .unwrap()
-                .expression = "50 mm".into();
-        });
+        let mut shell = param_shell();
+        let width = id(&shell, "width");
+        shell.edit_document(&ctx, |d| d.set_parameter_expression(width, "50 mm"));
         focus_field(&mut shell, &ctx, "user", "width");
         shell.run_action(&ctx, crate::command::Action::Undo);
         ctx.memory_mut(|m| m.surrender_focus(expr_field_id("user", "width")));
         frame(&mut shell, &ctx, vec![]);
         frame(&mut shell, &ctx, vec![]);
         assert_eq!(expression(&shell, "width"), "40 mm");
-        assert!(shell.history.redo_label().is_some(), "redo survives");
+        assert!(
+            shell.document.history().redo_label().is_some(),
+            "redo survives"
+        );
     }
 
     #[test]
     fn favorites_are_undoable() {
         let ctx = egui::Context::default();
-        let mut shell = Shell::default();
+        let mut shell = param_shell();
         let edits = ParamEdits {
             favorite: Some("width".into()),
             ..Default::default()
         };
-        apply_param_edits(&mut shell, edits);
+        apply_param_edits(&mut shell, &ctx, edits);
         assert!(shell.design.parameters[0].favorite);
         shell.run_action(&ctx, crate::command::Action::Undo);
         assert!(!shell.design.parameters[0].favorite);

@@ -35,7 +35,7 @@ fn extrude(doc: &mut Document, sketch: FeatureId, distance: &str) -> FeatureId {
             name: String::new(),
             component: doc.root_component(),
             kind: FeatureKind::Extrude(ExtrudeFeature {
-                profiles: vec![ProfileRef { sketch, curves }],
+                profiles: vec![ProfileRef::new(sketch, curves, None)],
                 start: ExtrudeStart::Profile,
                 extent: ExtrudeExtent::Distance { distance },
                 flip: false,
@@ -116,6 +116,7 @@ fn wrong_dimension_and_forward_references_are_rejected() {
                 profiles: vec![ProfileRef {
                     sketch: s,
                     curves: vec![],
+                    seed: None,
                 }],
                 start: ExtrudeStart::Profile,
                 extent: ExtrudeExtent::Distance { distance: angle },
@@ -140,6 +141,7 @@ fn wrong_dimension_and_forward_references_are_rejected() {
                     profiles: vec![ProfileRef {
                         sketch: s,
                         curves: vec![],
+                        seed: None,
                     }],
                     start: ExtrudeStart::Profile,
                     extent: ExtrudeExtent::Distance { distance },

@@ -47,12 +47,12 @@ fn left(shell: &mut Shell, ui: &mut egui::Ui, palette: &Palette) {
     if icon_button(ui, icons::FLOPPY_DISK, 15.0, palette.text, "Save (Ctrl+S)").clicked() {
         shell.run_action(&ctx, Action::Save);
     }
-    let undo_tip = match shell.history.undo_label() {
+    let undo_tip = match shell.document.history().undo_label() {
         Some(label) => format!("Undo {label} (Ctrl+Z)"),
         None => "Undo (Ctrl+Z)".to_owned(),
     };
-    let can_undo = shell.history.undo_label().is_some();
-    let can_redo = shell.history.redo_label().is_some();
+    let can_undo = shell.document.history().undo_label().is_some();
+    let can_redo = shell.document.history().redo_label().is_some();
     if ui
         .add_enabled_ui(can_undo, |ui| {
             icon_button(

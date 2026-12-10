@@ -1,10 +1,9 @@
-//! Sketch data as the document stores it, and the bridge to a sketch solver.
+//! Sketch data as the document stores it.
 //!
 //! The document owns the sketch's entities, constraints and driving dimensions so it can
-//! save, undo and reference them. Solving is delegated to a [`SketchSolver`]; until
-//! `c360-sketch` provides one, [`PassthroughSolver`] uses the stored positions as-is.
-//! After solving, [`find_profiles`] turns closed loops of curves into the regions that
-//! extrude and revolve consume.
+//! save, undo and reference them. Regeneration ([`crate::regen`]) converts them to a
+//! `c360_sketch::Sketch`, solves it and finds its regions. [`PassthroughSolver`] and
+//! [`find_profiles`] are a constraint-free fallback kept for tests.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -41,6 +40,26 @@ pub enum SketchCurve {
         /// Radius in mm.
         radius: f64,
     },
+    /// A clamped uniform B-spline through its control points (first and last are its
+    /// ends).
+    Spline {
+        /// Control point entities, at least two.
+        control_points: Vec<SketchEntityId>,
+        /// Polynomial degree (clamped to the control point count minus one).
+        degree: u32,
+    },
+}
+
+impl SketchCurve {
+    /// The point entities that define this curve.
+    pub fn points(&self) -> Vec<SketchEntityId> {
+        match self {
+            SketchCurve::Line { start, end } => vec![*start, *end],
+            SketchCurve::Arc { center, start, end } => vec![*center, *start, *end],
+            SketchCurve::Circle { center, .. } => vec![*center],
+            SketchCurve::Spline { control_points, .. } => control_points.clone(),
+        }
+    }
 }
 
 /// A sketch entity: a point or a curve.
@@ -72,6 +91,14 @@ pub enum SketchConstraint {
     Horizontal(SketchEntityId),
     /// A line is vertical.
     Vertical(SketchEntityId),
+    /// Two points lie on one horizontal line.
+    HorizontalPoints(SketchEntityId, SketchEntityId),
+    /// Two points lie on one vertical line.
+    VerticalPoints(SketchEntityId, SketchEntityId),
+    /// Two lines lie on the same infinite line.
+    Collinear(SketchEntityId, SketchEntityId),
+    /// Curvature continuity where two curves meet.
+    Curvature(SketchEntityId, SketchEntityId),
     /// Two lines are parallel.
     Parallel(SketchEntityId, SketchEntityId),
     /// Two lines are perpendicular.
@@ -278,6 +305,30 @@ pub struct ProfileRef {
     pub sketch: FeatureId,
     /// Bounding curves, sorted.
     pub curves: Vec<SketchEntityId>,
+    /// A point inside the region when it was picked, in whole micrometres of sketch
+    /// coordinates. Tells apart regions bounded by the same curves (the lens and the two
+    /// crescents of two overlapping circles); `None` takes the first match.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<[i64; 2]>,
+}
+
+impl ProfileRef {
+    /// A reference to the region of `sketch` bounded by `curves`, picked at `seed` (mm).
+    pub fn new(sketch: FeatureId, mut curves: Vec<SketchEntityId>, seed: Option<Point2>) -> Self {
+        curves.sort();
+        curves.dedup();
+        Self {
+            sketch,
+            curves,
+            seed: seed.map(|p| [(p.x * 1000.0).round() as i64, (p.y * 1000.0).round() as i64]),
+        }
+    }
+
+    /// The seed point in mm, if any.
+    pub fn seed_point(&self) -> Option<Point2> {
+        self.seed
+            .map(|[x, y]| Point2::new(x as f64 / 1000.0, y as f64 / 1000.0))
+    }
 }
 
 /// One closed loop of curves in traversal order.
@@ -353,6 +404,13 @@ fn polygon(
                         Point2::new(c.x + r * a.cos(), c.y + r * a.sin())
                     })
                     .collect()
+            }
+            // The control polygon is close enough for area and containment estimates.
+            SketchCurve::Spline { control_points, .. } => {
+                match control_points.iter().map(pt).collect::<Option<Vec<_>>>() {
+                    Some(points) => points,
+                    None => continue,
+                }
             }
         };
         if !forward {
@@ -432,6 +490,11 @@ pub fn find_profiles(sketch: &SketchData, solved: &SolvedSketch) -> Vec<Profile>
             }
             SketchCurve::Line { start, end } | SketchCurve::Arc { start, end, .. } => {
                 open.insert(id, (canonical(*start), canonical(*end)));
+            }
+            SketchCurve::Spline { control_points, .. } => {
+                if let (Some(s), Some(e)) = (control_points.first(), control_points.last()) {
+                    open.insert(id, (canonical(*s), canonical(*e)));
+                }
             }
         }
     }

@@ -851,6 +851,7 @@ mod tests {
                 profiles: vec![ProfileRef {
                     sketch: FeatureId(10),
                     curves: vec![SketchEntityId(1)],
+                    seed: None,
                 }],
                 start: ExtrudeStart::FromObject {
                     plane: PlaneRef::Face(TopoRef {

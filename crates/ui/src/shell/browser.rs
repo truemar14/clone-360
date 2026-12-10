@@ -268,6 +268,21 @@ fn row(
     }
 }
 
+/// Rename the model object behind a browser row.
+fn rename(shell: &mut Shell, ctx: &egui::Context, id: NodeId, name: &str) {
+    if name.is_empty() || shell.design.root.find(id).is_some_and(|n| n.name == name) {
+        return;
+    }
+    if id == crate::design::node::ROOT {
+        shell.document_name = name.to_owned();
+        shell.refresh_view();
+    } else if let Some(feature) = crate::design::node_feature(id) {
+        shell.edit_document(ctx, |d| d.rename_feature(feature, name));
+    } else if let Some(body) = crate::design::node_body(id) {
+        shell.edit_document(ctx, |d| d.rename_body(body, Some(name)));
+    }
+}
+
 /// Whether the feature that produced this node is after the rollback marker.
 fn is_rolled_back(design: &DesignView, node: NodeId) -> bool {
     design
@@ -284,9 +299,10 @@ fn apply(shell: &mut Shell, ctx: &egui::Context, actions: Vec<RowAction>) {
             RowAction::ToggleExpanded(id) => {
                 if let Some(node) = shell.design.root.find_mut(id) {
                     node.expanded = !node.expanded;
+                    shell.node_states.expanded.insert(id, node.expanded);
                 }
             }
-            RowAction::ToggleVisible(id) => shell.design.toggle_visibility(id),
+            RowAction::ToggleVisible(id) => shell.toggle_visibility(id),
             RowAction::Pick(id, mode) => {
                 if let Some(entity) = shell.design.root.find(id).and_then(BrowserNode::entity)
                     && !shell.selection.pick(entity, mode)
@@ -310,9 +326,7 @@ fn apply(shell: &mut Shell, ctx: &egui::Context, actions: Vec<RowAction>) {
             }
             RowAction::CommitRename(id, name) => {
                 shell.browser.renaming = None;
-                shell.edit("Rename", |d| {
-                    d.rename_node(id, &name);
-                });
+                rename(shell, ctx, id, name.trim());
             }
             RowAction::CancelRename => shell.browser.renaming = None,
         }

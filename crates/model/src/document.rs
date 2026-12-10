@@ -178,6 +178,8 @@ impl DocumentData {
 pub struct Document {
     pub(crate) data: DocumentData,
     pub(crate) history: UndoStack,
+    /// Bumped on every change to `data`, so views know when to regenerate.
+    revision: u64,
 }
 
 impl Default for Document {
@@ -200,7 +202,14 @@ impl Document {
         Self {
             data,
             history: UndoStack::default(),
+            revision: 0,
         }
+    }
+
+    /// A counter that changes whenever the saved state changes (edits, undo, redo).
+    /// Views compare it with the value they last saw to decide whether to regenerate.
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     /// The saved state.
@@ -291,6 +300,7 @@ impl Document {
 
     fn apply(&mut self, label: &str, change: Change) -> Result<(), ModelError> {
         let inverse = change.apply(&mut self.data)?;
+        self.revision += 1;
         self.history.record(label, inverse);
         self.reevaluate_parameters();
         Ok(())
@@ -329,6 +339,7 @@ impl Document {
                 let group = self.history.open.pop().expect("group opened above");
                 // Rolling back changes that just succeeded cannot fail.
                 let _ = group.revert(&mut self.data);
+                self.revision += 1;
                 self.reevaluate_parameters();
                 Err(e)
             }
@@ -360,6 +371,7 @@ impl Document {
         match entry.clone().revert(&mut self.data) {
             Ok(reversed) => {
                 to.push(reversed);
+                self.revision += 1;
                 self.reevaluate_parameters();
                 Ok(true)
             }
@@ -467,6 +479,20 @@ impl Document {
         let mut param = self.param(id)?.clone();
         param.comment = comment.to_string();
         self.apply("Edit parameter", Change::ReplaceParameters(vec![param]))
+    }
+
+    /// Star or unstar a parameter in the favourites list.
+    pub fn set_parameter_favorite(
+        &mut self,
+        id: ParamId,
+        favorite: bool,
+    ) -> Result<(), ModelError> {
+        let mut param = self.param(id)?.clone();
+        if param.favorite == favorite {
+            return Ok(());
+        }
+        param.favorite = favorite;
+        self.apply("Favorite parameter", Change::ReplaceParameters(vec![param]))
     }
 
     /// Rename a parameter, rewriting every expression that references it.

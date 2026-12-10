@@ -23,17 +23,18 @@
 //! - [`command`]: command specs, the [`command::Command`] trait and command dialogs.
 //! - [`selection`]: selection filter, hover and selection sets shared with the viewport.
 //! - [`theme`] and [`icons`]: Fusion's light and dark themes and the Phosphor icon font.
-//! - [`design`]: the shell's view of a design, with stub data until `model` lands.
+//! - [`design`]: the panels' read-only projection of the document and its regeneration.
 //! - [`diagnostics`]: build, GPU and windowing details for About, logs and crash reports.
+//! - [`scene_sync`]: keeps the viewport's render scene in step with the document.
 //! - [`file`]: New, Open, Save, Save As and the unsaved-changes prompt (`.c360` files).
 
 pub mod command;
 pub mod design;
 pub mod diagnostics;
 pub mod file;
-pub mod history;
 pub mod icons;
 pub mod prefs;
+pub mod scene_sync;
 pub mod selection;
 pub mod shell;
 pub mod theme;
@@ -46,6 +47,8 @@ use std::path::PathBuf;
 use c360_model::Document;
 pub use viewport::{ViewportPanel, ViewportResponse};
 
+use crate::scene_sync::SceneSync;
+use crate::selection::PickMode;
 pub use shell::Shell;
 
 /// Window title and branding.
@@ -54,12 +57,12 @@ pub const APP_NAME: &str = "Clone 360";
 /// The root application state.
 #[derive(Debug)]
 pub struct Clone360App {
-    document: Document,
     file: file::FileState,
     /// The window title last sent, so it is only sent on change.
     title: String,
     shell: Shell,
     viewport: ViewportPanel,
+    scene: SceneSync,
     ctx: egui::Context,
 }
 
@@ -78,15 +81,38 @@ impl Clone360App {
         let prefs = prefs::Preferences::load();
         shell.apply_preferences(&cc.egui_ctx, &prefs);
         shell.mark_preferences_saved(prefs);
-        let document = Document::new();
         Ok(Self {
-            file: file::FileState::new(&document),
+            file: file::FileState::new(&shell.document),
             title: String::new(),
-            document,
             shell,
             viewport: ViewportPanel::new(render_state),
+            scene: SceneSync::default(),
             ctx: cc.egui_ctx.clone(),
         })
+    }
+
+    /// The document being edited.
+    pub fn document(&self) -> &Document {
+        &self.shell.document
+    }
+
+    /// Turn a viewport click into a selection change.
+    fn handle_click(&mut self, hit: Option<c360_render::PickHit>, toggle: bool) {
+        let filter = self.shell.selection.filter();
+        let entity = hit.and_then(|h| self.scene.entity(h.item, filter));
+        let selection = &mut self.shell.selection;
+        match entity {
+            Some(e) => {
+                let mode = if toggle {
+                    PickMode::Toggle
+                } else {
+                    PickMode::Replace
+                };
+                selection.pick(e, mode);
+            }
+            None if !toggle => selection.clear(),
+            None => {}
+        }
     }
 }
 
@@ -99,28 +125,31 @@ impl Clone360App {
     }
 
     /// Show `document` instead of the current one: drops the open command, selection
-    /// and history.
+    /// and browser state, and regenerates.
     pub fn replace_document(&mut self, document: Document) {
-        self.document = document;
-        self.shell.document_replaced(&self.file.display_name());
+        let name = self.file.display_name();
+        self.shell.replace_document(document, &name);
     }
 
     /// File requests, the unsaved-changes prompt, close requests and the window title.
     fn update_file(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
         let mut effects = Vec::new();
         // One full comparison per frame, unless a file effect replaced or saved the design.
-        let mut unsaved = self.file.is_dirty(&self.document);
+        let mut unsaved = self.file.is_dirty(&self.shell.document);
         if ctx.input(|i| i.viewport().close_requested()) && !self.file.close_allowed(unsaved) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.shell.request_file(file::FileRequest::Close);
         }
         if let Some(request) = self.shell.take_file_request() {
             let mut dialogs = file::NativeDialogs { frame };
-            effects.extend(self.file.handle(request, &self.document, &mut dialogs));
+            effects.extend(
+                self.file
+                    .handle(request, &self.shell.document, &mut dialogs),
+            );
         }
         if let Some(answer) = self.file.show(ctx) {
             let mut dialogs = file::NativeDialogs { frame };
-            effects.extend(self.file.answer(answer, &self.document, &mut dialogs));
+            effects.extend(self.file.answer(answer, &self.shell.document, &mut dialogs));
         }
         if !effects.is_empty() {
             ctx.request_repaint();
@@ -135,11 +164,12 @@ impl Clone360App {
         }
         // The tab shows the file's name; Save As renames it.
         let name = self.file.display_name();
-        if self.shell.design.name != name {
+        if self.shell.document_name != name {
+            self.shell.document_name = name.clone();
             self.shell.design.name = name;
         }
         if refresh {
-            unsaved = self.file.is_dirty(&self.document);
+            unsaved = self.file.is_dirty(&self.shell.document);
         }
         self.shell.unsaved = unsaved;
         let title = self.file.window_title(self.shell.unsaved);
@@ -176,12 +206,26 @@ fn record_graphics(cc: &eframe::CreationContext<'_>, render_state: &egui_wgpu::R
 
 impl eframe::App for Clone360App {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        self.shell.sync();
         self.shell.show_panels(ui);
+        if self
+            .scene
+            .update(&mut self.viewport.scene_mut(), &self.shell)
+        {
+            ui.ctx().request_repaint();
+        }
         let viewport = egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
-            .show(ui, |ui| {
-                self.viewport.show(ui);
-            });
+            .show(ui, |ui| self.viewport.show(ui));
+        let response = viewport.inner;
+        if let Some((hit, toggle)) = response.click {
+            self.handle_click(hit, toggle);
+        }
+        self.scene.sync_selection(
+            &mut self.viewport.scene_mut(),
+            &self.shell,
+            response.response.hovered(),
+        );
         self.shell.show_overlays(ui.ctx(), viewport.response.rect);
         // The navigation bar is drawn over the viewport, after it, so its changes reach the
         // camera here and show on the next frame, which is requested right away.
@@ -197,7 +241,6 @@ impl eframe::App for Clone360App {
         // After the shell, so a File menu click or shortcut is handled in the same frame
         // and the prompt draws on top.
         self.update_file(&ui.ctx().clone(), frame);
-        log::trace!("{} model features", self.document.timeline().len());
     }
 
     /// Called periodically and on exit when eframe persistence is on; writes

@@ -37,7 +37,7 @@ fn design() -> Document {
                 name: String::new(),
                 component: doc.root_component(),
                 kind: FeatureKind::Extrude(ExtrudeFeature {
-                    profiles: vec![ProfileRef { sketch, curves }],
+                    profiles: vec![ProfileRef::new(sketch, curves, None)],
                     start: ExtrudeStart::Profile,
                     extent: ExtrudeExtent::Distance { distance },
                     flip: false,

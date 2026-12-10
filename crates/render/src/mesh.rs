@@ -87,6 +87,43 @@ pub enum MeshError {
 }
 
 impl MeshData {
+    /// Convert a kernel tessellation. Face and edge ids are the B-rep arena indices, so
+    /// picks map straight back to the body's faces and edges; vertex markers sit at the
+    /// ends of every open edge.
+    pub fn from_body_mesh(mesh: &c360_kernel::BodyMesh) -> Self {
+        let mut out = Self::default();
+        for face in &mesh.faces {
+            let base = out.positions.len() as u32;
+            out.positions.extend_from_slice(&face.positions);
+            out.normals.extend_from_slice(&face.normals);
+            for t in &face.triangles {
+                out.indices.extend(t.iter().map(|i| base + i));
+                out.face_ids.push(face.face.index());
+            }
+        }
+        let mut seen: Vec<Point3> = Vec::new();
+        for edge in &mesh.edges {
+            if edge.points.len() < 2 {
+                continue;
+            }
+            out.edges.push(EdgePolyline {
+                id: edge.edge.index(),
+                points: edge.points.clone(),
+            });
+            let (first, last) = (edge.points[0], edge.points[edge.points.len() - 1]);
+            for p in [first, last] {
+                if (first - last).norm() > 1e-9 && !seen.iter().any(|q| (q - p).norm() < 1e-9) {
+                    out.vertices.push(VertexMarker {
+                        id: seen.len() as u32,
+                        position: p,
+                    });
+                    seen.push(p);
+                }
+            }
+        }
+        out
+    }
+
     /// Number of triangles.
     pub fn triangle_count(&self) -> usize {
         self.indices.len() / 3
