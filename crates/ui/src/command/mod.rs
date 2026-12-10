@@ -12,9 +12,12 @@
 //! will submit a model command instead.
 
 pub mod dialog;
+pub mod fuzzy;
+pub mod keymap;
 pub mod registry;
 
 pub use dialog::DialogCommand;
+pub use keymap::Keymap;
 
 use crate::design::{DesignView, FeatureKind};
 use crate::selection::{Selection, SelectionFilter};

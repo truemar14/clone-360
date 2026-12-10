@@ -8,6 +8,9 @@ fn main() -> eframe::Result {
         renderer: eframe::Renderer::Wgpu,
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title(c360_ui::APP_NAME)
+            // Matches the desktop file, so Linux docks group the window under its icon,
+            // and names eframe's storage folder for window geometry.
+            .with_app_id(c360_ui::prefs::APP_ID)
             .with_inner_size([1280.0, 800.0])
             .with_min_inner_size([640.0, 400.0]),
         ..Default::default()
