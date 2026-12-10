@@ -1962,4 +1962,17 @@ mod tests {
         assert_eq!(f.curves(), 10);
         assert_eq!(f.at(f.near(20.0, 10.0)), Point2::new(20.0, 10.0));
     }
+
+    #[test]
+    fn insert_dxf_leaves_out_ellipses() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/models/plate.dxf");
+        let reader = std::io::BufReader::new(std::fs::File::open(path).unwrap());
+        let file = c360_io::dxf::read_dxf(reader, &c360_io::ImportOptions::default()).unwrap();
+        let mut f = Fixture::new();
+        let text = f.step(|s, cx| s.insert_drawings(cx, &file)).unwrap();
+        assert_eq!(f.message, None);
+        assert!(text.contains("skipped 1"), "{text}");
+        // The plate has 6 lines, 6 arcs, 4 circles, 1 ellipse and 1 spline.
+        assert_eq!(f.curves(), 17, "{text}");
+    }
 }

@@ -598,6 +598,39 @@ impl SketchSession {
                 report.approximated += r.approximated;
                 report.skipped.extend(r.skipped);
             }
+            // Document sketches cannot store ellipses yet: leave them out.
+            let ellipses: Vec<_> = report
+                .created
+                .iter()
+                .copied()
+                .filter(|e| {
+                    matches!(
+                        ts.sketch.entity(*e).map(|e| &e.kind),
+                        Some(EntityKind::Ellipse { .. })
+                    )
+                })
+                .collect();
+            for e in ellipses {
+                let points = ts
+                    .sketch
+                    .entity(e)
+                    .map(|e| e.kind.defining_points())
+                    .unwrap_or_default();
+                ts.sketch.remove_entity(e).ok();
+                for p in points {
+                    let used = ts
+                        .sketch
+                        .entities()
+                        .any(|(_, other)| other.kind.defining_points().contains(&p));
+                    if !used && report.created.contains(&p) {
+                        ts.sketch.remove_entity(p).ok();
+                    }
+                }
+                report
+                    .skipped
+                    .push("an ellipse: sketches cannot store ellipses yet".into());
+            }
+            report.created.retain(|e| ts.sketch.entity(*e).is_some());
             if report.created.is_empty() {
                 return Err(EditError::InvalidInput(
                     "the file has no lines, arcs, circles or splines to insert",
