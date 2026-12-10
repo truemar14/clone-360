@@ -6,10 +6,10 @@
 //! [`begin`](Command::begin), per-frame [`update`](Command::update) (which draws the
 //! command dialog), and [`commit`](Command::commit) or [`cancel`](Command::cancel).
 //!
-//! Most modeling commands are [`DialogCommand`]s, driven by the declarative
-//! [`InputSpec`] list in their spec. Commands mutate the stub [`DesignView`]; the shell
-//! snapshots it before each commit so commits are undoable. Once `model` exists, commit
-//! will submit a model command instead.
+//! Commands edit the [`Document`] through its undoable methods; the shell regenerates
+//! and re-projects the [`DesignView`] after every change. Commands without modeling
+//! behind them yet are [`DialogCommand`]s, driven by the declarative [`InputSpec`] list
+//! in their spec, which say so on OK and change nothing.
 
 pub mod dialog;
 pub mod fuzzy;
@@ -18,6 +18,8 @@ pub mod registry;
 
 pub use dialog::DialogCommand;
 pub use keymap::Keymap;
+
+use c360_model::Document;
 
 use crate::design::{DesignView, FeatureKind};
 use crate::selection::{Selection, SelectionFilter};
@@ -283,8 +285,10 @@ pub enum CommandError {
 /// What a command may touch while it runs.
 #[derive(Debug)]
 pub struct CommandContext<'a> {
-    /// The design being edited.
-    pub design: &'a mut DesignView,
+    /// The design as last projected (read-only; edits go to `document`).
+    pub design: &'a DesignView,
+    /// The document; every edit made through it is undoable.
+    pub document: &'a mut Document,
     /// The shared selection.
     pub selection: &'a mut Selection,
     /// Message for the status bar after commit.

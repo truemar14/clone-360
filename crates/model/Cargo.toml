@@ -10,6 +10,9 @@ publish.workspace = true
 
 [dependencies]
 c360-core-math.workspace = true
+c360-geometry.workspace = true
+c360-kernel.workspace = true
+c360-sketch.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 

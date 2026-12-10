@@ -1,0 +1,1037 @@
+//! Regeneration: run the timeline through the sketch solver and the modeling kernel.
+//!
+//! [`regenerate`] walks the timeline up to the rollback marker. Sketches are converted to
+//! [`c360_sketch::Sketch`]es, solved, and split into closed regions; extrudes and revolves
+//! turn those regions into kernel profiles, sweep them and combine the result with the
+//! bodies built so far. A feature that fails is flagged with an error and skipped, and
+//! the features after it still compute, as in Fusion 360.
+//!
+//! The result, a [`Regeneration`], is a cache: everything in it can be rebuilt from the
+//! document, so it is never saved.
+
+use std::collections::BTreeMap;
+use std::f64::consts::TAU;
+
+use c360_core_math::nalgebra::{Isometry3, UnitQuaternion};
+use c360_core_math::{Aabb3, Frame3, Point2, Point3, Similarity3, Tolerance, Vector3};
+use c360_geometry::Circle2;
+use c360_kernel::{
+    Axis, BooleanOp, Extent, KernelError, ModelingKernel, Profile as KernelProfile,
+    ProfileCurve as KernelCurve, ProfileSegment, Region, Solid, SourceTag,
+};
+use c360_sketch::{
+    Constraint, ConstraintId, ConstraintSolver, Dimension as SketchValue, Entity, EntityId,
+    EntityKind, Profile as SketchProfile, ProfileLoop, Sketch, SketchPlane, SolveReport,
+    SolveRequest, SolveStatus, Solver,
+};
+
+use crate::document::Document;
+use crate::feature::{
+    BodyOperation, ExtrudeExtent, ExtrudeFeature, ExtrudeStart, FeatureKind, PlaneDefinition,
+    RevolveExtent, RevolveFeature,
+};
+use crate::ids::{BodyId, ComponentId, FeatureId, SketchEntityId};
+use crate::naming::{AxisRef, OriginAxis, OriginPlane, PlaneRef};
+use crate::sketch::{
+    DimensionKind, ProfileRef, SketchConstraint, SketchCurve, SketchData, SketchEntity,
+};
+
+/// How a feature came out of the last regeneration.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FeatureStatus {
+    /// Computed fine.
+    Ok,
+    /// Computed, with something the user should know.
+    Warning(String),
+    /// Failed; the feature contributed nothing.
+    Error(String),
+    /// Skipped because it is suppressed.
+    Suppressed,
+    /// Skipped because it is after the rollback marker.
+    RolledBack,
+}
+
+impl FeatureStatus {
+    /// The warning or error text.
+    pub fn message(&self) -> Option<&str> {
+        match self {
+            Self::Warning(m) | Self::Error(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    /// Whether the feature failed.
+    pub fn is_error(&self) -> bool {
+        matches!(self, Self::Error(_))
+    }
+}
+
+/// A solid body produced by the timeline.
+#[derive(Debug, Clone)]
+pub struct Body {
+    /// Persistent id: the feature that created the body and its index among that
+    /// feature's new bodies.
+    pub id: BodyId,
+    /// The component the body belongs to.
+    pub component: ComponentId,
+    /// The B-rep, in model space.
+    pub solid: Solid,
+}
+
+/// A closed region of a solved sketch, with the reference features use to name it.
+#[derive(Debug, Clone)]
+pub struct SketchRegion {
+    /// Persistent reference to this region.
+    pub reference: ProfileRef,
+    /// The region in sketch coordinates.
+    pub profile: SketchProfile,
+}
+
+/// A sketch after solving, in the form the UI draws and features consume.
+#[derive(Debug, Clone)]
+pub struct SketchGeometry {
+    /// The sketch plane in model space; sketch coordinates are its local x and y.
+    pub frame: Frame3,
+    /// The solved sketch.
+    pub sketch: Sketch,
+    /// Solver entity of each document entity.
+    pub entities: BTreeMap<SketchEntityId, EntityId>,
+    /// Solver constraint of each document constraint, in document order (`None` if the
+    /// solver rejected it).
+    pub constraints: Vec<Option<ConstraintId>>,
+    /// Solver constraint of each driving dimension, in document order.
+    pub dimensions: Vec<Option<ConstraintId>>,
+    /// What the solver reported.
+    pub report: SolveReport,
+    /// Constraints or dimensions the solver could not take, as messages.
+    pub problems: Vec<String>,
+    /// The closed regions, for extrude and revolve.
+    pub regions: Vec<SketchRegion>,
+}
+
+impl SketchGeometry {
+    /// The document entity of a solver entity.
+    pub fn document_id(&self, id: EntityId) -> Option<SketchEntityId> {
+        self.entities
+            .iter()
+            .find(|(_, e)| **e == id)
+            .map(|(d, _)| *d)
+    }
+
+    /// A sketch point in model space.
+    pub fn to_world(&self, p: Point2) -> Point3 {
+        self.frame.to_world(&Point3::new(p.x, p.y, 0.0))
+    }
+
+    /// A model-space point projected into sketch coordinates.
+    pub fn to_sketch(&self, p: Point3) -> Point2 {
+        let d = p - self.frame.origin;
+        Point2::new(d.dot(&self.frame.x), d.dot(&self.frame.y))
+    }
+
+    /// The solved position of a point entity.
+    pub fn point(&self, id: SketchEntityId) -> Option<Point2> {
+        self.sketch.point(*self.entities.get(&id)?)
+    }
+
+    /// Whether the solver found the entity fully constrained (Fusion draws it black).
+    pub fn is_fully_constrained(&self, id: SketchEntityId) -> bool {
+        self.entities
+            .get(&id)
+            .is_some_and(|e| self.report.is_fully_constrained(*e))
+    }
+
+    /// The region a profile reference names: the one bounded by the same curves (picking
+    /// the one around the reference's seed point when several are), or failing that the
+    /// region around the seed point.
+    pub fn find_region(&self, reference: &ProfileRef) -> Option<&SketchRegion> {
+        let seed = reference.seed_point();
+        let inside = |r: &&SketchRegion| seed.is_some_and(|s| r.profile.contains(s));
+        let same: Vec<&SketchRegion> = self
+            .regions
+            .iter()
+            .filter(|r| r.reference.curves == reference.curves)
+            .collect();
+        match same.as_slice() {
+            [one] => Some(one),
+            [] => self.regions.iter().find(|r| inside(r)),
+            many => many.iter().find(|r| inside(r)).or(many.first()).copied(),
+        }
+    }
+
+    /// A polyline through a curve entity, in sketch coordinates (empty for points).
+    pub fn curve_polyline(&self, id: SketchEntityId) -> Vec<Point2> {
+        let Some(&e) = self.entities.get(&id) else {
+            return Vec::new();
+        };
+        curve_polyline(&self.sketch, e)
+    }
+}
+
+/// Sample a solver curve entity into a polyline.
+pub fn curve_polyline(sketch: &Sketch, id: EntityId) -> Vec<Point2> {
+    let Some((t0, t1)) = sketch.curve_domain(id) else {
+        return Vec::new();
+    };
+    let n = match sketch.entity(id).map(|e| &e.kind) {
+        Some(EntityKind::Line { .. }) => 1,
+        Some(EntityKind::Spline { control_points, .. }) => 16 * control_points.len().max(2),
+        _ => (((t1 - t0).abs() / TAU) * 96.0).ceil().max(8.0) as usize,
+    };
+    (0..=n)
+        .filter_map(|i| sketch.curve_point(id, t0 + (t1 - t0) * i as f64 / n as f64))
+        .collect()
+}
+
+/// Everything a regeneration produced.
+#[derive(Debug, Clone, Default)]
+pub struct Regeneration {
+    /// The document revision this was computed from.
+    pub revision: u64,
+    /// Bodies in the order they were first created.
+    pub bodies: Vec<Body>,
+    /// Solved sketches by feature.
+    pub sketches: BTreeMap<FeatureId, SketchGeometry>,
+    /// Construction planes by feature.
+    pub planes: BTreeMap<FeatureId, Frame3>,
+    /// The outcome of every timeline feature.
+    pub status: BTreeMap<FeatureId, FeatureStatus>,
+}
+
+impl Regeneration {
+    /// A body by id.
+    pub fn body(&self, id: BodyId) -> Option<&Body> {
+        self.bodies.iter().find(|b| b.id == id)
+    }
+
+    /// The outcome of a feature (rolled back if it was not computed).
+    pub fn status(&self, id: FeatureId) -> &FeatureStatus {
+        self.status.get(&id).unwrap_or(&FeatureStatus::RolledBack)
+    }
+
+    /// Features that failed, in timeline order of their ids.
+    pub fn errors(&self) -> impl Iterator<Item = (FeatureId, &str)> {
+        self.status.iter().filter_map(|(id, s)| match s {
+            FeatureStatus::Error(m) => Some((*id, m.as_str())),
+            _ => None,
+        })
+    }
+}
+
+/// The model-space frame of an origin plane. The app is Y-up like Fusion 360: XY faces
+/// the front (normal +Z), XZ is the ground (normal +Y, so sketches on it extrude upward)
+/// and YZ faces right (normal +X).
+pub fn origin_plane_frame(plane: OriginPlane) -> Frame3 {
+    let (z, x) = match plane {
+        OriginPlane::XY => (Vector3::z(), Vector3::x()),
+        OriginPlane::XZ => (Vector3::y(), Vector3::x()),
+        OriginPlane::YZ => (Vector3::x(), -Vector3::z()),
+    };
+    Frame3::new(Point3::origin(), z, x).expect("origin axes are orthogonal")
+}
+
+/// The direction of an origin axis.
+pub fn origin_axis_direction(axis: OriginAxis) -> Vector3 {
+    match axis {
+        OriginAxis::X => Vector3::x(),
+        OriginAxis::Y => Vector3::y(),
+        OriginAxis::Z => Vector3::z(),
+    }
+}
+
+/// Convert a document sketch to a solver sketch on `frame`, with dimension values in
+/// internal units (same order as `data.dimensions`, `None` where the parameter failed).
+/// Returns the sketch, the entity map, the solver ids of constraints and dimensions, and
+/// messages about anything that could not be converted.
+#[allow(clippy::type_complexity)]
+pub fn build_sketch(
+    data: &SketchData,
+    frame: &Frame3,
+    dimensions: &[Option<f64>],
+) -> (
+    Sketch,
+    BTreeMap<SketchEntityId, EntityId>,
+    Vec<Option<ConstraintId>>,
+    Vec<Option<ConstraintId>>,
+    Vec<String>,
+) {
+    let plane = SketchPlane {
+        origin: frame.origin,
+        x_axis: frame.x.into_inner(),
+        y_axis: frame.y.into_inner(),
+    };
+    let mut sketch = Sketch::new(plane);
+    let mut ids = BTreeMap::new();
+    let mut problems = Vec::new();
+    // Points first: curves reference them.
+    for (&id, entity) in &data.entities {
+        if let SketchEntity::Point { position } = entity {
+            let e = sketch.add_point(Point2::new(position[0], position[1]));
+            ids.insert(id, e);
+        }
+    }
+    for (&id, entity) in &data.entities {
+        let SketchEntity::Curve {
+            curve,
+            construction,
+        } = entity
+        else {
+            continue;
+        };
+        let map = |p: &SketchEntityId| ids.get(p).copied();
+        let kind = match curve {
+            SketchCurve::Line { start, end } => map(start)
+                .zip(map(end))
+                .map(|(start, end)| EntityKind::Line { start, end }),
+            SketchCurve::Arc { center, start, end } => match (map(center), map(start), map(end)) {
+                (Some(center), Some(start), Some(end)) => {
+                    Some(EntityKind::Arc { center, start, end })
+                }
+                _ => None,
+            },
+            SketchCurve::Circle { center, radius } => {
+                map(center).map(|center| EntityKind::Circle {
+                    center,
+                    radius: *radius,
+                })
+            }
+            SketchCurve::Spline {
+                control_points,
+                degree,
+            } => control_points
+                .iter()
+                .map(map)
+                .collect::<Option<Vec<_>>>()
+                .map(|control_points| EntityKind::Spline {
+                    control_points,
+                    degree: *degree,
+                }),
+        };
+        let added = kind.ok_or_else(|| "a curve references a missing point".to_string());
+        match added.and_then(|kind| {
+            sketch
+                .add_entity(Entity {
+                    kind,
+                    construction: *construction,
+                    fixed: false,
+                })
+                .map_err(|e| e.to_string())
+        }) {
+            Ok(e) => {
+                ids.insert(id, e);
+            }
+            Err(e) => problems.push(format!("curve {id}: {e}")),
+        }
+    }
+    let mut constraint_ids = Vec::with_capacity(data.constraints.len());
+    for c in &data.constraints {
+        let map = |p: &SketchEntityId| ids.get(p).copied();
+        let converted = match c {
+            SketchConstraint::Fix(a) => {
+                if let Some(a) = map(a) {
+                    let _ = sketch.set_fixed(a, true);
+                }
+                constraint_ids.push(None);
+                continue;
+            }
+            SketchConstraint::Coincident(a, b) => pair(map(a), map(b), Constraint::Coincident),
+            SketchConstraint::Collinear(a, b) => pair(map(a), map(b), Constraint::Collinear),
+            SketchConstraint::Horizontal(a) => map(a).map(Constraint::Horizontal),
+            SketchConstraint::Vertical(a) => map(a).map(Constraint::Vertical),
+            SketchConstraint::HorizontalPoints(a, b) => {
+                pair(map(a), map(b), Constraint::HorizontalPoints)
+            }
+            SketchConstraint::VerticalPoints(a, b) => {
+                pair(map(a), map(b), Constraint::VerticalPoints)
+            }
+            SketchConstraint::Parallel(a, b) => pair(map(a), map(b), Constraint::Parallel),
+            SketchConstraint::Perpendicular(a, b) => {
+                pair(map(a), map(b), Constraint::Perpendicular)
+            }
+            SketchConstraint::Tangent(a, b) => pair(map(a), map(b), Constraint::Tangent),
+            SketchConstraint::Curvature(a, b) => pair(map(a), map(b), Constraint::Curvature),
+            SketchConstraint::Equal(a, b) => pair(map(a), map(b), Constraint::Equal),
+            SketchConstraint::Concentric(a, b) => pair(map(a), map(b), Constraint::Concentric),
+            SketchConstraint::Midpoint { point, line } => map(point)
+                .zip(map(line))
+                .map(|(point, curve)| Constraint::Midpoint { point, curve }),
+            SketchConstraint::Symmetric { a, b, line } => match (map(a), map(b), map(line)) {
+                (Some(a), Some(b), Some(axis)) => Some(Constraint::Symmetric { a, b, axis }),
+                _ => None,
+            },
+        };
+        constraint_ids.push(add_constraint(&mut sketch, converted, &mut problems));
+    }
+    let mut dimension_ids = Vec::with_capacity(data.dimensions.len());
+    for (i, d) in data.dimensions.iter().enumerate() {
+        let Some(value) = dimensions.get(i).copied().flatten() else {
+            problems.push(format!("dimension {} has no value", i + 1));
+            dimension_ids.push(None);
+            continue;
+        };
+        let map = |p: &SketchEntityId| ids.get(p).copied();
+        let value = SketchValue::Value(value);
+        let converted = match &d.kind {
+            DimensionKind::Distance(a, b) => map(a)
+                .zip(map(b))
+                .map(|(a, b)| Constraint::Distance { a, b, value }),
+            DimensionKind::Horizontal(a, b) => map(a)
+                .zip(map(b))
+                .map(|(a, b)| Constraint::HorizontalDistance { a, b, value }),
+            DimensionKind::Vertical(a, b) => map(a)
+                .zip(map(b))
+                .map(|(a, b)| Constraint::VerticalDistance { a, b, value }),
+            DimensionKind::Length(l) => map(l).map(|line| Constraint::Length { line, value }),
+            DimensionKind::Radius(c) => map(c).map(|curve| Constraint::Radius { curve, value }),
+            DimensionKind::Diameter(c) => map(c).map(|curve| Constraint::Diameter { curve, value }),
+            DimensionKind::Angle(a, b) => {
+                map(a)
+                    .zip(map(b))
+                    .map(|(a, b)| Constraint::Angle { a, b, value })
+            }
+        };
+        dimension_ids.push(add_constraint(&mut sketch, converted, &mut problems));
+    }
+    (sketch, ids, constraint_ids, dimension_ids, problems)
+}
+
+fn pair(
+    a: Option<EntityId>,
+    b: Option<EntityId>,
+    f: impl FnOnce(EntityId, EntityId) -> Constraint,
+) -> Option<Constraint> {
+    Some(f(a?, b?))
+}
+
+fn add_constraint(
+    sketch: &mut Sketch,
+    constraint: Option<Constraint>,
+    problems: &mut Vec<String>,
+) -> Option<ConstraintId> {
+    let Some(c) = constraint else {
+        problems.push("a constraint references a missing entity".into());
+        return None;
+    };
+    let name = c.name();
+    match sketch.add_constraint(c) {
+        Ok(id) => Some(id),
+        Err(e) => {
+            problems.push(format!("{name}: {e}"));
+            None
+        }
+    }
+}
+
+/// Solve a document sketch on `frame` and find its regions. `feature` is the sketch's
+/// feature id, used in the regions' [`ProfileRef`]s.
+pub fn solve_sketch(
+    feature: FeatureId,
+    data: &SketchData,
+    frame: Frame3,
+    dimensions: &[Option<f64>],
+) -> SketchGeometry {
+    let (mut sketch, entities, constraints, dimension_ids, problems) =
+        build_sketch(data, &frame, dimensions);
+    let report = Solver::default().solve(&mut sketch, &SolveRequest::default());
+    let mut geometry = SketchGeometry {
+        frame,
+        sketch,
+        entities,
+        constraints,
+        dimensions: dimension_ids,
+        report,
+        problems,
+        regions: Vec::new(),
+    };
+    let regions = geometry
+        .sketch
+        .profiles()
+        .into_iter()
+        .map(|profile| {
+            let curves = std::iter::once(&profile.outer)
+                .chain(&profile.holes)
+                .flat_map(|l| &l.curves)
+                .filter_map(|c| geometry.document_id(c.entity))
+                .collect();
+            SketchRegion {
+                reference: ProfileRef::new(feature, curves, interior_point(&profile)),
+                profile,
+            }
+        })
+        .collect();
+    geometry.regions = regions;
+    geometry
+}
+
+/// A point strictly inside a region, found on horizontal scanlines.
+pub fn interior_point(profile: &SketchProfile) -> Option<Point2> {
+    let loops: Vec<&ProfileLoop> = std::iter::once(&profile.outer)
+        .chain(&profile.holes)
+        .collect();
+    let (lo, hi) = profile
+        .outer
+        .polyline
+        .iter()
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| {
+            (lo.min(p.y), hi.max(p.y))
+        });
+    if hi <= lo {
+        return None;
+    }
+    // Middle first, then ever finer subdivisions, avoiding vertices exactly on the line.
+    for k in [8, 4, 12, 2, 6, 10, 14, 1, 3, 5, 7, 9, 11, 13, 15] {
+        let y = lo + (hi - lo) * (f64::from(k) / 16.0) + (hi - lo) * 1e-7;
+        let mut xs: Vec<f64> = Vec::new();
+        for l in &loops {
+            let n = l.polyline.len();
+            for i in 0..n {
+                let (a, b) = (l.polyline[i], l.polyline[(i + 1) % n]);
+                if (a.y > y) != (b.y > y) {
+                    xs.push(a.x + (y - a.y) * (b.x - a.x) / (b.y - a.y));
+                }
+            }
+        }
+        xs.sort_by(f64::total_cmp);
+        let best = xs
+            .chunks_exact(2)
+            .map(|w| (w[1] - w[0], (w[0] + w[1]) / 2.0))
+            .max_by(|a, b| a.0.total_cmp(&b.0));
+        if let Some((width, x)) = best
+            && width > 1e-9
+        {
+            let p = Point2::new(x, y);
+            if profile.contains(p) {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+/// Kernel profile curves for one loop of a solved sketch region.
+fn loop_curves(geometry: &SketchGeometry, l: &ProfileLoop) -> Result<Vec<KernelCurve>, String> {
+    let sketch = &geometry.sketch;
+    let mut out = Vec::new();
+    for piece in &l.curves {
+        let source = SourceTag(
+            geometry
+                .document_id(piece.entity)
+                .map_or(u64::MAX, |d| u64::from(d.0)),
+        );
+        let entity = sketch
+            .entity(piece.entity)
+            .ok_or("a profile curve is missing")?;
+        let at = |t: f64| {
+            sketch
+                .curve_point(piece.entity, t)
+                .ok_or_else(|| "a profile curve is broken".to_string())
+        };
+        match &entity.kind {
+            EntityKind::Line { .. } => {
+                let (start, end) = (at(piece.start)?, at(piece.end)?);
+                if (end - start).norm() > 1e-9 {
+                    out.push(KernelCurve {
+                        segment: ProfileSegment::Line { start, end },
+                        source,
+                    });
+                }
+            }
+            EntityKind::Circle { center, radius } => {
+                let c = sketch.point(*center).ok_or("a circle has no centre")?;
+                out.push(arc(c, *radius, piece.start, piece.end, source)?);
+            }
+            EntityKind::Arc { center, start, .. } => {
+                let c = sketch.point(*center).ok_or("an arc has no centre")?;
+                let s = sketch.point(*start).ok_or("an arc has no start")?;
+                out.push(arc(c, (s - c).norm(), piece.start, piece.end, source)?);
+            }
+            // Ellipses and splines become fine polylines until the kernel sweeps them
+            // exactly; the faces stay planar, so booleans work on them.
+            EntityKind::Ellipse { .. } | EntityKind::Spline { .. } => {
+                let n = 48;
+                let points: Vec<Point2> = (0..=n)
+                    .map(|i| at(piece.start + (piece.end - piece.start) * f64::from(i) / 48.0))
+                    .collect::<Result<_, _>>()?;
+                for w in points.windows(2) {
+                    if (w[1] - w[0]).norm() > 1e-9 {
+                        out.push(KernelCurve {
+                            segment: ProfileSegment::Line {
+                                start: w[0],
+                                end: w[1],
+                            },
+                            source,
+                        });
+                    }
+                }
+            }
+            EntityKind::Point { .. } => {}
+        }
+    }
+    Ok(out)
+}
+
+fn arc(
+    center: Point2,
+    radius: f64,
+    t0: f64,
+    t1: f64,
+    source: SourceTag,
+) -> Result<KernelCurve, String> {
+    let circle = Circle2::new(center, radius).map_err(|e| e.to_string())?;
+    Ok(KernelCurve {
+        segment: ProfileSegment::Arc {
+            circle,
+            start_angle: t0,
+            sweep: t1 - t0,
+        },
+        source,
+    })
+}
+
+/// The kernel region for a solved sketch region.
+pub fn kernel_region(geometry: &SketchGeometry, region: &SketchProfile) -> Result<Region, String> {
+    Ok(Region {
+        outer: loop_curves(geometry, &region.outer)?,
+        holes: region
+            .holes
+            .iter()
+            .map(|h| loop_curves(geometry, h))
+            .collect::<Result<_, _>>()?,
+    })
+}
+
+fn kernel_message(e: &KernelError) -> String {
+    match e {
+        KernelError::Unsupported(what) => format!("the kernel cannot do this yet ({what})"),
+        other => other.to_string(),
+    }
+}
+
+/// Run the timeline of `doc` through the sketch solver and `kernel`.
+pub fn regenerate(doc: &Document, kernel: &dyn ModelingKernel) -> Regeneration {
+    let mut regen = Regen {
+        doc,
+        kernel,
+        tol: Tolerance::DEFAULT,
+        out: Regeneration {
+            revision: doc.revision(),
+            ..Regeneration::default()
+        },
+    };
+    for (i, &id) in doc.timeline().iter().enumerate() {
+        let Some(node) = doc.feature(id) else {
+            continue;
+        };
+        let status = if i >= doc.marker() {
+            FeatureStatus::RolledBack
+        } else if node.suppressed {
+            FeatureStatus::Suppressed
+        } else {
+            let component = node.feature.component;
+            let result = match &node.feature.kind {
+                FeatureKind::Sketch(s) => regen.sketch(id, s),
+                FeatureKind::Extrude(e) => regen.extrude(id, component, e),
+                FeatureKind::Revolve(r) => regen.revolve(id, component, r),
+                FeatureKind::ConstructionPlane(def) => regen.construction_plane(id, def),
+                other => Err(format!("{} is not supported yet", other.type_name())),
+            };
+            match result {
+                Ok(warnings) if warnings.is_empty() => FeatureStatus::Ok,
+                Ok(warnings) => FeatureStatus::Warning(warnings.join("; ")),
+                Err(e) => FeatureStatus::Error(e),
+            }
+        };
+        regen.out.status.insert(id, status);
+    }
+    regen.out
+}
+
+type Outcome = Result<Vec<String>, String>;
+
+struct Regen<'a> {
+    doc: &'a Document,
+    kernel: &'a dyn ModelingKernel,
+    tol: Tolerance,
+    out: Regeneration,
+}
+
+impl Regen<'_> {
+    fn value(&self, param: crate::ids::ParamId) -> Result<f64, String> {
+        self.doc.parameter_value(param).map_err(|e| e.to_string())
+    }
+
+    fn plane(&self, r: &PlaneRef) -> Result<Frame3, String> {
+        match r {
+            PlaneRef::Origin { plane, .. } => Ok(origin_plane_frame(*plane)),
+            PlaneRef::Construction(f) => self
+                .out
+                .planes
+                .get(f)
+                .copied()
+                .ok_or_else(|| "its construction plane failed".to_string()),
+            PlaneRef::Face(_) => Err("planes on body faces are not supported yet".into()),
+        }
+    }
+
+    fn construction_plane(&mut self, id: FeatureId, def: &PlaneDefinition) -> Outcome {
+        let frame = match def {
+            PlaneDefinition::Offset { plane, distance } => {
+                let mut frame = self.plane(plane)?;
+                frame.origin += frame.z.into_inner() * self.value(*distance)?;
+                frame
+            }
+            _ => return Err("this kind of construction plane is not supported yet".into()),
+        };
+        self.out.planes.insert(id, frame);
+        Ok(Vec::new())
+    }
+
+    fn sketch(&mut self, id: FeatureId, data: &SketchData) -> Outcome {
+        let frame = self.plane(&data.plane)?;
+        let values: Vec<Option<f64>> = data
+            .dimensions
+            .iter()
+            .map(|d| self.doc.parameter_value(d.param).ok())
+            .collect();
+        let geometry = solve_sketch(id, data, frame, &values);
+        let mut warnings = geometry.problems.clone();
+        match geometry.report.status {
+            SolveStatus::Solved => {}
+            SolveStatus::OverConstrained => {
+                warnings.push("the sketch is over-constrained; showing it unsolved".into());
+            }
+            SolveStatus::Failed => {
+                warnings.push("the sketch could not be solved; showing it unsolved".into());
+            }
+        }
+        self.out.sketches.insert(id, geometry);
+        Ok(warnings)
+    }
+
+    /// The kernel profile of each referenced region, grouped per region.
+    fn profiles(&self, refs: &[ProfileRef]) -> Result<(Vec<KernelProfile>, Vec<String>), String> {
+        if refs.is_empty() {
+            return Err("no profile is selected".into());
+        }
+        let mut warnings = Vec::new();
+        let mut out = Vec::new();
+        for r in refs {
+            let name = self
+                .doc
+                .feature(r.sketch)
+                .map_or_else(|| "its sketch".to_string(), |n| n.feature.name.clone());
+            let geometry = self
+                .out
+                .sketches
+                .get(&r.sketch)
+                .ok_or_else(|| format!("{name} did not compute"))?;
+            let region = geometry
+                .find_region(r)
+                .ok_or_else(|| format!("a profile of {name} no longer exists"))?;
+            if region.reference.curves != r.curves {
+                warnings.push(format!("a profile of {name} changed shape"));
+            }
+            out.push(KernelProfile {
+                plane: geometry.frame,
+                regions: vec![kernel_region(geometry, &region.profile)?],
+            });
+        }
+        Ok((out, warnings))
+    }
+
+    fn bounds(&self, component: ComponentId) -> Aabb3 {
+        self.out
+            .bodies
+            .iter()
+            .filter(|b| b.component == component)
+            .fold(Aabb3::EMPTY, |acc, b| acc.union(&b.solid.bounding_box()))
+    }
+
+    fn extrude(&mut self, id: FeatureId, component: ComponentId, e: &ExtrudeFeature) -> Outcome {
+        if let Some(t) = e.taper
+            && self.value(t)?.abs() > 1e-12
+        {
+            return Err("tapered extrudes are not supported yet".into());
+        }
+        let (profiles, mut warnings) = self.profiles(&e.profiles)?;
+        let mut tools = Vec::new();
+        for mut profile in profiles {
+            let normal = profile.plane.z;
+            match &e.start {
+                ExtrudeStart::Profile => {}
+                ExtrudeStart::Offset { distance } => {
+                    profile.plane.origin += normal.into_inner() * self.value(*distance)?;
+                }
+                ExtrudeStart::FromObject { .. } => {
+                    return Err("starting an extrude from an object is not supported yet".into());
+                }
+            }
+            let dir = if e.flip { -normal } else { normal };
+            let extent = match &e.extent {
+                ExtrudeExtent::Distance { distance } => Extent::Distance {
+                    dir,
+                    distance: self.value(*distance)?,
+                },
+                ExtrudeExtent::Symmetric {
+                    distance,
+                    whole_length,
+                } => {
+                    let d = self.value(*distance)?;
+                    Extent::Symmetric {
+                        dir,
+                        distance: if *whole_length { d } else { 2.0 * d },
+                    }
+                }
+                ExtrudeExtent::TwoSides { first, second } => Extent::TwoSided {
+                    dir,
+                    forward: self.value(*first)?,
+                    backward: self.value(*second)?,
+                },
+                ExtrudeExtent::All => {
+                    let b = self.bounds(component);
+                    if b.is_empty() {
+                        return Err("there is no body to extrude through".into());
+                    }
+                    let origin = profile.plane.origin;
+                    let reach = corners(&b)
+                        .iter()
+                        .map(|c| (c - origin).dot(&dir))
+                        .fold(0.0, f64::max);
+                    if reach <= self.tol.linear {
+                        return Err("every body is behind the profile; try flipping".into());
+                    }
+                    Extent::Distance {
+                        dir,
+                        distance: reach + 1.0,
+                    }
+                }
+                ExtrudeExtent::ToObject { .. } => {
+                    return Err("extruding to an object is not supported yet".into());
+                }
+            };
+            let out = self
+                .kernel
+                .extrude(&profile, &extent, self.tol)
+                .map_err(|e| kernel_message(&e))?;
+            tools.push(out.solid);
+        }
+        warnings.extend(self.combine(id, component, e.operation, &e.targets, tools)?);
+        Ok(warnings)
+    }
+
+    fn axis(&self, r: &AxisRef) -> Result<Axis, String> {
+        let (origin, direction) = match r {
+            AxisRef::Origin { axis, .. } => (Point3::origin(), origin_axis_direction(*axis)),
+            AxisRef::SketchLine { sketch, line } => {
+                let g = self
+                    .out
+                    .sketches
+                    .get(sketch)
+                    .ok_or("the sketch with the axis did not compute")?;
+                let &e = g
+                    .entities
+                    .get(line)
+                    .ok_or("the axis line no longer exists")?;
+                let (Some(a), Some(b)) =
+                    (g.sketch.curve_point(e, 0.0), g.sketch.curve_point(e, 1.0))
+                else {
+                    return Err("the axis is not a line".into());
+                };
+                let (a, b) = (g.to_world(a), g.to_world(b));
+                (a, b - a)
+            }
+            _ => return Err("this kind of axis is not supported yet".into()),
+        };
+        let direction = c360_core_math::UnitVector3::try_new(direction, 1e-12)
+            .ok_or("the axis has no length")?;
+        Ok(Axis { origin, direction })
+    }
+
+    fn revolve(&mut self, id: FeatureId, component: ComponentId, r: &RevolveFeature) -> Outcome {
+        let axis = self.axis(&r.axis)?;
+        // (total angle, rotation applied afterwards to centre two-sided revolves)
+        let (angle, back) = match &r.extent {
+            RevolveExtent::Full => (TAU, 0.0),
+            RevolveExtent::Angle { angle } => (self.value(*angle)?, 0.0),
+            RevolveExtent::Symmetric { angle } => {
+                let a = self.value(*angle)?;
+                (2.0 * a, a)
+            }
+            RevolveExtent::TwoSides { first, second } => {
+                let (a, b) = (self.value(*first)?, self.value(*second)?);
+                (a + b, b)
+            }
+        };
+        if angle.abs() < 1e-9 {
+            return Err("the revolve angle is zero".into());
+        }
+        let (profiles, mut warnings) = self.profiles(&r.profiles)?;
+        let mut tools = Vec::new();
+        for profile in profiles {
+            let mut solid = self
+                .kernel
+                .revolve(&profile, &axis, angle.clamp(-TAU, TAU), self.tol)
+                .map_err(|e| kernel_message(&e))?
+                .solid;
+            if back != 0.0 {
+                let rotation = UnitQuaternion::from_axis_angle(&axis.direction, -back);
+                let xf = Similarity3::from_isometry(
+                    Isometry3::rotation_wrt_point(rotation, axis.origin),
+                    1.0,
+                );
+                solid = self
+                    .kernel
+                    .transform(&solid, &xf)
+                    .map_err(|e| kernel_message(&e))?
+                    .solid;
+            }
+            tools.push(solid);
+        }
+        warnings.extend(self.combine(id, component, r.operation, &r.targets, tools)?);
+        Ok(warnings)
+    }
+
+    /// Combine the solids a feature made with the bodies so far.
+    fn combine(
+        &mut self,
+        id: FeatureId,
+        component: ComponentId,
+        op: BodyOperation,
+        targets: &[BodyId],
+        tools: Vec<Solid>,
+    ) -> Outcome {
+        let mut warnings = Vec::new();
+        if op == BodyOperation::NewBody {
+            self.add_bodies(id, component, self.merge(tools));
+            return Ok(warnings);
+        }
+        let tool_box = tools
+            .iter()
+            .fold(Aabb3::EMPTY, |acc, s| acc.union(&s.bounding_box()))
+            .expanded(self.tol.linear);
+        let hit: Vec<usize> = self
+            .out
+            .bodies
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| {
+                if targets.is_empty() {
+                    b.component == component
+                } else {
+                    targets.contains(&b.id)
+                }
+            })
+            .filter(|(_, b)| b.solid.bounding_box().intersects(&tool_box))
+            .map(|(i, _)| i)
+            .collect();
+        match op {
+            BodyOperation::NewBody => unreachable!("handled above"),
+            BodyOperation::Join => {
+                let Some((&first, rest)) = hit.split_first() else {
+                    warnings.push("it touches no body, so it made a new one".into());
+                    self.add_bodies(id, component, self.merge(tools));
+                    return Ok(warnings);
+                };
+                let mut others: Vec<Solid> = rest
+                    .iter()
+                    .map(|&i| self.out.bodies[i].solid.clone())
+                    .collect();
+                others.extend(tools);
+                let joined = self
+                    .kernel
+                    .boolean(
+                        BooleanOp::Union,
+                        &self.out.bodies[first].solid,
+                        &others,
+                        self.tol,
+                    )
+                    .map_err(|e| kernel_message(&e))?;
+                self.out.bodies[first].solid = joined.solid;
+                for &i in rest.iter().rev() {
+                    self.out.bodies.remove(i);
+                }
+            }
+            BodyOperation::Cut | BodyOperation::Intersect => {
+                if hit.is_empty() {
+                    return Err(format!(
+                        "there is no body to {}",
+                        if op == BodyOperation::Cut {
+                            "cut"
+                        } else {
+                            "intersect"
+                        }
+                    ));
+                }
+                let kernel_op = if op == BodyOperation::Cut {
+                    BooleanOp::Subtract
+                } else {
+                    BooleanOp::Intersect
+                };
+                let mut emptied = Vec::new();
+                for &i in &hit {
+                    let result = self
+                        .kernel
+                        .boolean(kernel_op, &self.out.bodies[i].solid, &tools, self.tol)
+                        .map_err(|e| kernel_message(&e))?;
+                    if result.solid.is_empty() {
+                        emptied.push(i);
+                    } else {
+                        self.out.bodies[i].solid = result.solid;
+                    }
+                }
+                for &i in emptied.iter().rev() {
+                    self.out.bodies.remove(i);
+                }
+                if !emptied.is_empty() {
+                    warnings.push(format!("{} body(s) were removed entirely", emptied.len()));
+                }
+            }
+        }
+        Ok(warnings)
+    }
+
+    /// Union touching or overlapping solids so one feature makes as few bodies as
+    /// possible; solids the kernel cannot union stay separate.
+    fn merge(&self, solids: Vec<Solid>) -> Vec<Solid> {
+        let mut merged: Vec<Solid> = Vec::new();
+        'next: for s in solids {
+            let b = s.bounding_box().expanded(self.tol.linear);
+            for m in &mut merged {
+                if m.bounding_box().intersects(&b)
+                    && let Ok(out) =
+                        self.kernel
+                            .boolean(BooleanOp::Union, m, std::slice::from_ref(&s), self.tol)
+                {
+                    *m = out.solid;
+                    continue 'next;
+                }
+            }
+            merged.push(s);
+        }
+        merged
+    }
+
+    fn add_bodies(&mut self, feature: FeatureId, component: ComponentId, solids: Vec<Solid>) {
+        for (index, solid) in solids.into_iter().enumerate() {
+            self.out.bodies.push(Body {
+                id: BodyId {
+                    feature,
+                    index: index as u32,
+                },
+                component,
+                solid,
+            });
+        }
+    }
+}
+
+fn corners(b: &Aabb3) -> [Point3; 8] {
+    let (lo, hi) = (b.min, b.max);
+    std::array::from_fn(|i| {
+        Point3::new(
+            if i & 1 == 0 { lo.x } else { hi.x },
+            if i & 2 == 0 { lo.y } else { hi.y },
+            if i & 4 == 0 { lo.z } else { hi.z },
+        )
+    })
+}

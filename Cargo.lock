@@ -637,6 +637,9 @@ name = "c360-model"
 version = "0.1.0"
 dependencies = [
  "c360-core-math",
+ "c360-geometry",
+ "c360-kernel",
+ "c360-sketch",
  "serde",
  "thiserror 2.0.21",
 ]
@@ -681,8 +684,11 @@ dependencies = [
 name = "c360-ui"
 version = "0.1.0"
 dependencies = [
+ "c360-core-math",
+ "c360-kernel",
  "c360-model",
  "c360-render",
+ "c360-sketch",
  "eframe",
  "egui",
  "egui-wgpu",

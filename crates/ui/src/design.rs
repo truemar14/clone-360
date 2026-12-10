@@ -1,13 +1,22 @@
 //! The shell's view of a design: browser tree, timeline and parameters.
 //!
-//! Until `model` grows a real document, [`DesignView::sample`] provides stub data so every
-//! panel can be reviewed and exercised. Commands mutate a `DesignView` directly; the shell
-//! snapshots it for undo. When `model` lands, this becomes a projection of
-//! `c360_model::Document` and commits go through model commands instead.
+//! A [`DesignView`] is a read-only projection of a [`c360_model::Document`] and its last
+//! [`Regeneration`], rebuilt whenever the document changes. Panels draw it; every edit
+//! goes to the document, never to the view.
+//!
+//! Browser node ids encode what they stand for (see [`node`]), so selection, rename and
+//! delete can find the model object behind a row without a lookup table.
+
+use std::collections::BTreeMap;
+
+use c360_model::naming::{OriginAxis, OriginPlane};
+use c360_model::params::ParamKind;
+use c360_model::units::Unit;
+use c360_model::{BodyId, Document, FeatureId, FeatureStatus, Regeneration};
 
 use crate::icons;
 use crate::selection::{EntityKind, EntityRef};
-use crate::units::{self, Dimension, LengthUnit};
+use crate::units::{Dimension, LengthUnit};
 
 /// Identifier of a browser node, unique within a design.
 pub type NodeId = u64;
@@ -232,8 +241,8 @@ pub enum Health {
 /// One entry in the timeline.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Feature {
-    /// Unique id.
-    pub id: u64,
+    /// The model feature.
+    pub id: FeatureId,
     /// What it is.
     pub kind: FeatureKind,
     /// Display name, e.g. "Extrude2".
@@ -242,9 +251,9 @@ pub struct Feature {
     pub suppressed: bool,
     /// Evaluation state.
     pub health: Health,
-    /// The command that created it, for "Edit Feature".
-    pub command: &'static str,
-    /// Dialog inputs as entered (label, text), for "Edit Feature".
+    /// The warning or error from the last recompute.
+    pub message: Option<String>,
+    /// Inputs to show in the tooltip (label, value).
     pub inputs: Vec<(String, String)>,
     /// The browser node the feature produced, if any.
     pub node: Option<NodeId>,
@@ -262,13 +271,15 @@ pub enum ParameterSource {
 /// A named value that dimensions and dialog fields can reference.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Parameter {
+    /// The model parameter.
+    pub id: c360_model::ParamId,
     /// Name used in expressions.
     pub name: String,
     /// Quantity kind.
     pub dimension: Dimension,
     /// Expression text as typed.
     pub expression: String,
-    /// Evaluated value in base units, or the error message.
+    /// Evaluated value in display base units (mm, degrees), or the error message.
     pub value: Result<f64, String>,
     /// Free-text comment.
     pub comment: String,
@@ -295,333 +306,333 @@ pub struct DesignView {
     pub marker: usize,
     /// User and model parameters.
     pub parameters: Vec<Parameter>,
-    /// Sketch being edited, if any (shows the contextual Sketch tab).
+    /// Browser node of the sketch being edited, if any (shows the contextual Sketch tab).
     pub active_sketch: Option<NodeId>,
-    next_id: u64,
-    /// Highest index handed out per name prefix, so deleted names are never reused.
-    name_counters: std::collections::BTreeMap<&'static str, u64>,
 }
 
-/// Ids of well-known folders in [`DesignView::sample`].
-mod folder {
-    pub const BODIES: u64 = 20;
-    pub const SKETCHES: u64 = 30;
-    pub const CONSTRUCTION: u64 = 40;
-    pub const JOINTS: u64 = 50;
+/// Browser node ids.
+///
+/// Fixed rows have small ids; feature rows are `FEATURE + feature id`; body rows are
+/// `BODY + body key` (see [`body_key`]).
+pub mod node {
+    use super::NodeId;
+    /// The root component.
+    pub const ROOT: NodeId = 1;
+    /// "Document Settings".
+    pub const SETTINGS: NodeId = 2;
+    /// "Named Views".
+    pub const NAMED_VIEWS: NodeId = 3;
+    /// The origin folder; its point, axes and planes follow (see [`super::origin_node`]).
+    pub const ORIGIN: NodeId = 10;
+    /// The "Bodies" folder.
+    pub const BODIES: NodeId = 20;
+    /// The "Sketches" folder.
+    pub const SKETCHES: NodeId = 30;
+    /// The "Construction" folder.
+    pub const CONSTRUCTION: NodeId = 40;
+    /// The "Joints" folder.
+    pub const JOINTS: NodeId = 50;
+    /// Offset of feature rows (sketches, construction features).
+    pub const FEATURE: NodeId = 1 << 40;
+    /// Offset of body rows.
+    pub const BODY: NodeId = 2 << 40;
+}
+
+/// What an origin row stands for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OriginItem {
+    /// The origin point.
+    Point,
+    /// An origin axis.
+    Axis(OriginAxis),
+    /// An origin plane.
+    Plane(OriginPlane),
+}
+
+const ORIGIN_ITEMS: [(OriginItem, NodeKind, &str); 7] = [
+    (OriginItem::Point, NodeKind::Point, "O"),
+    (OriginItem::Axis(OriginAxis::X), NodeKind::Axis, "X"),
+    (OriginItem::Axis(OriginAxis::Y), NodeKind::Axis, "Y"),
+    (OriginItem::Axis(OriginAxis::Z), NodeKind::Axis, "Z"),
+    (OriginItem::Plane(OriginPlane::XY), NodeKind::Plane, "XY"),
+    (OriginItem::Plane(OriginPlane::XZ), NodeKind::Plane, "XZ"),
+    (OriginItem::Plane(OriginPlane::YZ), NodeKind::Plane, "YZ"),
+];
+
+/// The browser node of an origin item.
+pub fn origin_node(item: OriginItem) -> NodeId {
+    let i = ORIGIN_ITEMS
+        .iter()
+        .position(|(o, ..)| *o == item)
+        .expect("every origin item is listed");
+    node::ORIGIN + 1 + i as NodeId
+}
+
+/// The origin item behind a browser node.
+pub fn origin_item(id: NodeId) -> Option<OriginItem> {
+    let i = id.checked_sub(node::ORIGIN + 1)?;
+    ORIGIN_ITEMS.get(i as usize).map(|(o, ..)| *o)
+}
+
+/// A compact number for a body, unique in the design.
+pub fn body_key(body: BodyId) -> u64 {
+    (body.feature.0 << 16) | u64::from(body.index & 0xffff)
+}
+
+/// The body with a [`body_key`].
+pub fn body_from_key(key: u64) -> BodyId {
+    BodyId {
+        feature: FeatureId(key >> 16),
+        index: (key & 0xffff) as u32,
+    }
+}
+
+/// The browser node of a feature's own row (sketch or construction feature).
+pub fn feature_node(id: FeatureId) -> NodeId {
+    node::FEATURE + id.0
+}
+
+/// The feature behind a feature row.
+pub fn node_feature(id: NodeId) -> Option<FeatureId> {
+    (node::FEATURE..node::BODY)
+        .contains(&id)
+        .then(|| FeatureId(id - node::FEATURE))
+}
+
+/// The browser node of a body.
+pub fn body_node(body: BodyId) -> NodeId {
+    node::BODY + body_key(body)
+}
+
+/// The body behind a body row.
+pub fn node_body(id: NodeId) -> Option<BodyId> {
+    id.checked_sub(node::BODY).map(body_from_key)
+}
+
+/// A face, edge or vertex of a body as a pickable entity: `(body key << 24) | index`.
+pub fn topo_ref(kind: EntityKind, body: BodyId, index: u32) -> EntityRef {
+    EntityRef::new(kind, (body_key(body) << 24) | u64::from(index & 0xff_ffff))
+}
+
+/// The body and index behind a face, edge or vertex entity.
+pub fn topo_of(entity: EntityRef) -> Option<(BodyId, u32)> {
+    matches!(
+        entity.kind,
+        EntityKind::Face | EntityKind::Edge | EntityKind::Vertex
+    )
+    .then(|| {
+        (
+            body_from_key(entity.id >> 24),
+            (entity.id & 0xff_ffff) as u32,
+        )
+    })
+}
+
+/// Map a model feature kind to the timeline icon kind.
+pub fn feature_kind(kind: &c360_model::FeatureKind) -> FeatureKind {
+    use c360_model::FeatureKind as M;
+    match kind {
+        M::Sketch(_) => FeatureKind::Sketch,
+        M::Extrude(_) => FeatureKind::Extrude,
+        M::Revolve(_) => FeatureKind::Revolve,
+        M::Fillet(_) => FeatureKind::Fillet,
+        M::Chamfer(_) => FeatureKind::Chamfer,
+        M::Shell(_) => FeatureKind::Shell,
+        M::Hole(_) => FeatureKind::Hole,
+        M::RectangularPattern(_) | M::CircularPattern(_) => FeatureKind::Pattern,
+        M::Mirror(_) => FeatureKind::Mirror,
+        M::Combine(_) => FeatureKind::Combine,
+        M::Move(_) => FeatureKind::Move,
+        M::ConstructionPlane(_) | M::ConstructionAxis(_) | M::ConstructionPoint(_) => {
+            FeatureKind::Construction
+        }
+    }
+}
+
+/// The UI length unit of a model unit (millimetres for anything else).
+pub fn length_unit(unit: Unit) -> LengthUnit {
+    match unit {
+        Unit::Centimeter => LengthUnit::Cm,
+        Unit::Meter => LengthUnit::M,
+        Unit::Inch => LengthUnit::In,
+        Unit::Foot => LengthUnit::Ft,
+        _ => LengthUnit::Mm,
+    }
+}
+
+/// The model unit of a UI length unit.
+pub fn model_unit(unit: LengthUnit) -> Unit {
+    match unit {
+        LengthUnit::Mm => Unit::Millimeter,
+        LengthUnit::Cm => Unit::Centimeter,
+        LengthUnit::M => Unit::Meter,
+        LengthUnit::In => Unit::Inch,
+        LengthUnit::Ft => Unit::Foot,
+    }
+}
+
+/// Browser state that survives rebuilding the view: eye toggles and expanded rows.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct NodeStates {
+    /// Rows whose visibility differs from the default.
+    pub visible: BTreeMap<NodeId, bool>,
+    /// Rows whose expansion differs from the default.
+    pub expanded: BTreeMap<NodeId, bool>,
 }
 
 impl DesignView {
-    /// An empty design with the standard folders.
+    /// The view of an empty design.
     pub fn empty(name: &str) -> Self {
-        let mut root = BrowserNode::new(1, NodeKind::Component, name);
+        Self::project(
+            &Document::new(),
+            &Regeneration::default(),
+            name,
+            &NodeStates::default(),
+        )
+    }
+
+    /// Project a document and its regeneration into browser rows, timeline entries and
+    /// parameters.
+    pub fn project(doc: &Document, regen: &Regeneration, name: &str, states: &NodeStates) -> Self {
+        let units = length_unit(doc.settings().length_unit);
+        let mut bodies = BrowserNode::new(node::BODIES, NodeKind::Folder, "Bodies");
+        for (i, body) in regen.bodies.iter().enumerate() {
+            let name = doc
+                .data()
+                .body_names
+                .get(&body.id)
+                .cloned()
+                .unwrap_or_else(|| format!("Body{}", i + 1));
+            bodies
+                .children
+                .push(BrowserNode::new(body_node(body.id), NodeKind::Body, &name));
+        }
+        let mut sketches = BrowserNode::new(node::SKETCHES, NodeKind::Folder, "Sketches");
+        let mut construction =
+            BrowserNode::new(node::CONSTRUCTION, NodeKind::Folder, "Construction");
+        let mut timeline = Vec::new();
+        for &id in doc.timeline() {
+            let Some(n) = doc.feature(id) else { continue };
+            let kind = feature_kind(&n.feature.kind);
+            let row = match kind {
+                FeatureKind::Sketch => Some((&mut sketches, NodeKind::Sketch)),
+                FeatureKind::Construction => Some((&mut construction, NodeKind::Plane)),
+                _ => None,
+            };
+            let node = row.map(|(folder, node_kind)| {
+                let row = BrowserNode::new(feature_node(id), node_kind, &n.feature.name);
+                folder.children.push(row);
+                feature_node(id)
+            });
+            let status = regen.status(id);
+            let health = match status {
+                FeatureStatus::Error(_) => Health::Error,
+                FeatureStatus::Warning(_) => Health::Warning,
+                _ => Health::Ok,
+            };
+            timeline.push(Feature {
+                id,
+                kind,
+                name: n.feature.name.clone(),
+                suppressed: n.suppressed,
+                health,
+                message: status.message().map(str::to_owned),
+                inputs: inputs(doc, &n.feature),
+                node,
+            });
+        }
+        let mut root = BrowserNode::new(node::ROOT, NodeKind::Component, name);
         root.expanded = true;
         root.children = vec![
-            BrowserNode::new(2, NodeKind::DocumentSettings, "Document Settings"),
-            BrowserNode::new(3, NodeKind::NamedViews, "Named Views"),
-            origin_folder(10),
-            BrowserNode::new(folder::BODIES, NodeKind::Folder, "Bodies"),
-            BrowserNode::new(folder::SKETCHES, NodeKind::Folder, "Sketches"),
-            BrowserNode::new(folder::CONSTRUCTION, NodeKind::Folder, "Construction"),
-            BrowserNode::new(folder::JOINTS, NodeKind::Folder, "Joints"),
+            BrowserNode::new(
+                node::SETTINGS,
+                NodeKind::DocumentSettings,
+                "Document Settings",
+            ),
+            BrowserNode::new(node::NAMED_VIEWS, NodeKind::NamedViews, "Named Views"),
+            origin_folder(),
+            bodies,
+            sketches,
+            construction,
+            BrowserNode::new(node::JOINTS, NodeKind::Folder, "Joints"),
         ];
+        // Folders with content start open, like Fusion's.
+        for folder in &mut root.children {
+            if folder.kind == NodeKind::Folder && !folder.children.is_empty() {
+                folder.expanded = true;
+            }
+        }
+        apply_states(&mut root, states);
+
+        let parameters = doc
+            .parameters()
+            .iter()
+            .map(|p| {
+                let dimension = if p.unit.dimension() == c360_model::Dimension::LENGTH {
+                    Dimension::Length
+                } else if p.unit.dimension() == c360_model::Dimension::ANGLE {
+                    Dimension::Angle
+                } else {
+                    Dimension::Scalar
+                };
+                let value = doc
+                    .parameter_value(p.id)
+                    .map(|v| match dimension {
+                        Dimension::Angle => v.to_degrees(),
+                        _ => v,
+                    })
+                    .map_err(|e| e.to_string());
+                let (source, feature) = match p.kind {
+                    ParamKind::User => (ParameterSource::User, None),
+                    ParamKind::Model { owner } => (
+                        ParameterSource::Model,
+                        owner
+                            .and_then(|f| doc.feature(f))
+                            .map(|n| n.feature.name.clone()),
+                    ),
+                };
+                Parameter {
+                    id: p.id,
+                    name: p.name.clone(),
+                    dimension,
+                    expression: p.expression.clone(),
+                    value,
+                    comment: p.comment.clone(),
+                    favorite: p.favorite,
+                    source,
+                    feature,
+                }
+            })
+            .collect();
+
         Self {
             name: name.to_owned(),
-            units: LengthUnit::Mm,
+            units,
             root,
-            timeline: Vec::new(),
-            marker: 0,
-            parameters: Vec::new(),
+            timeline,
+            marker: doc.marker(),
+            parameters,
             active_sketch: None,
-            next_id: 1000,
-            name_counters: Default::default(),
-        }
-    }
-
-    /// A small bracket design with a populated browser, timeline and parameters.
-    pub fn sample() -> Self {
-        let mut d = Self::empty("Bracket v3");
-        d.add_user_parameter("width", "40 mm", "Overall width");
-        d.add_user_parameter("height", "width * 0.75", "Overall height");
-        d.add_user_parameter("thickness", "4 mm", "");
-        d.add_user_parameter("hole_dia", "6.5 mm", "M6 clearance");
-        let steps: [(FeatureKind, &str, &[(&str, &str)]); 10] = [
-            (FeatureKind::Sketch, "create_sketch", &[("Plane", "XY")]),
-            (
-                FeatureKind::Extrude,
-                "extrude",
-                &[("Distance", "thickness")],
-            ),
-            (FeatureKind::Sketch, "create_sketch", &[("Plane", "XZ")]),
-            (FeatureKind::Extrude, "extrude", &[("Distance", "height")]),
-            (FeatureKind::Fillet, "fillet", &[("Radius", "2 mm")]),
-            (FeatureKind::Hole, "hole", &[("Diameter", "hole_dia")]),
-            (
-                FeatureKind::Pattern,
-                "rectangular_pattern",
-                &[("Quantity", "2")],
-            ),
-            (FeatureKind::Chamfer, "chamfer", &[("Distance", "0.5 mm")]),
-            (
-                FeatureKind::Construction,
-                "offset_plane",
-                &[("Distance", "20 mm")],
-            ),
-            (FeatureKind::Sketch, "create_sketch", &[("Plane", "Plane1")]),
-        ];
-        for (kind, command, inputs) in steps {
-            let inputs = inputs
-                .iter()
-                .map(|(l, v)| ((*l).to_owned(), (*v).to_owned()))
-                .collect();
-            d.add_feature(kind, command, inputs);
-        }
-        d.timeline[7].health = Health::Warning;
-        if let Some(sketch) = d.root.find_mut(folder::SKETCHES) {
-            sketch.expanded = true;
-        }
-        if let Some(bodies) = d.root.find_mut(folder::BODIES) {
-            bodies.expanded = true;
-        }
-        let mut bolt = BrowserNode::new(d.alloc_id(), NodeKind::Component, "M6 Bolt:1");
-        let bolt_bodies = d.alloc_id();
-        let bolt_body = d.alloc_id();
-        let bolt_origin = d.alloc_ids(ORIGIN_IDS);
-        bolt.children = vec![origin_folder(bolt_origin), {
-            let mut f = BrowserNode::new(bolt_bodies, NodeKind::Folder, "Bodies");
-            f.children
-                .push(BrowserNode::new(bolt_body, NodeKind::Body, "Bolt"));
-            f
-        }];
-        d.root.children.push(bolt);
-        let joint = BrowserNode::new(d.alloc_id(), NodeKind::Joint, "Rigid1");
-        if let Some(joints) = d.root.find_mut(folder::JOINTS) {
-            joints.children.push(joint);
-        }
-        d
-    }
-
-    fn alloc_id(&mut self) -> u64 {
-        self.alloc_ids(1)
-    }
-
-    /// Reserve `n` consecutive ids and return the first.
-    fn alloc_ids(&mut self, n: u64) -> u64 {
-        let first = self.next_id + 1;
-        self.next_id += n;
-        first
-    }
-
-    /// A fresh `{prefix}{n}` name: above every index used so far by features, browser
-    /// nodes and parameters, including deleted ones, so references never silently
-    /// re-attach to a new object.
-    fn unique_name(&mut self, prefix: &'static str) -> String {
-        let mut max = self.name_counters.get(prefix).copied().unwrap_or(0);
-        max = max.max(max_index(
-            self.timeline.iter().map(|f| f.name.as_str()),
-            prefix,
-        ));
-        max = max.max(max_index(
-            self.parameters.iter().map(|p| p.name.as_str()),
-            prefix,
-        ));
-        max = max.max(max_node_index(&self.root, prefix));
-        let n = max.saturating_add(1);
-        self.name_counters.insert(prefix, n);
-        format!("{prefix}{n}")
-    }
-
-    /// Insert a feature at the rollback marker and create its browser node.
-    ///
-    /// Returns the new feature's id.
-    pub fn add_feature(
-        &mut self,
-        kind: FeatureKind,
-        command: &'static str,
-        inputs: Vec<(String, String)>,
-    ) -> u64 {
-        let prefix = match kind {
-            FeatureKind::Sketch => "Sketch",
-            FeatureKind::Extrude => "Extrude",
-            FeatureKind::Revolve => "Revolve",
-            FeatureKind::Sweep => "Sweep",
-            FeatureKind::Loft => "Loft",
-            FeatureKind::Hole => "Hole",
-            FeatureKind::Fillet => "Fillet",
-            FeatureKind::Chamfer => "Chamfer",
-            FeatureKind::Shell => "Shell",
-            FeatureKind::Combine => "Combine",
-            FeatureKind::Move => "Move",
-            FeatureKind::Pattern => "Pattern",
-            FeatureKind::Mirror => "Mirror",
-            FeatureKind::Primitive => "Body",
-            FeatureKind::Construction => "Plane",
-            FeatureKind::Component => "Component",
-            FeatureKind::Joint => "Joint",
-            FeatureKind::Other => "Feature",
-        };
-        let name = self.unique_name(prefix);
-        let node = match kind {
-            FeatureKind::Sketch => Some((folder::SKETCHES, NodeKind::Sketch, name.clone())),
-            FeatureKind::Construction => {
-                Some((folder::CONSTRUCTION, NodeKind::Plane, name.clone()))
-            }
-            FeatureKind::Joint => Some((folder::JOINTS, NodeKind::Joint, name.clone())),
-            FeatureKind::Extrude
-            | FeatureKind::Revolve
-            | FeatureKind::Sweep
-            | FeatureKind::Loft
-            | FeatureKind::Primitive => {
-                Some((folder::BODIES, NodeKind::Body, self.unique_name("Body")))
-            }
-            _ => None,
-        };
-        let node = node.map(|(parent, node_kind, node_name)| {
-            let id = self.alloc_id();
-            let parent = match self.root.find_mut(parent) {
-                Some(p) => p,
-                None => &mut self.root,
-            };
-            parent
-                .children
-                .push(BrowserNode::new(id, node_kind, &node_name));
-            id
-        });
-        let id = self.alloc_id();
-        let feature = Feature {
-            id,
-            kind,
-            name: name.clone(),
-            suppressed: false,
-            health: Health::Ok,
-            command,
-            inputs,
-            node,
-        };
-        let at = self.marker.min(self.timeline.len());
-        self.timeline.insert(at, feature);
-        self.marker = at + 1;
-        if kind != FeatureKind::Sketch {
-            self.add_model_parameters(&name);
-        }
-        id
-    }
-
-    /// Replace the inputs of an existing feature ("Edit Feature").
-    pub fn edit_feature(&mut self, id: u64, inputs: Vec<(String, String)>) -> bool {
-        match self.timeline.iter_mut().find(|f| f.id == id) {
-            Some(f) => {
-                f.inputs = inputs;
-                true
-            }
-            None => false,
-        }
-    }
-
-    /// Delete a feature and the browser node it produced.
-    pub fn delete_feature(&mut self, id: u64) -> bool {
-        let Some(i) = self.timeline.iter().position(|f| f.id == id) else {
-            return false;
-        };
-        let feature = self.timeline.remove(i);
-        if i < self.marker {
-            self.marker -= 1;
-        }
-        if let Some(node) = feature.node {
-            self.root.remove(node);
-            if self.active_sketch == Some(node) {
-                self.active_sketch = None;
-            }
-        }
-        self.parameters
-            .retain(|p| p.feature.as_deref() != Some(feature.name.as_str()));
-        self.recompute_parameters();
-        true
-    }
-
-    /// Move the rollback marker, clamped to the timeline.
-    pub fn set_marker(&mut self, marker: usize) {
-        self.marker = marker.min(self.timeline.len());
-    }
-
-    /// Rename a browser node. Returns `false` if it does not exist, is not renamable or
-    /// the name is blank.
-    pub fn rename_node(&mut self, id: NodeId, name: &str) -> bool {
-        let name = name.trim();
-        match self.root.find_mut(id) {
-            Some(node) if node.renamable() && !name.is_empty() => {
-                node.name = name.to_owned();
-                if id == self.root.id {
-                    self.name = name.to_owned();
-                }
-                true
-            }
-            _ => false,
-        }
-    }
-
-    /// Toggle a node's visibility eye.
-    pub fn toggle_visibility(&mut self, id: NodeId) {
-        if let Some(node) = self.root.find_mut(id)
-            && node.kind.has_visibility()
-        {
-            node.visible = !node.visible;
         }
     }
 
     /// Display name of an entity, for selection fields.
     pub fn entity_name(&self, entity: EntityRef) -> String {
         match self.root.find(entity.id) {
-            Some(node) => node.name.clone(),
-            None => format!("{} {}", entity.kind.names().0, entity.id),
+            Some(node) if node.kind.entity_kind() == Some(entity.kind) => node.name.clone(),
+            _ => {
+                let (kind, _) = entity.kind.names();
+                let mut c = kind.chars();
+                let kind: String = c
+                    .next()
+                    .map(|f| f.to_uppercase().chain(c).collect())
+                    .unwrap_or_default();
+                kind
+            }
         }
     }
 
-    /// Add a user parameter and recompute all parameter values.
-    pub fn add_user_parameter(&mut self, name: &str, expression: &str, comment: &str) {
-        self.parameters.push(Parameter {
-            name: name.to_owned(),
-            dimension: Dimension::Length,
-            expression: expression.to_owned(),
-            value: Err(String::new()),
-            comment: comment.to_owned(),
-            favorite: false,
-            source: ParameterSource::User,
-            feature: None,
-        });
-        self.recompute_parameters();
-    }
-
-    fn add_model_parameters(&mut self, feature: &str) {
-        let name = self.unique_name("d");
-        // The feature's first input that evaluates as a length becomes its dimension.
-        let lookup = |name: &str| self.parameter_value(name);
-        let expression = self
-            .timeline
-            .iter()
-            .find(|f| f.name == feature)
-            .and_then(|f| {
-                // Bare numbers are skipped: they are as likely to be counts as lengths.
-                f.inputs.iter().find(|(_, v)| {
-                    v.chars().any(char::is_alphabetic)
-                        && units::evaluate(v, Dimension::Length, self.units, &lookup).is_ok()
-                })
-            })
-            .map(|(_, v)| v.clone())
-            .unwrap_or_else(|| "10 mm".to_owned());
-        self.parameters.push(Parameter {
-            name,
-            dimension: Dimension::Length,
-            expression,
-            value: Err(String::new()),
-            comment: String::new(),
-            favorite: false,
-            source: ParameterSource::Model,
-            feature: Some(feature.to_owned()),
-        });
-        self.recompute_parameters();
-    }
-
-    /// Look up a parameter value by name (base units).
+    /// Look up a parameter value by name (mm or degrees).
     pub fn parameter_value(&self, name: &str) -> Option<f64> {
         self.parameters
             .iter()
@@ -629,76 +640,111 @@ impl DesignView {
             .and_then(|p| p.value.as_ref().ok().copied())
     }
 
-    /// Re-evaluate every parameter expression, resolving references in any order.
-    ///
-    /// Parameters in a reference cycle, or referring to failed parameters, get an error.
-    pub fn recompute_parameters(&mut self) {
-        for p in &mut self.parameters {
-            p.value = Err("unresolved".to_owned());
-        }
-        // Each pass resolves at least one parameter or stops; n passes suffice.
-        for _ in 0..=self.parameters.len() {
-            let mut progressed = false;
-            for i in 0..self.parameters.len() {
-                if self.parameters[i].value.is_ok() {
-                    continue;
-                }
-                let resolved = |name: &str| self.parameter_value(name);
-                let p = &self.parameters[i];
-                let result = units::evaluate(&p.expression, p.dimension, self.units, &resolved);
-                match result {
-                    Ok(v) => {
-                        self.parameters[i].value = Ok(v);
-                        progressed = true;
-                    }
-                    Err(e) => self.parameters[i].value = Err(e.to_string()),
-                }
+    /// Whether a browser row is shown (its eye and every parent's eye are open).
+    pub fn is_visible(&self, id: NodeId) -> bool {
+        fn walk(node: &BrowserNode, id: NodeId) -> Option<bool> {
+            if node.id == id {
+                return Some(node.visible);
             }
-            if !progressed {
-                break;
-            }
+            node.children
+                .iter()
+                .find_map(|c| walk(c, id))
+                .map(|v| v && (node.visible || !node.kind.has_visibility()))
         }
+        walk(&self.root, id).unwrap_or(false)
     }
 }
 
-/// Ids used by [`origin_folder`]: the folder plus its seven children.
-const ORIGIN_IDS: u64 = 8;
-
-/// The largest `n` among names of the form `{prefix}{n}`, or 0.
-fn max_index<'a>(names: impl Iterator<Item = &'a str>, prefix: &str) -> u64 {
-    names
-        .filter_map(|n| n.strip_prefix(prefix)?.parse::<u64>().ok())
-        .max()
-        .unwrap_or(0)
+/// Short descriptions of a feature's inputs for the timeline tooltip.
+fn inputs(doc: &Document, feature: &c360_model::Feature) -> Vec<(String, String)> {
+    use c360_model::FeatureKind as M;
+    let param = |p: c360_model::ParamId| {
+        doc.parameters()
+            .get(p)
+            .map_or_else(String::new, |p| p.expression.clone())
+    };
+    match &feature.kind {
+        M::Sketch(s) => vec![(
+            "Plane".into(),
+            match &s.plane {
+                c360_model::PlaneRef::Origin { plane, .. } => format!("{plane:?}"),
+                c360_model::PlaneRef::Construction(f) => doc
+                    .feature(*f)
+                    .map_or_else(|| "plane".into(), |n| n.feature.name.clone()),
+                c360_model::PlaneRef::Face(_) => "Face".into(),
+            },
+        )],
+        M::Extrude(e) => {
+            let mut v = vec![("Operation".into(), format!("{:?}", e.operation))];
+            match &e.extent {
+                c360_model::feature::ExtrudeExtent::Distance { distance } => {
+                    v.push(("Distance".into(), param(*distance)));
+                }
+                c360_model::feature::ExtrudeExtent::Symmetric { distance, .. } => {
+                    v.push(("Symmetric".into(), param(*distance)));
+                }
+                c360_model::feature::ExtrudeExtent::TwoSides { first, second } => {
+                    v.push(("Side 1".into(), param(*first)));
+                    v.push(("Side 2".into(), param(*second)));
+                }
+                c360_model::feature::ExtrudeExtent::All => v.push(("Extent".into(), "All".into())),
+                c360_model::feature::ExtrudeExtent::ToObject { .. } => {
+                    v.push(("Extent".into(), "To object".into()));
+                }
+            }
+            v
+        }
+        M::Revolve(r) => {
+            let mut v = vec![("Operation".into(), format!("{:?}", r.operation))];
+            match &r.extent {
+                c360_model::feature::RevolveExtent::Full => {
+                    v.push(("Angle".into(), "360 deg".into()));
+                }
+                c360_model::feature::RevolveExtent::Angle { angle }
+                | c360_model::feature::RevolveExtent::Symmetric { angle } => {
+                    v.push(("Angle".into(), param(*angle)));
+                }
+                c360_model::feature::RevolveExtent::TwoSides { first, second } => {
+                    v.push(("Angle 1".into(), param(*first)));
+                    v.push(("Angle 2".into(), param(*second)));
+                }
+            }
+            v
+        }
+        _ => feature
+            .parameter_slots()
+            .iter()
+            .map(|s| {
+                let name = doc
+                    .parameters()
+                    .get(s.param)
+                    .map_or_else(String::new, |p| p.name.clone());
+                (name, param(s.param))
+            })
+            .collect(),
+    }
 }
 
-fn max_node_index(node: &BrowserNode, prefix: &str) -> u64 {
-    let own = max_index(std::iter::once(node.name.as_str()), prefix);
-    node.children
-        .iter()
-        .map(|c| max_node_index(c, prefix))
-        .fold(own, u64::max)
+fn apply_states(node: &mut BrowserNode, states: &NodeStates) {
+    if let Some(&v) = states.visible.get(&node.id) {
+        node.visible = v;
+    }
+    if let Some(&e) = states.expanded.get(&node.id) {
+        node.expanded = e;
+    }
+    for c in &mut node.children {
+        apply_states(c, states);
+    }
 }
 
-/// The origin folder at `id` with its point, axes and planes at `id + 1 ..= id + 7`.
-fn origin_folder(id: NodeId) -> BrowserNode {
-    let mut origin = BrowserNode::new(id, NodeKind::Origin, "Origin");
+fn origin_folder() -> BrowserNode {
+    let mut origin = BrowserNode::new(node::ORIGIN, NodeKind::Origin, "Origin");
     origin.visible = false;
-    let items = [
-        (NodeKind::Point, "O"),
-        (NodeKind::Axis, "X"),
-        (NodeKind::Axis, "Y"),
-        (NodeKind::Axis, "Z"),
-        (NodeKind::Plane, "XY"),
-        (NodeKind::Plane, "XZ"),
-        (NodeKind::Plane, "YZ"),
-    ];
-    origin.children = items
+    origin.children = ORIGIN_ITEMS
         .iter()
-        .zip(1..)
-        .map(|((kind, name), i)| BrowserNode {
+        .map(|(item, kind, name)| BrowserNode {
             builtin: true,
-            ..BrowserNode::new(id + i, *kind, name)
+            ..BrowserNode::new(origin_node(*item), *kind, name)
         })
         .collect();
     origin
@@ -707,152 +753,74 @@ fn origin_folder(id: NodeId) -> BrowserNode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use c360_model::naming::OriginPlane;
+    use c360_model::sketch::SketchData;
+    use c360_model::{Feature as ModelFeature, FeatureKind as ModelKind, PlaneRef};
 
-    #[test]
-    fn sample_is_populated() {
-        let d = DesignView::sample();
-        assert_eq!(d.timeline.len(), 10);
-        assert_eq!(d.marker, 10);
-        let sketches = d.root.find(folder::SKETCHES).unwrap();
-        assert_eq!(sketches.children.len(), 3);
-        let bodies = d.root.find(folder::BODIES).unwrap();
-        assert_eq!(bodies.children.len(), 2);
-        assert!(
-            d.parameters.iter().all(|p| p.value.is_ok()),
-            "{:?}",
-            d.parameters
-        );
-        assert_eq!(d.parameter_value("height"), Some(30.0));
+    fn doc_with_sketch() -> (Document, FeatureId) {
+        let mut doc = Document::new();
+        let mut data = SketchData::new(PlaneRef::Origin {
+            component: doc.root_component(),
+            plane: OriginPlane::XY,
+        });
+        data.add_rectangle([0.0, 0.0], [10.0, 5.0]);
+        let id = doc
+            .add_feature(ModelFeature {
+                name: String::new(),
+                component: doc.root_component(),
+                kind: ModelKind::Sketch(data),
+            })
+            .unwrap();
+        (doc, id)
     }
 
     #[test]
-    fn features_insert_at_marker() {
-        let mut d = DesignView::sample();
-        d.set_marker(2);
-        d.add_feature(FeatureKind::Fillet, "fillet", vec![]);
-        assert_eq!(d.timeline[2].name, "Fillet2");
-        assert_eq!(d.marker, 3);
-        d.set_marker(99);
-        assert_eq!(d.marker, d.timeline.len());
+    fn empty_design_has_the_standard_rows() {
+        let d = DesignView::empty("Untitled");
+        assert_eq!(d.root.children.len(), 7);
+        assert!(d.timeline.is_empty());
+        let xy = origin_node(OriginItem::Plane(OriginPlane::XY));
+        assert_eq!(d.root.find(xy).unwrap().name, "XY");
+        assert_eq!(origin_item(xy), Some(OriginItem::Plane(OriginPlane::XY)));
     }
 
     #[test]
-    fn deleting_a_feature_removes_its_node_and_parameters() {
-        let mut d = DesignView::sample();
-        let extrude = d.timeline[1].clone();
-        let node = extrude.node.unwrap();
-        assert!(d.root.find(node).is_some());
-        assert!(d.delete_feature(extrude.id));
-        assert!(d.root.find(node).is_none());
-        assert_eq!(d.marker, 9);
-        assert!(
-            d.parameters
-                .iter()
-                .all(|p| p.feature.as_deref() != Some("Extrude1"))
-        );
-        assert!(!d.delete_feature(extrude.id));
+    fn projection_lists_features_bodies_and_parameters() {
+        let (mut doc, sketch) = doc_with_sketch();
+        doc.add_user_parameter("w", "2 in", Unit::Inch, "width")
+            .unwrap();
+        let regen = c360_model::regenerate(&doc, &c360_kernel::RustKernel);
+        let d = DesignView::project(&doc, &regen, "Part", &NodeStates::default());
+        assert_eq!(d.timeline.len(), 1);
+        assert_eq!(d.timeline[0].name, "Sketch1");
+        assert_eq!(d.timeline[0].health, Health::Ok);
+        let row = d.root.find(feature_node(sketch)).unwrap();
+        assert_eq!(row.kind, NodeKind::Sketch);
+        assert_eq!(node_feature(row.id), Some(sketch));
+        assert_eq!(d.parameter_value("w"), Some(50.8));
+        assert!(d.is_visible(row.id));
     }
 
     #[test]
-    fn rename_rules() {
-        let mut d = DesignView::sample();
-        let body = d.timeline[1].node.unwrap();
-        assert!(d.rename_node(body, "  Base plate "));
-        assert_eq!(d.root.find(body).unwrap().name, "Base plate");
-        assert!(!d.rename_node(body, "   "));
-        assert!(!d.rename_node(2, "Settings"), "folders are not renamable");
-        assert!(!d.rename_node(15, "Ground"), "origin planes are built in");
-        assert!(d.rename_node(1, "Bracket v4"));
-        assert_eq!(d.name, "Bracket v4");
+    fn node_states_survive_rebuilds() {
+        let (doc, sketch) = doc_with_sketch();
+        let regen = c360_model::regenerate(&doc, &c360_kernel::RustKernel);
+        let mut states = NodeStates::default();
+        states.visible.insert(feature_node(sketch), false);
+        states.visible.insert(node::ORIGIN, true);
+        let d = DesignView::project(&doc, &regen, "Part", &states);
+        assert!(!d.is_visible(feature_node(sketch)));
+        assert!(d.is_visible(origin_node(OriginItem::Plane(OriginPlane::XZ))));
     }
 
     #[test]
-    fn parameter_cycles_and_forward_references() {
-        let mut d = DesignView::empty("t");
-        d.add_user_parameter("a", "b * 2", "");
-        d.add_user_parameter("b", "5 mm", "");
-        assert_eq!(d.parameter_value("a"), Some(10.0));
-        d.add_user_parameter("c", "e + 1 mm", "");
-        d.add_user_parameter("e", "c + 1 mm", "");
-        assert!(d.parameters[2].value.is_err());
-        assert!(d.parameters[3].value.is_err());
-    }
-
-    #[test]
-    fn ids_and_names_stay_unique_after_deletes() {
-        let mut d = DesignView::sample();
-        let mut ids = Vec::new();
-        fn walk(n: &BrowserNode, ids: &mut Vec<NodeId>) {
-            ids.push(n.id);
-            n.children.iter().for_each(|c| walk(c, ids));
-        }
-        walk(&d.root, &mut ids);
-        let count = ids.len();
-        ids.sort_unstable();
-        ids.dedup();
-        assert_eq!(ids.len(), count, "duplicate node ids in the sample");
-
-        let first_extrude = d.timeline[1].id;
-        d.delete_feature(first_extrude);
-        let id = d.add_feature(
-            FeatureKind::Extrude,
-            "extrude",
-            vec![
-                ("Profile".into(), "Sketch1".into()),
-                ("Distance".into(), "thickness * 3".into()),
-            ],
-        );
-        let f = d.timeline.iter().find(|f| f.id == id).unwrap();
-        assert_eq!(f.name, "Extrude3");
-        let body = d.root.find(f.node.unwrap()).unwrap();
-        assert_eq!(body.name, "Body3");
-        let param = d.parameters.last().unwrap();
-        assert_eq!(
-            param.expression, "thickness * 3",
-            "selection inputs are skipped"
-        );
-        assert_eq!(param.value, Ok(12.0));
-        // Deleting the newest feature does not free its name either.
-        d.delete_feature(id);
-        let again = d.add_feature(FeatureKind::Extrude, "extrude", vec![]);
-        assert_eq!(
-            d.timeline.iter().find(|f| f.id == again).unwrap().name,
-            "Extrude4"
-        );
-        // Names taken by renamed nodes are skipped.
-        let sketch = d.timeline[0].node.unwrap();
-        d.rename_node(sketch, "Sketch9");
-        let s = d.add_feature(FeatureKind::Sketch, "create_sketch", vec![]);
-        assert_eq!(
-            d.timeline.iter().find(|f| f.id == s).unwrap().name,
-            "Sketch10"
-        );
-        d.rename_node(sketch, &format!("Body{}", u64::MAX));
-        d.add_feature(FeatureKind::Primitive, "box", vec![]);
-        let mut names: Vec<_> = d.parameters.iter().map(|p| p.name.clone()).collect();
-        names.sort();
-        let n = names.len();
-        names.dedup();
-        assert_eq!(names.len(), n, "duplicate parameter names");
-    }
-
-    #[test]
-    fn deleting_the_active_sketch_leaves_sketch_mode() {
-        let mut d = DesignView::sample();
-        let id = d.add_feature(FeatureKind::Sketch, "create_sketch", vec![]);
-        let node = d.timeline.iter().find(|f| f.id == id).unwrap().node;
-        d.active_sketch = node;
-        d.delete_feature(id);
-        assert_eq!(d.active_sketch, None);
-    }
-
-    #[test]
-    fn visibility_toggles() {
-        let mut d = DesignView::sample();
-        let body = d.timeline[1].node.unwrap();
-        d.toggle_visibility(body);
-        assert!(!d.root.find(body).unwrap().visible);
-        d.toggle_visibility(2);
-        assert!(d.root.find(2).unwrap().visible, "settings have no eye");
+    fn body_keys_round_trip() {
+        let b = BodyId {
+            feature: FeatureId(77),
+            index: 3,
+        };
+        assert_eq!(body_from_key(body_key(b)), b);
+        assert_eq!(node_body(body_node(b)), Some(b));
+        assert_eq!(node_feature(body_node(b)), None);
     }
 }

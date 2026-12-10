@@ -47,12 +47,12 @@ fn left(shell: &mut Shell, ui: &mut egui::Ui, palette: &Palette) {
     if icon_button(ui, icons::FLOPPY_DISK, 15.0, palette.text, "Save (Ctrl+S)").clicked() {
         shell.run_action(&ctx, Action::Save);
     }
-    let undo_tip = match shell.history.undo_label() {
+    let undo_tip = match shell.document.history().undo_label() {
         Some(label) => format!("Undo {label} (Ctrl+Z)"),
         None => "Undo (Ctrl+Z)".to_owned(),
     };
-    let can_undo = shell.history.undo_label().is_some();
-    let can_redo = shell.history.redo_label().is_some();
+    let can_undo = shell.document.history().undo_label().is_some();
+    let can_redo = shell.document.history().redo_label().is_some();
     if ui
         .add_enabled_ui(can_undo, |ui| {
             icon_button(
@@ -88,13 +88,7 @@ fn left(shell: &mut Shell, ui: &mut egui::Ui, palette: &Palette) {
 fn file_menu(shell: &mut Shell, ui: &mut egui::Ui) {
     let ctx = ui.ctx().clone();
     if ui.button(format!("{}  New Design", icons::FILE)).clicked() {
-        shell.cancel_active();
-        let before = std::mem::replace(
-            &mut shell.design,
-            crate::design::DesignView::empty("Untitled"),
-        );
-        shell.history.record("New Design", before);
-        shell.selection.clear();
+        shell.replace_document(c360_model::Document::new(), "Untitled");
     }
     if ui
         .button(format!("{}  Open…", icons::FOLDER_OPEN))
@@ -140,7 +134,7 @@ fn document_tab(shell: &mut Shell, ui: &mut egui::Ui, palette: &Palette) {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(icons::CUBE).color(palette.accent));
                 ui.label(RichText::new(&shell.design.name).strong());
-                if shell.history.undo_label().is_some() {
+                if shell.document.history().undo_label().is_some() {
                     ui.label(RichText::new("•").color(palette.text_weak))
                         .on_hover_text("Unsaved changes");
                 }

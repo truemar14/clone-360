@@ -39,7 +39,8 @@ pub(super) fn show(shell: &mut Shell, ctx: &egui::Context, viewport: egui::Rect)
             cmd.update(
                 ui,
                 &mut CommandContext {
-                    design: &mut shell.design,
+                    design: &shell.design,
+                    document: &mut shell.document,
                     selection: &mut shell.selection,
                     message: &mut message,
                 },
@@ -70,6 +71,8 @@ pub(super) fn show(shell: &mut Shell, ctx: &egui::Context, viewport: egui::Rect)
     if let Some(m) = message {
         shell.notify(ctx, m);
     }
+    // Commands may edit the document while their dialog is open (live previews).
+    shell.sync();
     shell.active = Some(cmd);
     if cancel {
         shell.cancel_active();

@@ -14,7 +14,7 @@ use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use c360_render::glam::DVec2;
 use c360_render::{
-    Camera, FrameInput, MeshData, Modifiers, NavAction, NavigationController, OrbitMode, PickHit,
+    Camera, FrameInput, Modifiers, NavAction, NavigationController, OrbitMode, PickHit,
     PickOptions, PointerButton, Projection, Scene, SceneItem, StandardView, ViewOptions,
     ViewportRenderer, VisualStyle, pick, view_cube_hit,
 };
@@ -33,8 +33,13 @@ pub struct ViewportResponse {
     pub response: egui::Response,
     /// The item under the cursor, if any.
     pub hovered: Option<PickHit>,
-    /// Whether a click changed the selection this frame.
-    pub selection_changed: bool,
+    /// A primary click outside the ViewCube: what was under it (if anything) and whether
+    /// Ctrl or Shift was held. The caller decides what the click selects.
+    pub click: Option<(Option<PickHit>, bool)>,
+    /// Cursor position in physical pixels from the viewport's top-left, if over it.
+    pub cursor: Option<DVec2>,
+    /// Viewport size in physical pixels.
+    pub size: DVec2,
 }
 
 /// The viewport panel. See the [module docs](self).
@@ -73,7 +78,7 @@ struct HoverKey {
 impl ViewportPanel {
     /// Create the panel and register its GPU renderer with eframe's wgpu renderer.
     ///
-    /// The scene starts with a placeholder cube until the model feeds real bodies through
+    /// The scene starts empty; the app fills it from the regenerated document through
     /// [`ViewportPanel::scene_mut`].
     pub fn new(render_state: &egui_wgpu::RenderState) -> Self {
         let renderer = ViewportRenderer::new(
@@ -86,13 +91,8 @@ impl ViewportPanel {
             .write()
             .callback_resources
             .insert(renderer);
-        let mut scene = Scene::new();
-        let cube = MeshData::cuboid([-25.0, 0.0, -25.0].into(), [25.0, 50.0, 25.0].into());
-        if let Err(err) = scene.add_body(&cube) {
-            log::error!("placeholder body rejected: {err}");
-        }
         Self {
-            scene: Arc::new(RwLock::new(scene)),
+            scene: Arc::new(RwLock::new(Scene::new())),
             camera: Camera::new(),
             navigation: NavigationController::new(),
             options: ViewOptions::default(),
@@ -281,7 +281,7 @@ impl ViewportPanel {
                 .then(|| view_cube_hit(&self.camera, c, size_px, ppp))
                 .flatten()
         });
-        let mut selection_changed = false;
+        let mut click = None;
 
         // Navigation drags.
         let button = [
@@ -354,25 +354,10 @@ impl ViewportPanel {
                 let hit = cursor.and_then(|c| {
                     pick(&self.scene(), &self.camera, c, viewport, &self.pick_options)
                 });
-                let shared = Arc::clone(&self.scene);
-                let mut scene = shared.write().unwrap_or_else(|e| e.into_inner());
-                let selected = &mut scene.selection.selected;
-                match hit.map(|h| h.item) {
-                    Some(item) if mods.ctrl || mods.shift => {
-                        if !selected.remove(&item) {
-                            selected.insert(item);
-                            self.last_selected = Some(item);
-                        }
-                    }
-                    Some(item) => {
-                        selected.clear();
-                        selected.insert(item);
-                        self.last_selected = Some(item);
-                    }
-                    None if !(mods.ctrl || mods.shift) => selected.clear(),
-                    None => {}
+                if let Some(h) = hit {
+                    self.last_selected = Some(h.item);
                 }
-                selection_changed = true;
+                click = Some((hit, mods.ctrl || mods.shift));
             }
         }
 
@@ -428,7 +413,9 @@ impl ViewportPanel {
         ViewportResponse {
             response,
             hovered: self.hovered,
-            selection_changed,
+            click,
+            cursor,
+            size: viewport,
         }
     }
 }

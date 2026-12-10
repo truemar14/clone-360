@@ -2,9 +2,10 @@
 
 use egui::{Align, Layout, RichText, Sense, Stroke, Vec2};
 
+use c360_model::FeatureId;
+
 use super::Shell;
 use super::widgets::icon_button;
-use crate::command::{DialogCommand, registry};
 use crate::design::Health;
 use crate::icons;
 use crate::selection::PickMode;
@@ -16,7 +17,7 @@ const CELL: Vec2 = Vec2::new(26.0, 24.0);
 
 #[derive(Debug, Default)]
 pub(super) struct TimelineState {
-    selected: Option<u64>,
+    selected: Option<FeatureId>,
     playing: bool,
     last_step: f64,
 }
@@ -24,10 +25,10 @@ pub(super) struct TimelineState {
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum TimelineAction {
     SetMarker(usize),
-    Select(u64),
-    Edit(u64),
-    ToggleSuppress(u64),
-    Delete(u64),
+    Select(FeatureId),
+    Edit(FeatureId),
+    ToggleSuppress(FeatureId),
+    Delete(FeatureId),
 }
 
 pub(super) fn show(shell: &mut Shell, ui: &mut egui::Ui) {
@@ -194,6 +195,9 @@ fn features(
                             }
                             Health::Ok => {}
                         }
+                        if let Some(message) = &feature.message {
+                            ui.label(message);
+                        }
                         ui.weak("Double-click to edit");
                     });
                     if response.clicked() {
@@ -288,7 +292,8 @@ fn advance_playback(shell: &mut Shell, ctx: &egui::Context) {
         if shell.design.marker >= shell.design.timeline.len() {
             shell.timeline.playing = false;
         } else {
-            shell.design.set_marker(shell.design.marker + 1);
+            let next = shell.design.marker + 1;
+            shell.edit_document(ctx, |d| d.set_marker(next));
         }
     }
     ctx.request_repaint_after(std::time::Duration::from_secs_f64(PLAY_STEP));
@@ -297,7 +302,7 @@ fn advance_playback(shell: &mut Shell, ctx: &egui::Context) {
 fn apply(shell: &mut Shell, ctx: &egui::Context, actions: Vec<TimelineAction>) {
     for action in actions {
         match action {
-            TimelineAction::SetMarker(m) => shell.design.set_marker(m),
+            TimelineAction::SetMarker(m) => shell.edit_document(ctx, |d| d.set_marker(m)),
             TimelineAction::Select(id) => {
                 shell.timeline.selected = Some(id);
                 let node = shell
@@ -314,27 +319,13 @@ fn apply(shell: &mut Shell, ctx: &egui::Context, actions: Vec<TimelineAction>) {
                     shell.selection.pick(entity, mode);
                 }
             }
-            TimelineAction::Edit(id) => {
-                let Some(feature) = shell.design.timeline.iter().find(|f| f.id == id) else {
-                    continue;
-                };
-                match registry::find(feature.command) {
-                    Some(spec) => {
-                        let cmd = DialogCommand::edit(spec, feature);
-                        shell.start(ctx, Box::new(cmd));
-                    }
-                    None => shell.notify(ctx, format!("{} cannot be edited", feature.name)),
-                }
+            TimelineAction::Edit(id) => shell.edit_feature(ctx, id),
+            TimelineAction::ToggleSuppress(id) => {
+                let suppressed = shell.document.feature(id).is_some_and(|n| n.suppressed);
+                shell.edit_document(ctx, |d| d.set_suppressed(id, !suppressed));
             }
-            TimelineAction::ToggleSuppress(id) => shell.edit("Suppress", |d| {
-                if let Some(f) = d.timeline.iter_mut().find(|f| f.id == id) {
-                    f.suppressed = !f.suppressed;
-                }
-            }),
             TimelineAction::Delete(id) => {
-                shell.edit("Delete", |d| {
-                    d.delete_feature(id);
-                });
+                shell.edit_document(ctx, |d| d.delete_feature(id));
                 if shell.timeline.selected == Some(id) {
                     shell.timeline.selected = None;
                 }
