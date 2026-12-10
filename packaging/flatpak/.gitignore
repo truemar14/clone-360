@@ -1,0 +1,6 @@
+# Generated from Cargo.lock by flatpak-cargo-generator; see README.md.
+/cargo-sources.json
+# flatpak-builder output.
+/build-dir/
+/repo/
+/.flatpak-builder/

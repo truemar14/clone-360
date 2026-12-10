@@ -1,0 +1,209 @@
+name: Release
+
+# Builds release binaries for every supported platform and packages them:
+#   Linux x86_64   tar.gz (binary + desktop integration files) and AppImage
+#   Windows x86_64 zip
+#   macOS arm64 and x86_64  tar.gz of an unsigned `Clone 360.app` bundle
+# Pushing a `v*` tag also publishes a GitHub Release with the packages and SHA256SUMS.txt.
+# workflow_dispatch builds the same packages as workflow artifacts only.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  APP_ID: io.github.truemar14.Clone360
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: build (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # 22.04 rather than latest: the binary needs a glibc at least as new as the build
+          # host's, so an older image runs on more distributions.
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+            platform: x86_64-linux
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            platform: x86_64-windows
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            platform: aarch64-macos
+          # Cross-compiled on the Apple Silicon runner; Intel macOS runners are being retired.
+          - target: x86_64-apple-darwin
+            os: macos-latest
+            platform: x86_64-macos
+    runs-on: ${{ matrix.os }}
+    env:
+      TARGET: ${{ matrix.target }}
+      PLATFORM: ${{ matrix.platform }}
+      # Matches LSMinimumSystemVersion in the Info.plist below; ignored on other platforms.
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Determine version
+        run: |
+          crate_version="$(sed -n 's/^version *= *"\(.*\)"/\1/p' Cargo.toml | head -n1)"
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            version="${GITHUB_REF_NAME#v}"
+            # The tag must match [workspace.package].version (allowing a pre-release suffix,
+            # e.g. v0.2.0-rc.1 for version 0.2.0 or 0.2.0-rc.1).
+            if [[ "$version" != "$crate_version" && "${version%%-*}" != "$crate_version" ]]; then
+              echo "::error::tag $GITHUB_REF_NAME does not match Cargo.toml version $crate_version"
+              exit 1
+            fi
+          else
+            version="${crate_version}-dev.${GITHUB_SHA::7}"
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          echo "PKG=clone-360-$version-$PLATFORM" >> "$GITHUB_ENV"
+          echo "Building $version for $TARGET"
+
+      - name: Install Linux system dependencies (winit, wgpu)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libx11-dev libxcursor-dev libxrandr-dev libxi-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
+            libvulkan-dev libgl1-mesa-dev libegl1-mesa-dev
+          # Packaging: desktop-file-validate, and zsyncmake for AppImage delta updates.
+          sudo apt-get install -y --no-install-recommends desktop-file-utils zsync
+
+      - name: Install toolchain from rust-toolchain.toml
+        run: |
+          rustup toolchain install
+          rustup target add "$TARGET"
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Build
+        run: cargo build --release --locked --package c360-app --target "$TARGET"
+
+      # --- Linux ------------------------------------------------------------------------------
+      - name: Package Linux tar.gz and AppImage
+        if: runner.os == 'Linux'
+        run: |
+          desktop-file-validate "packaging/linux/$APP_ID.desktop"
+          bin="target/$TARGET/release/clone-360"
+          mkdir -p dist "$PKG/share/applications" "$PKG/share/metainfo"
+          install -m755 "$bin" "$PKG/"
+          cp README.md "$PKG/"
+          cp "packaging/linux/$APP_ID.desktop" "$PKG/share/applications/"
+          cp "packaging/linux/$APP_ID.metainfo.xml" "$PKG/share/metainfo/"
+          cp -r packaging/linux/icons "$PKG/share/"
+          tar -czf "dist/$PKG.tar.gz" "$PKG"
+          VERSION="$VERSION" UPDATE_INFO="gh-releases-zsync|${GITHUB_REPOSITORY/\//|}|latest|Clone_360-*-x86_64.AppImage.zsync" \
+            packaging/appimage/build-appimage.sh "$bin" dist
+
+      # --- Windows ----------------------------------------------------------------------------
+      - name: Package Windows zip
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist, $env:PKG | Out-Null
+          Copy-Item "target/$env:TARGET/release/clone-360.exe" $env:PKG
+          Copy-Item README.md $env:PKG
+          Compress-Archive -Path $env:PKG -DestinationPath "dist/$env:PKG.zip"
+
+      # --- macOS ------------------------------------------------------------------------------
+      - name: Package macOS app bundle
+        if: runner.os == 'macOS'
+        run: |
+          app="$PKG/Clone 360.app"
+          mkdir -p dist "$app/Contents/MacOS" "$app/Contents/Resources"
+          install -m755 "target/$TARGET/release/clone-360" "$app/Contents/MacOS/clone-360"
+          cp README.md "$PKG/"
+
+          # Icon: build an .icns from the rendered PNGs. Optional; the bundle works without it.
+          icons=packaging/linux/icons/hicolor
+          iconset="$RUNNER_TEMP/clone-360.iconset"
+          mkdir -p "$iconset"
+          for size in 16 32 128 256 512; do
+            cp "$icons/${size}x${size}/apps/$APP_ID.png" "$iconset/icon_${size}x${size}.png"
+          done
+          for size in 16 32 128 256; do
+            cp "$icons/$((size * 2))x$((size * 2))/apps/$APP_ID.png" "$iconset/icon_${size}x${size}@2x.png"
+          done
+          icon_entry=""
+          if iconutil --convert icns --output "$app/Contents/Resources/clone-360.icns" "$iconset"; then
+            icon_entry="<key>CFBundleIconFile</key><string>clone-360</string>"
+          else
+            echo "::warning::iconutil failed; packaging the app without an icon"
+          fi
+
+          cat > "$app/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleIdentifier</key><string>$APP_ID</string>
+            <key>CFBundleName</key><string>Clone 360</string>
+            <key>CFBundleDisplayName</key><string>Clone 360</string>
+            <key>CFBundleExecutable</key><string>clone-360</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>${VERSION%%-*}</string>
+            <key>CFBundleVersion</key><string>${VERSION%%-*}</string>
+            <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+            <key>LSMinimumSystemVersion</key><string>$MACOSX_DEPLOYMENT_TARGET</string>
+            <key>LSApplicationCategoryType</key><string>public.app-category.graphics-design</string>
+            <key>NSHighResolutionCapable</key><true/>
+            $icon_entry
+          </dict>
+          </plist>
+          EOF
+          plutil -lint "$app/Contents/Info.plist"
+          tar -czf "dist/$PKG.tar.gz" "$PKG"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.platform }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: publish GitHub Release
+    needs: build
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          merge-multiple: true
+          path: dist
+
+      - name: Checksums
+        working-directory: dist
+        run: |
+          sha256sum -- * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true
+          # Tags like v0.2.0-rc.1 are published as pre-releases.
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          fail_on_unmatched_files: true
