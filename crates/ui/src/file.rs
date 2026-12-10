@@ -182,9 +182,10 @@ impl FileState {
         self.error = None;
     }
 
-    /// Whether a close request may go through without asking.
-    pub fn close_allowed(&self, document: &Document) -> bool {
-        self.close_allowed || !self.is_dirty(document)
+    /// Whether a close request may go through without asking, given whether there are
+    /// unsaved changes.
+    pub fn close_allowed(&self, unsaved: bool) -> bool {
+        self.close_allowed || !unsaved
     }
 
     /// Carry out `request` for `document`. Requests that would lose unsaved changes open
@@ -195,7 +196,14 @@ impl FileState {
         document: &Document,
         dialogs: &mut dyn FileDialogs,
     ) -> Vec<Effect> {
-        if request.discards() && self.is_dirty(document) && !self.close_allowed {
+        if self.prompt.is_some() {
+            // The prompt is modal: a shortcut pressed behind it must not change its question.
+            return Vec::new();
+        }
+        // Agreeing to close covers only closing; anything else asks again.
+        let close_agreed = self.close_allowed && request == FileRequest::Close;
+        self.close_allowed = false;
+        if request.discards() && !close_agreed && self.is_dirty(document) {
             self.prompt = Some(request);
             return Vec::new();
         }
@@ -261,6 +269,21 @@ impl FileState {
     }
 
     fn open(&mut self, path: PathBuf, effects: &mut Vec<Effect>) {
+        let native_ext = path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case(native::EXTENSION));
+        if !native_ext {
+            let ext = path
+                .extension()
+                .map(|e| format!(".{}", e.to_string_lossy()))
+                .unwrap_or_else(|| "this kind of".to_owned());
+            self.error = Some(format!(
+                "Could not open {}.\n\nClone 360 opens its own .c360 designs. Importing {ext} \
+                 files is not available yet.",
+                path.display()
+            ));
+            return;
+        }
         match native::load(&path) {
             Ok(file) => {
                 let warnings = file.warnings.clone();
@@ -336,7 +359,10 @@ impl FileState {
     }
 
     fn directory(&self) -> Option<&Path> {
-        self.path.as_deref().and_then(Path::parent)
+        self.path
+            .as_deref()
+            .and_then(Path::parent)
+            .filter(|p| !p.as_os_str().is_empty())
     }
 
     /// Draw the unsaved-changes prompt and the error dialog. Returns the prompt's answer
@@ -574,7 +600,7 @@ mod tests {
         ] {
             assert!(file.handle(request.clone(), &doc, &mut dialogs).is_empty());
             assert_eq!(file.pending_prompt(), Some(&request));
-            assert!(!file.close_allowed(&doc));
+            assert!(!file.close_allowed(file.is_dirty(&doc)));
             // Cancel leaves everything as it was.
             assert!(
                 file.answer(PromptAnswer::Cancel, &doc, &mut dialogs)
@@ -605,12 +631,12 @@ mod tests {
         // Cancelling the save dialog keeps the window open.
         let effects = file.answer(PromptAnswer::Save, &doc, &mut dialogs);
         assert!(effects.is_empty());
-        assert!(!file.close_allowed(&doc));
+        assert!(!file.close_allowed(file.is_dirty(&doc)));
 
         file.handle(FileRequest::Close, &doc, &mut dialogs);
         let effects = file.answer(PromptAnswer::Save, &doc, &mut dialogs);
         assert!(matches!(&effects[..], [Effect::Message(_), Effect::Close]));
-        assert!(file.close_allowed(&doc));
+        assert!(file.close_allowed(file.is_dirty(&doc)));
         assert!(dir.0.join("kept.c360").exists());
     }
 
@@ -618,7 +644,7 @@ mod tests {
     fn clean_documents_close_and_switch_without_asking() {
         let doc = Document::new();
         let mut file = FileState::new(&doc);
-        assert!(file.close_allowed(&doc));
+        assert!(file.close_allowed(file.is_dirty(&doc)));
         let effects = file.handle(FileRequest::Close, &doc, &mut Scripted::default());
         assert!(matches!(&effects[..], [Effect::Close]));
         let effects = file.handle(FileRequest::New, &doc, &mut Scripted::default());
@@ -629,6 +655,7 @@ mod tests {
     fn open_errors_keep_the_design_and_report() {
         let dir = TempDir::new("errors");
         let bad = dir.0.join("bad.c360");
+        // (also covers a .c360 that is not a ZIP)
         std::fs::write(&bad, b"not a zip").unwrap();
         let doc = Document::new();
         let mut file = FileState::new(&doc);
@@ -661,6 +688,60 @@ mod tests {
         );
         assert!(file.is_dirty(&doc));
         assert!(file.path().is_none());
+    }
+
+    #[test]
+    fn agreeing_to_close_does_not_skip_later_prompts() {
+        let mut doc = Document::new();
+        let mut file = FileState::new(&doc);
+        edit(&mut doc, "w");
+        let mut dialogs = Scripted::default();
+        file.handle(FileRequest::Close, &doc, &mut dialogs);
+        let effects = file.answer(PromptAnswer::Discard, &doc, &mut dialogs);
+        assert!(matches!(&effects[..], [Effect::Close]));
+        // The window did not close after all; New must still ask.
+        assert!(file.handle(FileRequest::New, &doc, &mut dialogs).is_empty());
+        assert_eq!(file.pending_prompt(), Some(&FileRequest::New));
+    }
+
+    #[test]
+    fn requests_behind_an_open_prompt_are_ignored() {
+        let mut doc = Document::new();
+        let mut file = FileState::new(&doc);
+        edit(&mut doc, "w");
+        let mut dialogs = Scripted::default();
+        file.handle(FileRequest::Close, &doc, &mut dialogs);
+        assert!(file.handle(FileRequest::New, &doc, &mut dialogs).is_empty());
+        assert!(
+            file.handle(FileRequest::Save, &doc, &mut dialogs)
+                .is_empty()
+        );
+        assert_eq!(file.pending_prompt(), Some(&FileRequest::Close));
+    }
+
+    #[test]
+    fn other_formats_get_a_clear_message() {
+        let doc = Document::new();
+        let mut file = FileState::new(&doc);
+        file.handle(
+            FileRequest::OpenPath("part.STEP".into()),
+            &doc,
+            &mut Scripted::default(),
+        );
+        let error = file.error().unwrap();
+        assert!(
+            error.contains(".STEP files is not available yet"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn bare_file_names_give_no_empty_directory() {
+        let mut file = FileState::new(&Document::new());
+        file.path = Some("part.c360".into());
+        assert_eq!(file.directory(), None);
+        file.path = Some("/tmp/part.c360".into());
+        assert_eq!(file.directory(), Some(Path::new("/tmp")));
     }
 
     #[test]

@@ -6,7 +6,7 @@ use c360_io::native::{self, NativeFile};
 use c360_model::feature::{BodyOperation, ExtrudeExtent, ExtrudeFeature, ExtrudeStart};
 use c360_model::naming::OriginPlane;
 use c360_model::sketch::{ProfileRef, SketchData, SketchEntity};
-use c360_model::{Document, Feature, FeatureKind, PlaneRef, Unit};
+use c360_model::{BodyId, Document, Feature, FeatureKind, PlaneRef, Unit};
 
 fn design() -> Document {
     let mut doc = Document::new();
@@ -49,6 +49,14 @@ fn design() -> Document {
         })
         .unwrap();
     doc.rename_feature(extrude, "Base plate").unwrap();
+    doc.rename_body(
+        BodyId {
+            feature: extrude,
+            index: 0,
+        },
+        Some("Plate"),
+    )
+    .unwrap();
     doc.add_component(doc.root_component(), "Bracket").unwrap();
     doc.set_suppressed(extrude, true).unwrap();
     doc.roll_back_to(extrude).unwrap();
@@ -86,4 +94,62 @@ fn reopened_documents_keep_allocating_fresh_ids() {
         .unwrap();
     assert!(reopened.parameters().iter().filter(|p| p.id == new).count() == 1);
     assert_eq!(reopened.timeline(), before);
+}
+
+fn round_trip(doc: &Document) -> Result<Document, c360_io::IoError> {
+    let mut bytes = Cursor::new(Vec::new());
+    native::write(&NativeFile::new(doc), &mut bytes)?;
+    bytes.set_position(0);
+    Ok(native::read(bytes)?.into_document())
+}
+
+fn sketch_with_corner(corner: [f64; 2]) -> Document {
+    let mut doc = Document::new();
+    let mut data = SketchData::new(PlaneRef::Origin {
+        component: doc.root_component(),
+        plane: OriginPlane::XZ,
+    });
+    data.add_rectangle(corner, [1.0, 1.0]);
+    doc.add_feature(Feature {
+        name: String::new(),
+        component: doc.root_component(),
+        kind: FeatureKind::Sketch(data),
+    })
+    .unwrap();
+    doc
+}
+
+#[test]
+fn body_names_round_trip() {
+    let doc = design();
+    let back = round_trip(&doc).unwrap();
+    assert_eq!(back.data().body_names.len(), 1);
+    assert_eq!(back.data().body_names, doc.data().body_names);
+}
+
+#[test]
+fn coordinates_survive_save_and_open_bit_for_bit() {
+    let awkward = [
+        0.1 + 0.2,
+        -1.0 / 3.0,
+        1e-300,
+        123_456.789_012_345_68,
+        f64::MIN_POSITIVE,
+    ];
+    for x in awkward {
+        let doc = sketch_with_corner([x, -x]);
+        let once = round_trip(&doc).unwrap();
+        let twice = round_trip(&once).unwrap();
+        assert_eq!(once.data(), doc.data(), "{x:e}");
+        assert_eq!(twice.data(), doc.data(), "{x:e}");
+    }
+}
+
+#[test]
+fn designs_that_cannot_be_reopened_are_not_saved() {
+    for bad in [f64::NAN, f64::INFINITY] {
+        let doc = sketch_with_corner([bad, 0.0]);
+        let err = round_trip(&doc).unwrap_err().to_string();
+        assert!(err.contains("cannot be saved"), "{err}");
+    }
 }

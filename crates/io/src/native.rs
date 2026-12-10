@@ -364,6 +364,7 @@ fn record_bytes(path: &str, value: &Value) -> Result<Vec<u8>, IoError> {
 /// returns the manifest as written.
 pub fn write<W: Write + Seek>(file: &NativeFile, writer: W) -> Result<Manifest, IoError> {
     let records = design_records(&file.data)?;
+    verify_readable(&records)?;
     let mut manifest = file.manifest.clone();
     manifest.format = FORMAT_ID.to_owned();
     manifest.schema = SCHEMA_VERSION;
@@ -507,8 +508,13 @@ pub fn read<R: Read + Seek>(reader: R) -> Result<NativeFile, IoError> {
         manifest.document_id = new_document_id();
     }
     manifest.design_hash = design_hash(&design_records(&data)?)?;
-    if manifest.design_hash != stored_hash {
-        // Records were migrated or repaired: caches keyed to the stored hash no longer match.
+    if manifest.design_hash != stored_hash && !caches.is_empty() {
+        // Records were migrated, repaired or filled with defaults: caches keyed to the
+        // stored hash no longer match.
+        warnings.push(format!(
+            "{} cache entries were made for an older form of this design and were ignored",
+            caches.len()
+        ));
         caches.clear();
     }
     Ok(NativeFile {
@@ -549,6 +555,23 @@ pub fn migrate(records: &mut Records, from: u32, migrations: &[Migration]) -> Re
         })?;
     }
     Ok(())
+}
+
+/// Parse `records` back the way [`read`] does, so a design that cannot be reopened (a
+/// NaN written as `null`, a map key JSON cannot hold) fails to save instead of producing a
+/// file that will not open.
+fn verify_readable(records: &Records) -> Result<(), IoError> {
+    let merged = merge_records(records.clone())?;
+    let bytes = serde_json::to_vec(&Value::Object(merged))
+        .map_err(|e| IoError::malformed(FORMAT_NAME, e.to_string()))?;
+    serde_json::from_slice::<DocumentData>(&bytes)
+        .map(drop)
+        .map_err(|e| {
+            IoError::malformed(
+                FORMAT_NAME,
+                format!("the design holds a value that cannot be saved ({e})"),
+            )
+        })
 }
 
 fn merge_records(records: Records) -> Result<Map<String, Value>, IoError> {

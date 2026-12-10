@@ -90,6 +90,8 @@ impl Clone360App {
 impl Clone360App {
     /// Open `path` once the window is up (from the command line or a file manager).
     pub fn open_on_start(&mut self, path: PathBuf) {
+        // Absolute, so the dialogs start in its folder and messages show where it is.
+        let path = std::path::absolute(&path).unwrap_or(path);
         self.shell.request_file(file::FileRequest::OpenPath(path));
     }
 
@@ -103,8 +105,9 @@ impl Clone360App {
     /// File requests, the unsaved-changes prompt, close requests and the window title.
     fn update_file(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
         let mut effects = Vec::new();
-        if ctx.input(|i| i.viewport().close_requested()) && !self.file.close_allowed(&self.document)
-        {
+        // One full comparison per frame, unless a file effect replaced or saved the design.
+        let mut unsaved = self.file.is_dirty(&self.document);
+        if ctx.input(|i| i.viewport().close_requested()) && !self.file.close_allowed(unsaved) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.shell.request_file(file::FileRequest::Close);
         }
@@ -119,6 +122,7 @@ impl Clone360App {
         if !effects.is_empty() {
             ctx.request_repaint();
         }
+        let refresh = !effects.is_empty();
         for effect in effects {
             match effect {
                 file::Effect::Replace(document) => self.replace_document(*document),
@@ -131,7 +135,10 @@ impl Clone360App {
         if self.shell.design.name != name {
             self.shell.design.name = name;
         }
-        self.shell.unsaved = self.file.is_dirty(&self.document);
+        if refresh {
+            unsaved = self.file.is_dirty(&self.document);
+        }
+        self.shell.unsaved = unsaved;
         let title = self.file.window_title(self.shell.unsaved);
         if title != self.title {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));

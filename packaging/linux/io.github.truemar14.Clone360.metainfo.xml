@@ -34,8 +34,6 @@
   <provides>
     <binary>clone-360</binary>
     <mediatype>application/x-clone360</mediatype>
-    <mediatype>model/step</mediatype>
-    <mediatype>model/stl</mediatype>
   </provides>
 
   <url type="homepage">https://github.com/truemar14/clone-360</url>
