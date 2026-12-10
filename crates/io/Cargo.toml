@@ -12,6 +12,9 @@ publish.workspace = true
 # io works on its own neutral exchange types (`Mesh`, `BrepExchange`, `Drawing2d`) for now;
 # conversion to and from `topology`/`model` is added once those crates have real bodies.
 c360-core-math.workspace = true
+# Sketch insert/export (DXF); io is above sketch and geometry in the layering.
+c360-geometry.workspace = true
+c360-sketch.workspace = true
 thiserror.workspace = true
 quick-xml.workspace = true
 zip.workspace = true
