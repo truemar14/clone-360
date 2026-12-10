@@ -9,9 +9,11 @@
 
 use c360_core_math::{Point2, Vector2};
 
+use c360_geometry::Curve2;
+
+use crate::curve::SketchCurve;
 use crate::entity::{EntityId, EntityKind};
 use crate::sketch::Sketch;
-use crate::spline;
 
 const TAU: f64 = std::f64::consts::TAU;
 /// Largest parameter step (radians) of one polyline segment on a circle, arc or ellipse.
@@ -20,7 +22,7 @@ const MAX_STEP: f64 = std::f64::consts::PI / 90.0;
 const SPLINE_STEPS: f64 = 64.0;
 
 /// A piece of a sketch curve on a profile boundary, running from parameter `start` to `end`
-/// in the curve's own parameterisation (see [`Sketch::curve_point`]). `end < start` means
+/// in the curve's own parameterisation (see [`SketchCurve`](crate::SketchCurve)). `end < start` means
 /// the loop runs against the curve's direction.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ProfileCurve {
@@ -79,23 +81,6 @@ impl Profile {
 }
 
 impl Sketch {
-    /// The point at parameter `t` on a curve entity, or `None` for points and missing or
-    /// broken entities.
-    ///
-    /// Parameterisations: a line runs from its start (`0`) to its end (`1`); circles and arcs
-    /// use the polar angle around the centre in radians (an arc from the start point's angle
-    /// to that plus its counter-clockwise sweep); an ellipse uses the eccentric angle from its
-    /// major axis; a spline runs over `[0, 1]`. Circles and ellipses are periodic, so profile
-    /// pieces on them may extend past `2π`.
-    pub fn curve_point(&self, id: EntityId, t: f64) -> Option<Point2> {
-        Geom::of(self, id).map(|g| g.point(t))
-    }
-
-    /// The parameter range of a curve entity (see [`curve_point`](Self::curve_point)).
-    pub fn curve_domain(&self, id: EntityId) -> Option<(f64, f64)> {
-        Geom::of(self, id).map(|g| g.domain())
-    }
-
     /// The closed regions bounded by the sketch's non-construction curves.
     ///
     /// Curves are split where they cross or touch, so overlapping shapes give one profile
@@ -112,170 +97,75 @@ impl Sketch {
     }
 }
 
-/// Exact geometry of a curve entity.
+/// A sketch curve plus the exact end points it was defined by.
 #[derive(Debug, Clone)]
-enum Geom {
-    Line {
-        a: Point2,
-        b: Point2,
-    },
-    /// A circle (`closed`) or an arc over `[t0, t1]`.
-    Round {
-        c: Point2,
-        r: f64,
-        t0: f64,
-        t1: f64,
-        closed: bool,
-    },
-    Ellipse {
-        c: Point2,
-        a: f64,
-        b: f64,
-        rot: f64,
-    },
-    Spline {
-        degree: u32,
-        ctrl: Vec<[f64; 2]>,
-    },
+pub(crate) struct Geom {
+    pub(crate) curve: SketchCurve,
+    /// End points of an open curve: the defining points, not the evaluated ends, so pieces
+    /// that share a point entity meet exactly.
+    ends: Option<(Point2, Point2)>,
 }
 
 impl Geom {
-    fn of(sketch: &Sketch, id: EntityId) -> Option<Geom> {
+    pub(crate) fn of(sketch: &Sketch, id: EntityId) -> Option<Geom> {
+        let curve = sketch.curve(id)?;
         let pt = |p: EntityId| sketch.point(p);
-        Some(match &sketch.entity(id)?.kind {
-            EntityKind::Point { .. } => return None,
-            &EntityKind::Line { start, end } => Geom::Line {
-                a: pt(start)?,
-                b: pt(end)?,
-            },
-            &EntityKind::Circle { center, radius } => Geom::Round {
-                c: pt(center)?,
-                r: radius,
-                t0: 0.0,
-                t1: TAU,
-                closed: true,
-            },
-            &EntityKind::Arc { center, start, end } => {
-                let (c, s, e) = (pt(center)?, pt(start)?, pt(end)?);
-                let t0 = (s.y - c.y).atan2(s.x - c.x);
-                let sweep = ((e.y - c.y).atan2(e.x - c.x) - t0).rem_euclid(TAU);
-                Geom::Round {
-                    c,
-                    r: (s - c).norm(),
-                    t0,
-                    t1: t0 + if sweep > 0.0 { sweep } else { TAU },
-                    closed: false,
-                }
+        let ends = match &sketch.entity(id)?.kind {
+            &EntityKind::Line { start, end } => Some((pt(start)?, pt(end)?)),
+            EntityKind::Spline { control_points, .. } => {
+                Some((pt(*control_points.first()?)?, pt(*control_points.last()?)?))
             }
-            &EntityKind::Ellipse {
-                center,
-                major_radius,
-                minor_radius,
-                rotation,
-            } => Geom::Ellipse {
-                c: pt(center)?,
-                a: major_radius,
-                b: minor_radius,
-                rot: rotation,
-            },
-            EntityKind::Spline {
-                control_points,
-                degree,
-            } => {
-                let ctrl = control_points
-                    .iter()
-                    .map(|&p| pt(p).map(|p| [p.x, p.y]))
-                    .collect::<Option<Vec<_>>>()?;
-                if ctrl.len() < 2 {
-                    return None;
-                }
-                Geom::Spline {
-                    degree: *degree,
-                    ctrl,
-                }
-            }
-        })
+            _ => curve.end_points(),
+        };
+        Some(Geom { curve, ends })
     }
 
-    fn domain(&self) -> (f64, f64) {
-        match *self {
-            Geom::Round { t0, t1, .. } => (t0, t1),
-            Geom::Ellipse { .. } => (0.0, TAU),
-            Geom::Line { .. } | Geom::Spline { .. } => (0.0, 1.0),
-        }
+    pub(crate) fn domain(&self) -> (f64, f64) {
+        let d = self.curve.domain();
+        (d.min, d.max)
     }
 
-    fn closed(&self) -> bool {
-        matches!(
-            self,
-            Geom::Round { closed: true, .. } | Geom::Ellipse { .. }
-        )
+    pub(crate) fn closed(&self) -> bool {
+        self.curve.is_closed()
     }
 
     /// Point and first derivative at `t`.
-    fn eval(&self, t: f64) -> (Point2, [f64; 2]) {
-        match self {
-            Geom::Line { a, b } => (a + (b - a) * t, [b.x - a.x, b.y - a.y]),
-            Geom::Round { c, r, .. } => {
-                let (s, co) = t.sin_cos();
-                (Point2::new(c.x + r * co, c.y + r * s), [-r * s, r * co])
-            }
-            Geom::Ellipse { c, a, b, rot } => {
-                let (s, co) = t.sin_cos();
-                let (rs, rc) = rot.sin_cos();
-                let (x, y) = (a * co, b * s);
-                let (dx, dy) = (-a * s, b * co);
-                (
-                    Point2::new(c.x + rc * x - rs * y, c.y + rs * x + rc * y),
-                    [rc * dx - rs * dy, rs * dx + rc * dy],
-                )
-            }
-            Geom::Spline { degree, ctrl } => {
-                let [p, d, _] = spline::eval2(*degree, ctrl, t.clamp(0.0, 1.0));
-                (Point2::new(p[0], p[1]), d)
-            }
-        }
+    pub(crate) fn eval(&self, t: f64) -> (Point2, [f64; 2]) {
+        let e = self.curve.eval(t);
+        (e.point, [e.d1.x, e.d1.y])
     }
 
-    fn point(&self, t: f64) -> Point2 {
-        self.eval(t).0
+    pub(crate) fn point(&self, t: f64) -> Point2 {
+        self.curve.point_at(t)
     }
 
-    /// End points of an open curve: the defining points, not the evaluated ends, so pieces
-    /// that share a point entity meet exactly.
-    fn ends(&self) -> Option<(Point2, Point2)> {
-        match self {
-            Geom::Line { a, b } => Some((*a, *b)),
-            Geom::Round {
-                closed: false,
-                t0,
-                t1,
-                ..
-            } => Some((self.point(*t0), self.point(*t1))),
-            Geom::Spline { ctrl, .. } => {
-                let (f, l) = (ctrl[0], ctrl[ctrl.len() - 1]);
-                Some((Point2::new(f[0], f[1]), Point2::new(l[0], l[1])))
-            }
-            _ => None,
-        }
+    pub(crate) fn ends(&self) -> Option<(Point2, Point2)> {
+        self.ends
     }
 
     /// Bring a parameter into the domain: wrap on closed curves, clamp on open ones.
-    fn normalize(&self, t: f64) -> f64 {
-        let (t0, t1) = self.domain();
-        if self.closed() {
-            t0 + (t - t0).rem_euclid(TAU)
-        } else {
-            t.clamp(t0, t1)
+    pub(crate) fn normalize(&self, t: f64) -> f64 {
+        self.curve.normalize(t)
+    }
+
+    fn is_line(&self) -> bool {
+        matches!(self.curve, SketchCurve::Line(_))
+    }
+
+    /// Centre and radius of a circle or arc.
+    fn round(&self) -> Option<(Point2, f64)> {
+        match &self.curve {
+            SketchCurve::Circle(c) => Some((c.center, c.radius)),
+            SketchCurve::Arc(a) => Some((a.basis.center, a.basis.radius)),
+            _ => None,
         }
     }
 
     /// The parameter of the point at polar angle `theta` on a circle or arc, if the arc
     /// covers it (within `angle_tol`).
     fn round_param(&self, theta: f64, angle_tol: f64) -> Option<f64> {
-        let Geom::Round { t0, t1, closed, .. } = *self else {
-            unreachable!("round_param on a non-round curve")
-        };
+        let (t0, t1) = self.domain();
+        let closed = self.closed();
         let t = t0 + (theta - t0).rem_euclid(TAU);
         if closed || t <= t1 + angle_tol {
             Some(t.min(t1))
@@ -289,19 +179,18 @@ impl Geom {
     /// Polyline segments for the parameter range `[a, b]`.
     fn steps(&self, a: f64, b: f64) -> usize {
         let span = (b - a).abs();
-        let n = match self {
-            Geom::Line { .. } => 1.0,
-            Geom::Round { .. } | Geom::Ellipse { .. } => (span / MAX_STEP).ceil(),
-            Geom::Spline { degree, ctrl } => {
-                let spans = (ctrl.len() - spline::effective_degree(ctrl.len(), *degree)) as f64;
-                (span * spans * SPLINE_STEPS).ceil()
+        let n = match &self.curve {
+            SketchCurve::Line(_) => 1.0,
+            SketchCurve::Circle(_) | SketchCurve::Arc(_) | SketchCurve::Ellipse(_) => {
+                (span / MAX_STEP).ceil()
             }
+            SketchCurve::Spline(s) => (span * s.spans() as f64 * SPLINE_STEPS).ceil(),
         };
         (n as usize).max(1)
     }
 
     /// Parameters and points of a polyline over `[a, b]`.
-    fn sample(&self, a: f64, b: f64) -> Vec<(f64, Point2)> {
+    pub(crate) fn sample(&self, a: f64, b: f64) -> Vec<(f64, Point2)> {
         let n = self.steps(a, b);
         (0..=n)
             .map(|i| {
@@ -312,18 +201,20 @@ impl Geom {
     }
 
     /// The parameter of the point on the curve closest to `p`, starting from `seed`.
-    fn project(&self, p: Point2, seed: f64) -> f64 {
-        match *self {
-            Geom::Line { a, b } => {
-                let d = b - a;
+    pub(crate) fn project(&self, p: Point2, seed: f64) -> f64 {
+        match &self.curve {
+            SketchCurve::Line(l) => {
+                let d = l.basis.direction;
                 let dd = d.norm_squared();
                 if dd == 0.0 {
                     0.0
                 } else {
-                    ((p - a).dot(&d) / dd).clamp(0.0, 1.0)
+                    ((p - l.basis.origin).dot(&d) / dd).clamp(0.0, 1.0)
                 }
             }
-            Geom::Round { c, t0, t1, .. } => {
+            SketchCurve::Circle(_) | SketchCurve::Arc(_) => {
+                let (c, _) = self.round().expect("round curve");
+                let (t0, t1) = self.domain();
                 let theta = (p.y - c.y).atan2(p.x - c.x);
                 self.round_param(theta, 0.0).unwrap_or_else(|| {
                     // Outside the arc: the nearer end.
@@ -334,7 +225,7 @@ impl Geom {
                     }
                 })
             }
-            Geom::Ellipse { .. } | Geom::Spline { .. } => {
+            SketchCurve::Ellipse(_) | SketchCurve::Spline(_) => {
                 let mut t = seed;
                 for _ in 0..50 {
                     let (q, d) = self.eval(t);
@@ -774,15 +665,20 @@ fn intersect(
 ) {
     let (gi, gj) = (&curves[i].1, &curves[j].1);
     let mut hits: Vec<(f64, f64)> = Vec::new();
-    match (gi, gj) {
-        (Geom::Line { .. }, Geom::Line { .. }) => line_line(gi, gj, tol, &mut hits),
-        (Geom::Line { .. }, Geom::Round { .. }) => line_round(gi, gj, tol, &mut hits),
-        (Geom::Round { .. }, Geom::Line { .. }) => {
+    match (
+        gi.ends.filter(|_| gi.is_line()),
+        gj.ends.filter(|_| gj.is_line()),
+    ) {
+        (Some(_), Some(_)) => line_line(gi, gj, tol, &mut hits),
+        (Some(_), None) if gj.round().is_some() => line_round(gi, gj, tol, &mut hits),
+        (None, Some(_)) if gi.round().is_some() => {
             let mut swapped = Vec::new();
             line_round(gj, gi, tol, &mut swapped);
             hits.extend(swapped.into_iter().map(|(a, b)| (b, a)));
         }
-        (Geom::Round { .. }, Geom::Round { .. }) => round_round(gi, gj, tol, &mut hits),
+        (None, None) if gi.round().is_some() && gj.round().is_some() => {
+            round_round(gi, gj, tol, &mut hits)
+        }
         _ => generic(gi, gj, &fine[i], &fine[j], tol, &mut hits),
     }
     for (ti, tj) in hits {
@@ -818,7 +714,7 @@ fn intersect(
 }
 
 fn line_line(a: &Geom, b: &Geom, tol: f64, hits: &mut Vec<(f64, f64)>) {
-    let (Geom::Line { a: p, b: p1 }, Geom::Line { a: q, b: q1 }) = (a, b) else {
+    let (Some((p, p1)), Some((q, q1))) = (a.ends, b.ends) else {
         unreachable!()
     };
     let (r, s) = (p1 - p, q1 - q);
@@ -836,7 +732,7 @@ fn line_line(a: &Geom, b: &Geom, tol: f64, hits: &mut Vec<(f64, f64)>) {
 }
 
 fn line_round(line: &Geom, round: &Geom, tol: f64, hits: &mut Vec<(f64, f64)>) {
-    let (&Geom::Line { a, b }, &Geom::Round { c, r, .. }) = (line, round) else {
+    let (Some((a, b)), Some((c, r))) = (line.ends, round.round()) else {
         unreachable!()
     };
     let d = b - a;
@@ -870,7 +766,7 @@ fn line_round(line: &Geom, round: &Geom, tol: f64, hits: &mut Vec<(f64, f64)>) {
 }
 
 fn round_round(g1: &Geom, g2: &Geom, tol: f64, hits: &mut Vec<(f64, f64)>) {
-    let (&Geom::Round { c: c1, r: r1, .. }, &Geom::Round { c: c2, r: r2, .. }) = (g1, g2) else {
+    let (Some((c1, r1)), Some((c2, r2))) = (g1.round(), g2.round()) else {
         unreachable!()
     };
     let d = (c2 - c1).norm();

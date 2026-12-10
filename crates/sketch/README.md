@@ -13,6 +13,13 @@ constraint solver, and profile extraction for the modeling kernel.
   their defining points by id; connected curves share a point entity, as in Fusion.
   `add_polyline` and `add_rectangle` build shared-corner geometry; `add_rectangle` also adds
   the horizontal/vertical constraints Fusion adds.
+- Geometry: `Sketch::curve(id)` resolves a curve entity's point references into a
+  `SketchCurve`, a closed enum over `c360_geometry`'s `Curve2` types (`Trimmed<Line2>`,
+  `Circle2`, `Trimmed<Circle2>`, `Ellipse2`) plus `BSpline2` for the control-point spline.
+  Profiles, the editing tools and export evaluate curves only through `Curve2`. Lines run
+  over `[0, 1]`; circles and arcs use the polar angle from the sketch x axis; ellipses the
+  eccentric angle from the longer semi-axis; splines `[0, 1]`. `BSpline2` moves to the
+  geometry crate's NURBS type once that lands.
 - Flags: `construction` (solved normally, never bounds a profile) and `fixed` (Fusion's
   Fix/Unfix; fixing a curve pins its defining points too).
 - Constraints: coincident (point–point and point-on-curve), collinear, concentric, midpoint,
