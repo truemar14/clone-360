@@ -110,6 +110,128 @@ impl DialogCommand {
         }
     }
 
+    /// The picks of selection field `index`.
+    pub fn picked(&self, index: usize) -> &[EntityRef] {
+        match self.fields.get(index).map(|f| &f.value) {
+            Some(FieldValue::Selection { picked, .. }) => picked,
+            _ => &[],
+        }
+    }
+
+    /// The text of value or text field `index`.
+    pub fn text(&self, index: usize) -> &str {
+        match self.fields.get(index).map(|f| &f.value) {
+            Some(FieldValue::Value { text } | FieldValue::Text(text)) => text,
+            _ => "",
+        }
+    }
+
+    /// The option chosen in drop-down `index`.
+    pub fn choice(&self, index: usize) -> usize {
+        match self.fields.get(index).map(|f| &f.value) {
+            Some(FieldValue::Choice(c)) => *c,
+            _ => 0,
+        }
+    }
+
+    /// The state of check box `index`.
+    pub fn toggle(&self, index: usize) -> bool {
+        matches!(
+            self.fields.get(index).map(|f| &f.value),
+            Some(FieldValue::Toggle(true))
+        )
+    }
+
+    /// Prefill selection field `index` (editing a feature). `existing` describes stored
+    /// references that could not be shown as picks; they count as a valid input.
+    pub fn set_picked(&mut self, index: usize, picks: Vec<EntityRef>, existing: Option<String>) {
+        if let Some(Field {
+            value:
+                FieldValue::Selection {
+                    picked,
+                    keep_existing,
+                },
+            ..
+        }) = self.fields.get_mut(index)
+        {
+            *picked = picks;
+            *keep_existing = existing;
+        }
+    }
+
+    /// Prefill value or text field `index`.
+    pub fn set_text(&mut self, index: usize, value: &str) {
+        if let Some(Field {
+            value: FieldValue::Value { text } | FieldValue::Text(text),
+            ..
+        }) = self.fields.get_mut(index)
+        {
+            *text = value.to_owned();
+        }
+    }
+
+    /// Prefill drop-down `index`.
+    pub fn set_choice(&mut self, index: usize, value: usize) {
+        if let Some(Field {
+            value: FieldValue::Choice(c),
+            ..
+        }) = self.fields.get_mut(index)
+        {
+            *c = value;
+        }
+    }
+
+    /// Prefill check box `index`.
+    pub fn set_toggle(&mut self, index: usize, value: bool) {
+        if let Some(Field {
+            value: FieldValue::Toggle(t),
+            ..
+        }) = self.fields.get_mut(index)
+        {
+            *t = value;
+        }
+    }
+
+    /// Whether field `index` still shows stored references from the edited feature.
+    pub fn keeps_existing(&self, index: usize) -> bool {
+        matches!(
+            self.fields.get(index).map(|f| &f.value),
+            Some(FieldValue::Selection {
+                keep_existing: Some(_),
+                ..
+            })
+        )
+    }
+
+    /// A key that changes whenever any input changes.
+    pub fn inputs_key(&self) -> String {
+        format!(
+            "{:?}",
+            self.fields.iter().map(|f| &f.value).collect::<Vec<_>>()
+        )
+    }
+
+    /// Validate the inputs only (no state checks).
+    pub fn validate_inputs(&self, design: &DesignView) -> Result<(), CommandError> {
+        self.fields.iter().try_for_each(|f| f.validate(design))
+    }
+
+    /// Stop taking picks: clear the command's selection filter and the selection.
+    pub fn release_selection(cx: &mut CommandContext<'_>) {
+        cx.selection.set_command_filter(None);
+        cx.selection.clear();
+    }
+
+    /// Make selection field `index` the one that receives picks.
+    pub fn focus(&mut self, index: usize, cx: &mut CommandContext<'_>) {
+        self.activate(Some(index), cx, false);
+    }
+
+    /// Bring the dialog's selection fields up to date with the shared selection.
+    pub fn sync_selection(&mut self, cx: &mut CommandContext<'_>) {
+        self.sync_active(cx);
+    }
+
     fn selection_bounds(
         &self,
         index: usize,
@@ -387,6 +509,7 @@ mod tests {
     use c360_model::Document;
 
     struct Harness {
+        regen: c360_model::Regeneration,
         design: DesignView,
         document: Document,
         selection: Selection,
@@ -401,6 +524,7 @@ mod tests {
                 .unwrap();
             let regen = c360_model::Regeneration::default();
             Self {
+                regen: regen.clone(),
                 design: DesignView::project(
                     &document,
                     &regen,
@@ -415,6 +539,7 @@ mod tests {
 
         fn cx(&mut self) -> CommandContext<'_> {
             CommandContext {
+                regen: &self.regen,
                 design: &self.design,
                 document: &mut self.document,
                 selection: &mut self.selection,

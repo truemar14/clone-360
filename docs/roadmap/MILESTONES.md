@@ -143,18 +143,18 @@ edges, and the parameter table in `model`. STL export in `io`.
       Intersect, and New Component.
 - [ ] Extrude extents: distance, symmetric, two sides, to object (face or
       vertex), and through all; taper angle works.
-- [ ] Revolve a profile about a sketch line or origin axis, full and partial
+- [x] Revolve a profile about a sketch line or origin axis, full and partial
       angle.
 - [ ] Start a sketch on a planar face of a body; project edges into it with
       Project; the projected lines update when the body changes.
 - [ ] Construction geometry: offset plane, plane at angle, midplane, plane
       through three points, tangent plane, axis through two points, axis
       through cylinder, point at vertex.
-- [ ] The timeline at the bottom shows each feature in order. Double-click
+- [x] The timeline at the bottom shows each feature in order. Double-click
       any feature to edit it; the model recomputes and later features follow.
-- [ ] Drag the timeline marker back to roll back the model, add a feature in
+- [x] Drag the timeline marker back to roll back the model, add a feature in
       the middle, and roll forward.
-- [ ] Reorder, suppress and delete features from the timeline. When a later
+- [x] Reorder, suppress and delete features from the timeline. When a later
       feature can no longer be computed, it is flagged in the timeline with
       an explanation instead of silently disappearing.
 - [ ] **Persistent naming test**: on `tests/models/naming_block`, edit the

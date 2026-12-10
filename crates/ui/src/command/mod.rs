@@ -9,14 +9,17 @@
 //! Commands edit the [`Document`] through its undoable methods; the shell regenerates
 //! and re-projects the [`DesignView`] after every change. Commands without modeling
 //! behind them yet are [`DialogCommand`]s, driven by the declarative [`InputSpec`] list
-//! in their spec, which say so on OK and change nothing.
+//! in their spec, which say so on OK and change nothing. Extrude and Revolve are
+//! [`FeatureCommand`]s: the same dialog, building a real feature with a live preview.
 
 pub mod dialog;
+pub mod feature;
 pub mod fuzzy;
 pub mod keymap;
 pub mod registry;
 
 pub use dialog::DialogCommand;
+pub use feature::{FeatureCommand, FeatureType};
 pub use keymap::Keymap;
 
 use c360_model::Document;
@@ -297,6 +300,8 @@ pub enum CommandError {
 /// What a command may touch while it runs.
 #[derive(Debug)]
 pub struct CommandContext<'a> {
+    /// The last regeneration (solved sketches and their regions, bodies).
+    pub regen: &'a c360_model::Regeneration,
     /// The design as last projected (read-only; edits go to `document`).
     pub design: &'a DesignView,
     /// The document; every edit made through it is undoable.
@@ -339,7 +344,11 @@ pub trait Command: std::fmt::Debug {
 pub fn instantiate(spec: &'static CommandSpec) -> Result<Box<dyn Command>, Action> {
     match spec.behavior {
         Behavior::Action(action) => Err(action),
-        Behavior::Dialog { .. } | Behavior::Sketch { .. } => Ok(Box::new(DialogCommand::new(spec))),
+        Behavior::Dialog { .. } => match FeatureType::for_command(spec.id) {
+            Some(kind) => Ok(Box::new(FeatureCommand::new(spec, kind))),
+            None => Ok(Box::new(DialogCommand::new(spec))),
+        },
+        Behavior::Sketch { .. } => Ok(Box::new(DialogCommand::new(spec))),
     }
 }
 

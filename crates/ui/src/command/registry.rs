@@ -207,18 +207,18 @@ const COMMANDS: &[Builder] = &[
         feature(
             F::Extrude,
             &[
-                many("Profile", PROFILE),
-                choice("Start", &["Profile Plane", "Offset", "Object"], 0),
+                many("Profile", &[K::SketchProfile]),
                 DIRECTION,
-                choice("Extent Type", &["Distance", "To Object", "All"], 0),
+                choice("Extent", &["Distance", "All"], 0),
                 len("Distance", "10 mm"),
-                ang("Taper Angle", "0 deg"),
-                OPERATION,
+                len("Distance 2", "10 mm"),
+                toggle("Flip", false),
+                choice("Operation", &["Join", "Cut", "Intersect", "New Body"], 3),
             ],
         ),
     )
     .promoted()
-    .tip("Adds depth to a profile or planar face."),
+    .tip("Adds depth to sketch profiles."),
     spec(
         "revolve",
         "Revolve",
@@ -228,12 +228,12 @@ const COMMANDS: &[Builder] = &[
         feature(
             F::Revolve,
             &[
-                many("Profile", PROFILE),
-                one("Axis", AXIS),
-                choice("Type", &["Angle", "To", "Full"], 0),
-                ang("Angle", "360 deg"),
-                DIRECTION,
-                OPERATION,
+                many("Profile", &[K::SketchProfile]),
+                one("Axis", &[K::Construction, K::SketchEntity]),
+                choice("Type", &["Full", "Angle", "Symmetric", "Two Sides"], 0),
+                ang("Angle", "90 deg"),
+                ang("Angle 2", "90 deg"),
+                choice("Operation", &["Join", "Cut", "Intersect", "New Body"], 3),
             ],
         ),
     )

@@ -39,6 +39,7 @@ pub(super) fn show(shell: &mut Shell, ctx: &egui::Context, viewport: egui::Rect)
             cmd.update(
                 ui,
                 &mut CommandContext {
+                    regen: &shell.regen,
                     design: &shell.design,
                     document: &mut shell.document,
                     selection: &mut shell.selection,

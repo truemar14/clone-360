@@ -409,6 +409,39 @@ pub fn node_body(id: NodeId) -> Option<BodyId> {
     id.checked_sub(node::BODY).map(body_from_key)
 }
 
+/// A closed region of a sketch as a pickable entity: `(feature << 20) | region index`
+/// (the index into the regeneration's [`SketchGeometry::regions`]).
+///
+/// [`SketchGeometry::regions`]: c360_model::SketchGeometry::regions
+pub fn profile_ref(sketch: FeatureId, region: usize) -> EntityRef {
+    EntityRef::new(
+        EntityKind::SketchProfile,
+        (sketch.0 << 20) | (region as u64 & 0xf_ffff),
+    )
+}
+
+/// The sketch and region index of a profile entity.
+pub fn profile_of(e: EntityRef) -> Option<(FeatureId, usize)> {
+    (e.kind == EntityKind::SketchProfile)
+        .then_some((FeatureId(e.id >> 20), (e.id & 0xf_ffff) as usize))
+}
+
+/// A point or curve of a sketch as a pickable entity: `(feature << 32) | entity`.
+pub fn sketch_entity_ref(sketch: FeatureId, entity: c360_model::SketchEntityId) -> EntityRef {
+    EntityRef::new(
+        EntityKind::SketchEntity,
+        (sketch.0 << 32) | u64::from(entity.0),
+    )
+}
+
+/// The sketch and entity of a sketch-entity pick.
+pub fn sketch_entity_of(e: EntityRef) -> Option<(FeatureId, c360_model::SketchEntityId)> {
+    (e.kind == EntityKind::SketchEntity).then_some((
+        FeatureId(e.id >> 32),
+        c360_model::SketchEntityId((e.id & 0xffff_ffff) as u32),
+    ))
+}
+
 /// A face, edge or vertex of a body as a pickable entity: `(body key << 24) | index`.
 pub fn topo_ref(kind: EntityKind, body: BodyId, index: u32) -> EntityRef {
     EntityRef::new(kind, (body_key(body) << 24) | u64::from(index & 0xff_ffff))
@@ -536,7 +569,7 @@ impl DesignView {
                 name: n.feature.name.clone(),
                 suppressed: n.suppressed,
                 health,
-                message: status.message().map(str::to_owned),
+                message: status.message().map(sentence),
                 inputs: inputs(doc, &n.feature),
                 node,
             });
@@ -675,7 +708,7 @@ fn inputs(doc: &Document, feature: &c360_model::Feature) -> Vec<(String, String)
             },
         )],
         M::Extrude(e) => {
-            let mut v = vec![("Operation".into(), format!("{:?}", e.operation))];
+            let mut v = vec![("Operation".into(), operation_name(e.operation).into())];
             match &e.extent {
                 c360_model::feature::ExtrudeExtent::Distance { distance } => {
                     v.push(("Distance".into(), param(*distance)));
@@ -695,7 +728,7 @@ fn inputs(doc: &Document, feature: &c360_model::Feature) -> Vec<(String, String)
             v
         }
         M::Revolve(r) => {
-            let mut v = vec![("Operation".into(), format!("{:?}", r.operation))];
+            let mut v = vec![("Operation".into(), operation_name(r.operation).into())];
             match &r.extent {
                 c360_model::feature::RevolveExtent::Full => {
                     v.push(("Angle".into(), "360 deg".into()));
@@ -748,6 +781,26 @@ fn origin_folder() -> BrowserNode {
         })
         .collect();
     origin
+}
+
+/// How the dialogs name a body operation.
+pub fn operation_name(op: c360_model::feature::BodyOperation) -> &'static str {
+    use c360_model::feature::BodyOperation as B;
+    match op {
+        B::Join => "Join",
+        B::Cut => "Cut",
+        B::Intersect => "Intersect",
+        B::NewBody => "New Body",
+    }
+}
+
+/// `text` with its first letter capitalised (kernel and regeneration messages start in
+/// lower case).
+pub fn sentence(text: &str) -> String {
+    let mut chars = text.chars();
+    chars.next().map_or_else(String::new, |first| {
+        first.to_uppercase().chain(chars).collect()
+    })
 }
 
 #[cfg(test)]
