@@ -69,7 +69,10 @@ pub fn edit_sketch<T>(
                 "Not applied: it would over-constrain the sketch{detail}"
             )));
         }
-        solved.write_back(&mut data);
+        // A sketch that does not solve keeps the positions the edit gave it.
+        if solved.report.status == SolveStatus::Solved {
+            solved.write_back(&mut data);
+        }
         let params_after: BTreeSet<_> = data.parameters().into_iter().collect();
         stored.kind = FeatureKind::Sketch(data);
         doc.update_feature(feature, stored)?;

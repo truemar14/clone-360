@@ -337,6 +337,7 @@ impl SketchData {
     /// constraint and dimension on a deleted entity goes too. Returns the parameters of
     /// the dimensions removed, which the caller should delete once the sketch is saved.
     pub fn remove(&mut self, ids: &[SketchEntityId]) -> Vec<ParamId> {
+        // The origin is not stored and is never deleted.
         let mut gone: std::collections::BTreeSet<SketchEntityId> = ids
             .iter()
             .copied()
@@ -363,7 +364,7 @@ impl SketchData {
             .collect();
         for curve in curves {
             for p in curve.points() {
-                if self.curves_using(p).iter().all(|c| gone.contains(c)) {
+                if p != Self::ORIGIN && self.curves_using(p).iter().all(|c| gone.contains(c)) {
                     gone.insert(p);
                 }
             }
@@ -735,6 +736,27 @@ pub fn find_profiles(sketch: &SketchData, solved: &SolvedSketch) -> Vec<Profile>
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn removing_a_line_from_the_origin_keeps_origin_constraints() {
+        let mut d = SketchData::new(PlaneRef::Origin {
+            component: crate::ids::ComponentId(0),
+            plane: crate::naming::OriginPlane::XY,
+        });
+        let p = d.add_point(3.0, 4.0);
+        d.constraints
+            .push(SketchConstraint::Coincident(p, SketchData::ORIGIN));
+        let end = d.add_point(10.0, 0.0);
+        let line = d.add_curve(SketchCurve::Line {
+            start: SketchData::ORIGIN,
+            end,
+        });
+        d.remove(&[line]);
+        assert!(d.curve(line).is_none());
+        assert!(d.point(end).is_none(), "its own end point goes");
+        assert_eq!(d.constraints.len(), 1, "the origin constraint stays");
+    }
+
     use super::*;
     use crate::ids::ComponentId;
     use crate::naming::OriginPlane;

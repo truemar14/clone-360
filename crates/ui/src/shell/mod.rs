@@ -39,7 +39,7 @@ use crate::file::FileRequest;
 use crate::prefs::{PanelPrefs, Preferences};
 use crate::selection::Selection;
 use crate::sketch::plane::PlanePick;
-use crate::sketch::{SketchContext, SketchSession, Tool, View};
+use crate::sketch::{MarkerRestore, SketchContext, SketchSession, Tool, View};
 use crate::theme::{self, ThemeChoice};
 use crate::units::LengthUnit;
 
@@ -248,6 +248,9 @@ impl Shell {
             return false;
         }
         self.regen = c360_model::regenerate(&self.document, &self.kernel);
+        if let Some(s) = &mut self.sketch {
+            s.document_changed(self.document.revision());
+        }
         self.refresh_view();
         true
     }
@@ -481,9 +484,10 @@ impl Shell {
     }
 
     /// Enter sketch mode on sketch `id` and look straight at it.
-    fn open_sketch(&mut self, id: c360_model::FeatureId, restore: Option<usize>) {
+    fn open_sketch(&mut self, id: c360_model::FeatureId, restore: Option<MarkerRestore>) {
         let mut session = SketchSession::new(id);
         session.restore_marker = restore;
+        session.document_changed(self.document.revision());
         if let Some(tool) = self.pending_tool.take() {
             session.set_tool(tool);
         }
@@ -500,10 +504,18 @@ impl Shell {
         let Some(session) = self.sketch.take() else {
             return;
         };
-        if let Some(marker) = session.restore_marker {
-            let _ = self
+        let marker = match session.restore_marker {
+            Some(MarkerRestore::Start) => Some(0),
+            Some(MarkerRestore::After(f)) => self
                 .document
-                .set_marker(marker.min(self.document.timeline().len()));
+                .timeline()
+                .iter()
+                .position(|x| *x == f)
+                .map(|i| i + 1),
+            None => None,
+        };
+        if let Some(marker) = marker {
+            let _ = self.document.set_marker(marker);
         }
         self.sync();
         self.refresh_view();
@@ -524,7 +536,7 @@ impl Shell {
         Some(match (report.status, report.dof) {
             (c360_sketch::SolveStatus::Solved, Some(0)) => "Fully constrained".into(),
             (c360_sketch::SolveStatus::Solved, Some(n)) => format!("{n} DOF"),
-            (c360_sketch::SolveStatus::Solved, None) => String::new(),
+            (c360_sketch::SolveStatus::Solved, None) => return None,
             _ => "Not solved".into(),
         })
     }
@@ -619,6 +631,13 @@ impl Shell {
     /// Start an interactive command, cancelling any running one.
     pub fn start(&mut self, ctx: &egui::Context, mut cmd: Box<dyn Command>) {
         self.cancel_active();
+        // A modeling command ends sketch mode, as in Fusion. Sketch-only commands (not
+        // built yet: they report "not available") leave it open.
+        if !matches!(cmd.spec().behavior, command::Behavior::Sketch { .. }) {
+            self.finish_sketch();
+        }
+        self.plane_pick = None;
+        self.pending_tool = None;
         let mut message = None;
         cmd.begin(&mut CommandContext {
             design: &self.design,
@@ -706,6 +725,7 @@ impl Shell {
             Action::FinishSketch => {
                 self.cancel_active();
                 self.plane_pick = None;
+                self.pending_tool = None;
                 if self.sketch.is_some() {
                     self.finish_sketch();
                     self.notify(ctx, "Sketch finished");
@@ -769,9 +789,13 @@ impl Shell {
             let marker = self.document.marker();
             let restore = match index {
                 Some(i) if marker != i + 1 => {
+                    let restore = match marker {
+                        0 => MarkerRestore::Start,
+                        m => MarkerRestore::After(self.document.timeline()[m - 1]),
+                    };
                     let _ = self.document.set_marker(i + 1);
                     self.sync();
-                    Some(marker)
+                    Some(restore)
                 }
                 _ => None,
             };
@@ -1055,6 +1079,44 @@ pub(crate) mod tests {
             "the sketch is gone, so is sketch mode"
         );
         assert!(shell.design.timeline.is_empty());
+    }
+
+    #[test]
+    fn editing_an_earlier_sketch_rolls_back_and_forward() {
+        let ctx = egui::Context::default();
+        let mut doc = sketch_document();
+        let mut second = c360_model::sketch::SketchData::new(c360_model::PlaneRef::Origin {
+            component: doc.root_component(),
+            plane: c360_model::naming::OriginPlane::XY,
+        });
+        second.add_circle([0.0, 0.0], 5.0);
+        doc.add_feature(c360_model::Feature {
+            name: String::new(),
+            component: doc.root_component(),
+            kind: c360_model::FeatureKind::Sketch(second),
+        })
+        .unwrap();
+        let mut shell = Shell::new(doc, "Test");
+        let first = shell.document.timeline()[0];
+        shell.edit_feature(&ctx, first);
+        assert_eq!(
+            shell.document.marker(),
+            1,
+            "rolled back to just after the sketch"
+        );
+        shell.run_id(&ctx, "finish_sketch");
+        assert_eq!(shell.document.marker(), 2, "rolled forward again");
+    }
+
+    #[test]
+    fn a_modeling_command_ends_sketch_mode() {
+        let ctx = egui::Context::default();
+        let mut shell = Shell::new(sketch_document(), "Test");
+        let id = shell.document.timeline()[0];
+        shell.edit_feature(&ctx, id);
+        assert!(shell.sketch.is_some());
+        shell.run_id(&ctx, "fillet");
+        assert!(shell.sketch.is_none());
     }
 
     #[test]

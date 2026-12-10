@@ -178,6 +178,15 @@ impl Tool {
     }
 }
 
+/// Where the timeline marker goes when an edited sketch is finished.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarkerRestore {
+    /// Just after this feature (the last active one when editing started).
+    After(FeatureId),
+    /// Before every feature.
+    Start,
+}
+
 /// Where a placed point landed.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Snap {
@@ -238,6 +247,9 @@ pub struct View<'a> {
     pub rect: egui::Rect,
     /// Physical pixels per point.
     pub pixels_per_point: f32,
+    /// A left drag navigates the camera (the navigation bar's pan, orbit or zoom mode),
+    /// so it must not also drag sketch geometry.
+    pub primary_navigates: bool,
 }
 
 impl View<'_> {
@@ -331,9 +343,12 @@ pub struct SketchSession {
     pub feature: FeatureId,
     /// The active tool.
     pub tool: Tool,
-    /// Timeline marker to return to when the sketch is finished (it was rolled back to
-    /// just after the sketch for editing).
-    pub restore_marker: Option<usize>,
+    /// Where to put the timeline marker when the sketch is finished, if it was moved to
+    /// just after the sketch for editing.
+    pub restore_marker: Option<MarkerRestore>,
+    /// The document revision this session last saw; a change from elsewhere (undo,
+    /// redo, another panel) drops selections that are list positions.
+    seen_revision: u64,
     /// Picked items, for delete and construction toggling.
     pub selected: BTreeSet<Pick>,
     placed: Vec<Placed>,
@@ -353,6 +368,7 @@ impl SketchSession {
             feature,
             tool: Tool::Select,
             restore_marker: None,
+            seen_revision: 0,
             selected: BTreeSet::new(),
             placed: Vec::new(),
             picks: Vec::new(),
@@ -362,6 +378,19 @@ impl SketchSession {
             editing: None,
             layout: Vec::new(),
         }
+    }
+
+    /// Note the document's revision after a change. A change this session did not make
+    /// may have renumbered the sketch's constraints and dimensions, so selections and the
+    /// value box that refer to them by position are dropped.
+    pub fn document_changed(&mut self, revision: u64) {
+        if revision == self.seen_revision {
+            return;
+        }
+        self.seen_revision = revision;
+        self.selected.retain(|p| matches!(p, Pick::Entity(_)));
+        self.editing = None;
+        self.drag = None;
     }
 
     /// Switch tools, dropping any half-finished input.
@@ -487,7 +516,7 @@ impl SketchSession {
         });
         self.hover = pos.and_then(|p| self.pick_at(cx, view, p));
 
-        if self.tool == Tool::Select {
+        if self.tool == Tool::Select && !view.primary_navigates {
             self.drag_step(response, cx);
         }
         if clicked && let Some(p) = pos {
@@ -669,6 +698,8 @@ impl SketchSession {
             return;
         }
         match self.tool {
+            // Clicking an existing point adds nothing.
+            Tool::Point if matches!(placed.snap, Snap::Point(_)) => {}
             Tool::Point => {
                 self.commit(cx, "Point", |_, data| {
                     point_for(data, &placed);
@@ -824,7 +855,10 @@ impl SketchSession {
         f: impl FnOnce(&mut Document, &mut SketchData) -> Result<T, String>,
     ) -> Option<T> {
         match edit_sketch(cx.document, cx.regen, self.feature, label, f) {
-            Ok(v) => Some(v),
+            Ok(v) => {
+                self.seen_revision = cx.document.revision();
+                Some(v)
+            }
             Err(e) => {
                 *cx.message = Some(e);
                 None
@@ -1005,7 +1039,8 @@ impl SketchSession {
             return false;
         }
         let picks = std::mem::take(&mut self.selected);
-        self.commit(cx, "Delete", |_, d| {
+        let kept = picks.clone();
+        let done = self.commit(cx, "Delete", |_, d| {
             let mut constraints: Vec<usize> = Vec::new();
             let mut dimensions: Vec<usize> = Vec::new();
             let mut entities = Vec::new();
@@ -1031,6 +1066,10 @@ impl SketchSession {
             d.remove(&entities);
             Ok(())
         });
+        // Refused: keep the selection so the user can adjust it.
+        if done.is_none() {
+            self.selected = kept;
+        }
         true
     }
 

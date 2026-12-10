@@ -105,13 +105,27 @@ impl Clone360App {
             return;
         };
         let to = |p: c360_core_math::Point3| DVec3::new(p.x, p.y, p.z);
+        // Every curve's extent, not just its points (a circle's points are its centre).
         let mut points: Vec<DVec3> = geometry
             .sketch
             .entities()
-            .filter_map(|(e, _)| geometry.sketch.point(e))
+            .flat_map(|(e, _)| {
+                let mut pts = c360_model::regen::curve_polyline(&geometry.sketch, e);
+                pts.extend(geometry.sketch.point(e));
+                pts
+            })
             .map(|p| to(geometry.to_world(p)))
             .collect();
-        if points.len() < 2 {
+        let degenerate = {
+            let min = points
+                .iter()
+                .fold(DVec3::splat(f64::INFINITY), |a, p| a.min(*p));
+            let max = points
+                .iter()
+                .fold(DVec3::splat(f64::NEG_INFINITY), |a, p| a.max(*p));
+            !(max - min).max_element().is_finite() || (max - min).max_element() < 1e-3
+        };
+        if degenerate {
             let scene = self.viewport.scene().bounds();
             points = match scene {
                 Some(b) => vec![b.min, b.max],
@@ -265,6 +279,7 @@ impl eframe::App for Clone360App {
                         camera: panel.camera(),
                         rect: response.response.rect,
                         pixels_per_point: ui.ctx().pixels_per_point(),
+                        primary_navigates: panel.primary_navigates(),
                     };
                     shell.sketch_frame(ui, &response.response, response.click.is_some(), &view);
                 }

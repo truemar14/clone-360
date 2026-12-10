@@ -232,6 +232,11 @@ impl ViewportPanel {
         }
     }
 
+    /// Whether a left drag navigates (the navigation bar's pan, orbit or zoom mode).
+    pub fn primary_navigates(&self) -> bool {
+        self.primary_drag.is_some()
+    }
+
     /// Animate to look from `direction` at `bounds`, framing them.
     pub fn look_at(&mut self, direction: DVec3, bounds: c360_render::Aabb, viewport: DVec2) {
         let seconds = self.navigation.transition_seconds;
