@@ -468,7 +468,8 @@ impl Surface for NurbsSurface {
         } else {
             match self.subsurface(d) {
                 Ok(s) => s.points,
-                Err(_) => vec![self.point_at(d.u.min, d.v.min)],
+                // A zero-width domain (an iso-curve): the whole hull is a safe bound.
+                Err(_) => self.points.clone(),
             }
         };
         Aabb3::from_points(&pts)

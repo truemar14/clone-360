@@ -164,9 +164,15 @@ fn plane_cuts_sphere_in_a_circle() {
         &MarchOptions::default(),
         &Tolerance::DEFAULT,
     );
+    // The NURBS sphere is closed but not periodic, so the circle is one branch that ends
+    // on both sides of the surface's seam.
     assert_eq!(branches.len(), 1, "{branches:?}");
     let b = &branches[0];
-    assert!(b.closed);
+    let (first, last) = (b.points[0].point, b.points[b.points.len() - 1].point);
+    assert!(
+        b.closed || (first - last).norm() < 1e-6,
+        "{first:?} {last:?}"
+    );
     let r = 0.75f64.sqrt();
     for q in &b.points {
         assert!((q.point.z - 0.5).abs() < 1e-7);
@@ -264,4 +270,78 @@ fn branches_stop_at_domain_boundaries() {
             .any(|e| (e - Point3::new(0.0, 1.0, 0.0)).norm() < 1e-5),
         "{ends:?}"
     );
+}
+
+#[test]
+fn seam_and_tangent_hits_are_reported_once() {
+    // A full circle meets the plane x = 1 only at its seam point (1, 0, 0).
+    let c = Circle3 {
+        frame: Frame3::world(),
+        radius: 1.0,
+    };
+    let plane = NurbsSurface::bilinear(
+        Point3::new(1.0, -2.0, -2.0),
+        Point3::new(1.0, 2.0, -2.0),
+        Point3::new(1.0, -2.0, 2.0),
+        Point3::new(1.0, 2.0, 2.0),
+    );
+    let hits = curve_surface(
+        &c,
+        c.domain(),
+        &plane,
+        plane.domain(),
+        &Tolerance::with_linear(1e-5),
+    );
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    let l = Line3 {
+        origin: Point3::new(1.0, -3.0, 0.0),
+        direction: Vector3::y(),
+    };
+    let hits = curve_curve3(
+        &c,
+        c.domain(),
+        &l,
+        Interval::new(0.0, 6.0),
+        &Tolerance::with_linear(1e-5),
+    );
+    assert_eq!(hits.len(), 1, "{hits:?}");
+}
+
+#[test]
+fn zero_width_domains_have_bounding_boxes_covering_the_iso_curve() {
+    let p = plane_z(0.0, 1.0);
+    let b = p.bounding_box(SurfaceDomain::new(
+        Interval::new(0.5, 0.5),
+        Interval::new(0.0, 1.0),
+    ));
+    assert!(b.contains(&p.point_at(0.5, 0.0)) && b.contains(&p.point_at(0.5, 1.0)));
+}
+
+#[test]
+fn closed_loops_are_traced_once_with_large_steps() {
+    let s = sphere(1.0);
+    let p = plane_z(0.3, 2.0);
+    let opts = MarchOptions {
+        max_step: 10.0,
+        grid: 40,
+        ..MarchOptions::default()
+    };
+    let branches = surface_surface(
+        &s,
+        s.domain(),
+        &p,
+        p.domain(),
+        &[],
+        &opts,
+        &Tolerance::DEFAULT,
+    );
+    assert_eq!(branches.len(), 1);
+    // A planar p-curve closes without a spurious jump.
+    let fit = branches[0].fit().unwrap();
+    let d = fit.pcurve_b.param_range();
+    let (a, b) = (
+        c360_geometry::Curve2::point_at(&fit.pcurve_b, d.min),
+        c360_geometry::Curve2::point_at(&fit.pcurve_b, d.max),
+    );
+    assert!((a - b).norm() < 1e-9);
 }

@@ -49,13 +49,22 @@ impl KnotVector {
                 "knot vector must be clamped (end knots repeated degree + 1 times)".into(),
             ));
         }
-        let mut run = 1;
-        for w in knots[p..n - p].windows(2) {
-            run = if w[1] == w[0] { run + 1 } else { 1 };
-            if run > p && w[1] != b {
+        if knots[p + 1] <= a || knots[n - p - 2] >= b {
+            return Err(GeometryError::InvalidInput(
+                "end knots may repeat at most degree + 1 times".into(),
+            ));
+        }
+        let interior = &knots[p + 1..n - p - 1];
+        let mut run = 0;
+        for (i, &k) in interior.iter().enumerate() {
+            run = if i > 0 && interior[i - 1] == k {
+                run + 1
+            } else {
+                1
+            };
+            if run > p {
                 return Err(GeometryError::InvalidInput(format!(
-                    "interior knot {} repeats more than the degree",
-                    w[1]
+                    "interior knot {k} repeats more than the degree"
                 )));
             }
         }
@@ -253,6 +262,8 @@ mod tests {
         assert!(KnotVector::new(1, vec![0.0, 0.5, 1.0, 1.0]).is_err());
         assert!(KnotVector::new(1, vec![0.0, 0.0, 1.0, 0.5, 1.0, 1.0]).is_err());
         assert!(KnotVector::new(1, vec![0.0, 0.0, 0.5, 0.5, 1.0, 1.0]).is_err());
+        assert!(KnotVector::new(2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]).is_err());
+        assert!(KnotVector::new(2, vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).is_err());
         assert!(KnotVector::new(2, vec![0.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0]).is_ok());
     }
 

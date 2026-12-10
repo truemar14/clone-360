@@ -26,6 +26,9 @@ use c360_core_math::{Interval, Point2, Point3, Tolerance, Vector2, Vector3};
 use crate::numeric::{finite_range, wrap};
 use crate::{Curve2, Curve3, GeometryError, NurbsCurve2, NurbsCurve3, Surface, SurfaceDomain};
 
+/// Hits closer than this many linear tolerances are reported once.
+const DUPLICATE: f64 = 10.0;
+
 /// A point where a curve meets a surface.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CurveSurfaceHit {
@@ -200,7 +203,7 @@ pub fn curve_surface(
                 (DVector::from_column_slice(r.as_slice()), j)
             },
             |x| {
-                x[0] = range.clamp(x[0]);
+                x[0] = place(x[0], range, curve.period());
                 x[1] = place(x[1], dom.u, pu);
                 x[2] = place(x[2], dom.v, pv);
             },
@@ -214,9 +217,11 @@ pub fn curve_surface(
             uv: Point2::new(x[1], x[2]),
             point: curve.point_at(x[0]),
         };
+        // One geometric point is one hit, whatever parameters the seeds converged to
+        // (slow convergence at tangencies, or both ends of a periodic range).
         if hits
             .iter()
-            .all(|h| (h.point - hit.point).norm() > tol.linear || (h.t - hit.t).abs() > 1e-9)
+            .all(|h| (h.point - hit.point).norm() > DUPLICATE * tol.linear)
         {
             hits.push(hit);
         }
@@ -342,7 +347,7 @@ fn curve_curve<const D: usize>(
         let p = ea(x[0])[0];
         if hits
             .iter()
-            .all(|h| (h.2 - p).norm() > tol.linear || (h.0 - x[0]).abs() > 1e-9)
+            .all(|h| (h.2 - p).norm() > DUPLICATE * tol.linear)
         {
             hits.push((x[0], x[1], p));
         }
@@ -448,6 +453,10 @@ pub struct SsiBranch {
     pub points: Vec<SsiPoint>,
     /// Whether the branch closes on itself.
     pub closed: bool,
+    /// Periods of the first surface's parameters, for unwrapping across the closure.
+    pub periods_a: (Option<f64>, Option<f64>),
+    /// Periods of the second surface's parameters.
+    pub periods_b: (Option<f64>, Option<f64>),
 }
 
 /// The intersection curve of a branch and its images on both surfaces, sharing one
@@ -473,8 +482,8 @@ impl SsiBranch {
             // offsets as the last one, i.e. continue the unwrapped parameters.
             let last = pts.len() - 1;
             let prev = pts[last - 1];
-            pts[last].uv_a = nearest_copy(pts[last].uv_a, prev.uv_a);
-            pts[last].uv_b = nearest_copy(pts[last].uv_b, prev.uv_b);
+            pts[last].uv_a = nearest_copy(pts[last].uv_a, prev.uv_a, self.periods_a);
+            pts[last].uv_b = nearest_copy(pts[last].uv_b, prev.uv_b, self.periods_b);
         }
         let mut ts = vec![0.0];
         for w in pts.windows(2) {
@@ -504,24 +513,15 @@ impl SsiBranch {
     }
 }
 
-/// `uv` shifted by whole multiples of 2π in each coordinate to be nearest `reference`.
-/// Only meaningful for angle-parameterised directions; for others the shift is zero
-/// because the difference is far below π.
-fn nearest_copy(uv: Point2, reference: Point2) -> Point2 {
-    let tau = std::f64::consts::TAU;
-    let shift = |x: f64, r: f64| x + ((r - x) / tau).round() * tau;
-    let (dx, dy) = (uv.x - reference.x, uv.y - reference.y);
+/// `uv` shifted by whole periods in each periodic direction to be nearest `reference`.
+fn nearest_copy(uv: Point2, reference: Point2, periods: (Option<f64>, Option<f64>)) -> Point2 {
+    let shift = |x: f64, r: f64, p: Option<f64>| match p {
+        Some(p) => x + ((r - x) / p).round() * p,
+        None => x,
+    };
     Point2::new(
-        if dx.abs() > std::f64::consts::PI {
-            shift(uv.x, reference.x)
-        } else {
-            uv.x
-        },
-        if dy.abs() > std::f64::consts::PI {
-            shift(uv.y, reference.y)
-        } else {
-            uv.y
-        },
+        shift(uv.x, reference.x, periods.0),
+        shift(uv.y, reference.y, periods.1),
     )
 }
 
@@ -633,6 +633,20 @@ impl Ssi<'_> {
             && in_range(p.uv_b.y, self.db.v, self.b.period_v(), eps)
     }
 
+    /// Whether moving from `from` to `to` made a non-periodic parameter jump (the
+    /// solver landed on the far side of a closed but non-periodic surface's seam, such as
+    /// a full NURBS revolution). Such a step leaves the parameter domain.
+    fn jumped(&self, from: &SsiPoint, to: &SsiPoint) -> bool {
+        let check = |s: &dyn Surface, a: Point2, b: Point2| {
+            let d = s.domain();
+            let far = |x: f64, y: f64, r: Interval, p: Option<f64>| {
+                p.is_none() && r.is_finite() && (x - y).abs() > 0.25 * r.length()
+            };
+            far(a.x, b.x, d.u, s.period_u()) || far(a.y, b.y, d.v, s.period_v())
+        };
+        check(self.a, from.uv_a, to.uv_a) || check(self.b, from.uv_b, to.uv_b)
+    }
+
     /// The unit tangent of the intersection at `p`, or `None` where the surfaces touch.
     fn tangent(&self, p: &SsiPoint) -> Option<Vector3> {
         let na = self.a.normal_at(p.uv_a.x, p.uv_a.y)?;
@@ -693,7 +707,7 @@ impl Ssi<'_> {
             let Some((next, nt, turn)) = accepted else {
                 return (out, false);
             };
-            if !self.inside(&next) {
+            if !self.inside(&next) || self.jumped(&cur, &next) {
                 // Bisect for the domain boundary.
                 let (mut lo, mut hi) = (0.0, h);
                 let mut last_in = cur;
@@ -702,7 +716,7 @@ impl Ssi<'_> {
                     let pa = Self::predict(self.a, cur.uv_a, &(tan * mid));
                     let pb = Self::predict(self.b, cur.uv_b, &(tan * mid));
                     match self.refine(pa, pb, Some((cur.point + tan * mid, tan))) {
-                        Some(p) if self.inside(&p) => {
+                        Some(p) if self.inside(&p) && !self.jumped(&cur, &p) => {
                             lo = mid;
                             last_in = p;
                         }
@@ -717,7 +731,20 @@ impl Ssi<'_> {
             let step = (next.point - cur.point).norm();
             travelled += step;
             if travelled > 2.5 * h && (next.point - start.point).norm() < 0.75 * h.max(step) {
-                // Back at the start (the next step would overshoot it): closed loop.
+                // Back at the start (the next step would overshoot it): closed loop. If the
+                // start sits on the other side of a non-periodic seam, end on this side's
+                // copy of it instead, so parameters stay continuous.
+                if self.jumped(&cur, &start) {
+                    let d = start.point - cur.point;
+                    let pa = Self::predict(self.a, cur.uv_a, &d);
+                    let pb = Self::predict(self.b, cur.uv_b, &d);
+                    if let Some(end) = self.refine(pa, pb, Some((start.point, tan))) {
+                        if !self.jumped(&cur, &end) {
+                            out.push(end);
+                        }
+                    }
+                    return (out, false);
+                }
                 return (out, true);
             }
             out.push(next);
@@ -823,7 +850,11 @@ pub fn surface_surface(
             continue;
         }
         let near = |br: &SsiBranch| {
-            br.points.windows(2).any(|w| {
+            let mut pts: Vec<SsiPoint> = br.points.clone();
+            if br.closed && pts.len() > 1 {
+                pts.push(pts[0]);
+            }
+            pts.windows(2).any(|w| {
                 let (s, _) = segment_closest(
                     &w[0].point.coords,
                     &w[1].point.coords,
@@ -854,7 +885,12 @@ pub fn surface_surface(
             points.extend(fwd);
         }
         if points.len() >= 2 || closed {
-            branches.push(SsiBranch { points, closed });
+            branches.push(SsiBranch {
+                points,
+                closed,
+                periods_a: (a.period_u(), a.period_v()),
+                periods_b: (b.period_u(), b.period_v()),
+            });
         }
     }
     branches
@@ -886,7 +922,11 @@ mod tests {
     #[test]
     fn nearest_copy_unwraps_angles() {
         let tau = std::f64::consts::TAU;
-        let p = nearest_copy(Point2::new(0.1, 3.0), Point2::new(tau - 0.1, 3.0));
+        let p = nearest_copy(
+            Point2::new(0.1, 3.0),
+            Point2::new(tau - 0.1, 9.0),
+            (Some(tau), None),
+        );
         assert!((p.x - (tau + 0.1)).abs() < 1e-12);
         assert_eq!(p.y, 3.0);
     }
