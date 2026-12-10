@@ -30,7 +30,9 @@ pub(super) fn show(shell: &mut Shell, ui: &mut egui::Ui) {
                 let text = match (message, shell.active_command()) {
                     (Some(m), _) => m.text.clone(),
                     (None, Some(cmd)) => cmd.hint(),
-                    (None, None) => "Select an object or choose a command".to_owned(),
+                    (None, None) => shell
+                        .sketch_hint()
+                        .unwrap_or_else(|| "Select an object or choose a command".to_owned()),
                 };
                 ui.label(RichText::new(text).small().color(palette.text));
                 if message.is_some() {
@@ -45,6 +47,11 @@ pub(super) fn show(shell: &mut Shell, ui: &mut egui::Ui) {
                     ui.label(RichText::new(shell.design.units.symbol()).small())
                         .on_hover_text("Document units");
                     ui.separator();
+                    if let Some(dof) = shell.sketch_freedom() {
+                        ui.label(RichText::new(dof).small())
+                            .on_hover_text("Degrees of freedom left in the sketch");
+                        ui.separator();
+                    }
                     let filter = shell.selection.filter();
                     if filter != crate::selection::SelectionFilter::ALL {
                         ui.label(

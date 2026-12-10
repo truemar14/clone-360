@@ -148,7 +148,8 @@ fn command_button(
 ) {
     let active = shell
         .active_command()
-        .is_some_and(|c| c.spec().id == spec.id);
+        .is_some_and(|c| c.spec().id == spec.id)
+        || shell.sketch_tool_command() == Some(spec.id);
     let button = egui::Button::new(RichText::new(spec.icon).size(20.0).color(color))
         .frame_when_inactive(active)
         .selected(active)

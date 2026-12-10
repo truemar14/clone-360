@@ -90,7 +90,7 @@ DXF import/export of sketches in `io`, global undo/redo.
 
 ### Acceptance checklist
 
-- [ ] Click Create Sketch, pick the XY plane, and the camera turns to look
+- [x] Click Create Sketch, pick the XY plane, and the camera turns to look
       straight at the sketch plane.
 - [ ] Draw with: line (chained), two-point and center rectangle, center and
       two-point circle, three-point and center-point arc, tangent arc (by
@@ -104,22 +104,22 @@ DXF import/export of sketches in `io`, global undo/redo.
       and deleted.
 - [ ] Add dimensions (linear, aligned, angular, radial, diameter) by
       clicking geometry. Typing a new value updates the sketch immediately.
-- [ ] Dimensions accept expressions with units, for example `25 mm + 1 in`
+- [x] Dimensions accept expressions with units, for example `25 mm + 1 in`
       or `width / 2` after defining a `width` parameter.
-- [ ] Under-constrained geometry is drawn in one color, fully constrained in
+- [x] Under-constrained geometry is drawn in one color, fully constrained in
       another, and the status bar shows the remaining degrees of freedom.
       Dragging an under-constrained point moves it while keeping all
       constraints satisfied.
-- [ ] Adding a conflicting or redundant constraint is refused with a clear
+- [x] Adding a conflicting or redundant constraint is refused with a clear
       message naming the conflicting constraints, and the sketch is left
       unchanged.
 - [ ] Trim, extend, break, offset, sketch fillet, sketch chamfer, mirror,
       rectangular pattern and circular pattern all work on the
       `tests/models/sketch_bracket` reference sketch.
-- [ ] Closed regions are detected and shaded as profiles, including nested
+- [x] Closed regions are detected and shaded as profiles, including nested
       regions (a circle inside a rectangle gives two profiles).
-- [ ] Undo and redo step through every action, including dimension edits.
-- [ ] The sketch round-trips through the native file.
+- [x] Undo and redo step through every action, including dimension edits.
+- [x] The sketch round-trips through the native file.
 - [ ] Insert a DXF file (`tests/models/plate.dxf`) into a sketch, and export a
       sketch to DXF that opens correctly in LibreCAD or QCAD.
 - [ ] A sketch with 500 constrained entities stays interactive while

@@ -12,7 +12,7 @@
 
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-use c360_render::glam::DVec2;
+use c360_render::glam::{DVec2, DVec3};
 use c360_render::{
     Camera, FrameInput, Modifiers, NavAction, NavigationController, OrbitMode, PickHit,
     PickOptions, PointerButton, Projection, Scene, SceneItem, StandardView, ViewOptions,
@@ -227,7 +227,18 @@ impl ViewportPanel {
                     None => log::info!("Look At needs a selected flat face"),
                 }
             }
+            // The app resolves the sketch's plane and calls `look_at`.
+            ViewRequest::LookAtSketch(_) => {}
         }
+    }
+
+    /// Animate to look from `direction` at `bounds`, framing them.
+    pub fn look_at(&mut self, direction: DVec3, bounds: c360_render::Aabb, viewport: DVec2) {
+        let seconds = self.navigation.transition_seconds;
+        self.camera
+            .animate_look_at(direction, bounds, viewport, seconds);
+        // The view is chosen; geometry appearing later must not refit it.
+        self.fitted = true;
     }
 
     /// Draw the viewport into all of `ui`'s available space and handle its input.
