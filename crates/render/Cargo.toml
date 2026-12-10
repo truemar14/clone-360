@@ -1,6 +1,6 @@
 [package]
 name = "c360-render"
-description = "wgpu viewport renderer and B-rep tessellation"
+description = "wgpu viewport renderer: scene, camera, shading, picking, headless snapshots"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -15,6 +15,10 @@ c360-model.workspace = true
 wgpu.workspace = true
 bytemuck.workspace = true
 glam.workspace = true
+thiserror.workspace = true
+log.workspace = true
+pollster.workspace = true
+png.workspace = true
 
 [dev-dependencies]
 naga.workspace = true

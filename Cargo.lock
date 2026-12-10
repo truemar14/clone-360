@@ -642,7 +642,11 @@ dependencies = [
  "c360-kernel",
  "c360-model",
  "glam 0.34.1",
+ "log",
  "naga",
+ "png",
+ "pollster",
+ "thiserror 2.0.21",
  "wgpu",
 ]
 
