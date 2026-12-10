@@ -77,24 +77,59 @@ Plan:
 ## Native project format
 
 Our own format must be open, documented in this repository, stable across
-versions, and pleasant to keep in git. Proposal (working extension `.c360`,
-renamed when the product is named):
+versions, and pleasant to keep in git. Working extension `.c360`, renamed when
+the product is named.
+
+**Status:** schema 1 is implemented in `crates/io/src/native.rs` and used by
+File, New/Open/Save/Save As in the app (December 2026). The layout below is
+what schema 1 writes; entries marked *planned* are reserved names that later
+schemas fill in.
 
 ```
-model.c360  (ZIP, deflate or zstd)
-├── manifest.json        schema version, app version, units, document id
+model.c360  (ZIP, deflate)
+├── manifest.json          format "c360-design", schema, app_version,
+│                          document_id, length_unit, design_hash
 ├── design/
-│   ├── parameters.json  user parameters and expressions
-│   ├── timeline.json    ordered features with their inputs
-│   ├── sketches/*.json  entities, constraints, dimensions
-│   ├── components.json  component tree, occurrences, joints
-│   └── naming.json      persistent face/edge/vertex id maps
-├── brep/*.bin           exact B-rep cache (postcard), optional
-├── mesh/*.bin           display tessellation cache, optional
-├── cam/*.json           setups, tools, operations (M6)
-├── drawings/*.json      sheets, views, annotations (M5)
-└── thumbnails/preview.png
+│   ├── document.json      settings, id allocator, and any document field
+│   │                      not routed to the files below
+│   ├── parameters.json    user and model parameters and expressions
+│   ├── timeline.json      features (sketches included) by id, timeline
+│   │                      order, rollback marker
+│   ├── components.json    component tree, occurrences
+│   ├── naming.json        user-assigned body names; persistent face/edge/
+│   │                      vertex maps (planned)
+│   └── sketches/*.json    planned: sketches split out of timeline.json
+├── brep/*.bin             exact B-rep cache (postcard), optional
+├── mesh/*.bin             display tessellation cache (postcard), optional
+├── cam/*.json             setups, tools, operations (M6, planned)
+├── drawings/*.json        sheets, views, annotations (M5, planned)
+└── thumbnails/preview.png planned
 ```
+
+How schema 1 is written and read:
+
+- The records are the `c360_model::DocumentData` serde form, split by
+  top-level field. A field the model adds later lands in
+  `design/document.json` automatically; reading merges every top-level
+  `design/*.json` back into one object, and a field that appears in two
+  records is an error.
+- JSON keeps struct fields in declaration order (`serde_json` with
+  `preserve_order`), is pretty-printed, and every entry has a fixed
+  timestamp, so the same design always produces the same bytes.
+- `design_hash` is 64-bit FNV-1a over each record's path and bytes. A cache
+  entry is a postcard-encoded envelope whose first field is the hash it was
+  computed from; on open, caches whose hash does not match the records are
+  dropped and rebuilt.
+- `document_id` (128 random bits, hex) is created with the design and kept by
+  Save As, so references from other designs survive moves and renames.
+- Saves are atomic: the archive is written to a temporary file beside the
+  target, flushed, and renamed over it.
+- Opening checks the timeline (every listed feature defined, no duplicates,
+  marker in range), repairs an id counter that a hand edit left too low, and
+  caps decompressed sizes so a hostile archive cannot exhaust memory.
+- A file whose schema is newer than the app is refused with a message naming
+  the version that wrote it. Older schemas run through `MIGRATIONS`, one
+  function per schema step operating on the JSON records.
 
 Rules:
 

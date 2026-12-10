@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Registers the native design format so file managers open .c360 files with Clone 360.
+     Installed to share/mime/packages/; the desktop entry lists the type in MimeType. -->
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-clone360">
+    <comment>Clone 360 design</comment>
+    <sub-class-of type="application/zip"/>
+    <generic-icon name="io.github.truemar14.Clone360"/>
+    <glob pattern="*.c360"/>
+  </mime-type>
+</mime-info>

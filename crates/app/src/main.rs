@@ -31,6 +31,17 @@ fn main() -> eframe::Result {
     eframe::run_native(
         c360_ui::APP_NAME,
         options,
-        Box::new(|cc| Ok(Box::new(c360_ui::Clone360App::new(cc)?))),
+        Box::new(|cc| {
+            let mut app = c360_ui::Clone360App::new(cc)?;
+            // `clone-360 part.c360`, as the desktop entry and file managers call it.
+            // Skips flags such as macOS's `-psn_…` process serial number.
+            let file = std::env::args_os()
+                .skip(1)
+                .find(|a| !a.to_string_lossy().starts_with('-'));
+            if let Some(path) = file {
+                app.open_on_start(path.into());
+            }
+            Ok(Box::new(app))
+        }),
     )
 }

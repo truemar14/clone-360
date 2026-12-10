@@ -34,6 +34,7 @@ use crate::command::{
     self, Action, Command, CommandContext, CommandSpec, Keymap, RibbonTab, Workspace,
 };
 use crate::design::{DesignView, NodeStates};
+use crate::file::FileRequest;
 use crate::prefs::{PanelPrefs, Preferences};
 use crate::selection::Selection;
 use crate::theme::{self, ThemeChoice};
@@ -133,6 +134,10 @@ pub struct Shell {
     pub recent: Vec<String>,
     /// Preferences as last saved, so unchanged ones are not rewritten.
     saved_prefs: Option<Preferences>,
+    /// The design has changes that are not saved to its file (set by the app).
+    pub unsaved: bool,
+    /// The latest File menu request; the app takes it with [`Shell::take_file_request`].
+    file_request: Option<FileRequest>,
     active: Option<Box<dyn Command>>,
     command_error: Option<String>,
     message: Option<Message>,
@@ -179,6 +184,8 @@ impl Shell {
             keymap: Keymap::default(),
             recent: Vec::new(),
             saved_prefs: None,
+            unsaved: false,
+            file_request: None,
             active: None,
             command_error: None,
             message: None,
@@ -477,10 +484,10 @@ impl Shell {
                 };
                 self.notify(ctx, text);
             }
-            Action::Save => {
-                let name = self.design.name.clone();
-                self.notify(ctx, format!("Saved {name} (stub: no file format yet)"));
-            }
+            Action::New => self.request_file(FileRequest::New),
+            Action::Open => self.request_file(FileRequest::Open),
+            Action::Save => self.request_file(FileRequest::Save),
+            Action::SaveAs => self.request_file(FileRequest::SaveAs),
             Action::ToggleConstruction => {
                 let text = if self.design.active_sketch.is_some() {
                     "Toggled construction on selected sketch geometry"
@@ -511,6 +518,17 @@ impl Shell {
     /// Ask the viewport to move the camera. The latest request wins.
     pub fn request_view(&mut self, request: ViewRequest) {
         self.pending_view = Some(request);
+    }
+
+    /// Take the pending File menu request; called by the app each frame.
+    pub fn take_file_request(&mut self) -> Option<FileRequest> {
+        self.file_request.take()
+    }
+
+    /// Ask the app to carry out a File menu request on the next frame.
+    pub fn request_file(&mut self, request: FileRequest) {
+        self.cancel_active();
+        self.file_request = Some(request);
     }
 
     /// Take the pending camera request; called by the viewport each frame.

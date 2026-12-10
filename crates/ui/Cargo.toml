@@ -11,6 +11,7 @@ publish.workspace = true
 [dependencies]
 c360-core-math.workspace = true
 c360-kernel.workspace = true
+c360-io.workspace = true
 c360-model.workspace = true
 c360-sketch.workspace = true
 c360-render.workspace = true
@@ -18,6 +19,7 @@ eframe.workspace = true
 egui.workspace = true
 egui-wgpu.workspace = true
 log.workspace = true
+rfd.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 toml.workspace = true

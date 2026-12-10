@@ -105,11 +105,12 @@ jobs:
         run: |
           desktop-file-validate "packaging/linux/$APP_ID.desktop"
           bin="target/$TARGET/release/clone-360"
-          mkdir -p dist "$PKG/share/applications" "$PKG/share/metainfo"
+          mkdir -p dist "$PKG/share/applications" "$PKG/share/metainfo" "$PKG/share/mime/packages"
           install -m755 "$bin" "$PKG/"
           cp README.md "$PKG/"
           cp "packaging/linux/$APP_ID.desktop" "$PKG/share/applications/"
           cp "packaging/linux/$APP_ID.metainfo.xml" "$PKG/share/metainfo/"
+          cp "packaging/linux/$APP_ID.mime.xml" "$PKG/share/mime/packages/$APP_ID.xml"
           cp -r packaging/linux/icons "$PKG/share/"
           tar -czf "dist/$PKG.tar.gz" "$PKG"
           VERSION="$VERSION" UPDATE_INFO="gh-releases-zsync|${GITHUB_REPOSITORY/\//|}|latest|Clone_360-*-x86_64.AppImage.zsync" \

@@ -131,8 +131,14 @@ pub enum Action {
     FinishSketch,
     /// Open the Parameters dialog.
     Parameters,
-    /// Save the design (stub).
+    /// Start a new design (asks first if there are unsaved changes).
+    New,
+    /// Open a design file.
+    Open,
+    /// Save the design to its file, asking where if it has none.
     Save,
+    /// Save the design to a new file.
+    SaveAs,
     /// Open the Preferences dialog.
     Preferences,
     /// Show the keyboard shortcut reference.

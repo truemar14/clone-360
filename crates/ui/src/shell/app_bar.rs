@@ -87,18 +87,27 @@ fn left(shell: &mut Shell, ui: &mut egui::Ui, palette: &Palette) {
 
 fn file_menu(shell: &mut Shell, ui: &mut egui::Ui) {
     let ctx = ui.ctx().clone();
-    if ui.button(format!("{}  New Design", icons::FILE)).clicked() {
-        shell.replace_document(c360_model::Document::new(), "Untitled");
+    let keymap = shell.keymap.clone();
+    let item = |ui: &mut egui::Ui, icon: &str, label: &str, command: &str| {
+        let shortcut = keymap
+            .shortcut_for(command)
+            .map(|s| ctx.format_shortcut(&s))
+            .unwrap_or_default();
+        ui.add(egui::Button::new(format!("{icon}  {label}")).shortcut_text(shortcut))
+            .clicked()
+    };
+    if item(ui, icons::FILE, "New Design", "new_design") {
+        shell.run_action(&ctx, Action::New);
     }
-    if ui
-        .button(format!("{}  Open…", icons::FOLDER_OPEN))
-        .clicked()
-    {
-        shell.notify(&ctx, "Opening files needs the io crate (not built yet)");
+    if item(ui, icons::FOLDER_OPEN, "Open…", "open") {
+        shell.run_action(&ctx, Action::Open);
     }
     ui.separator();
-    if ui.button(format!("{}  Save", icons::FLOPPY_DISK)).clicked() {
+    if item(ui, icons::FLOPPY_DISK, "Save", "save") {
         shell.run_action(&ctx, Action::Save);
+    }
+    if item(ui, icons::FLOPPY_DISK, "Save As…", "save_as") {
+        shell.run_action(&ctx, Action::SaveAs);
     }
     if ui.button(format!("{}  Export…", icons::EXPORT)).clicked() {
         shell.notify(&ctx, "Export needs the io crate (not built yet)");
@@ -134,7 +143,7 @@ fn document_tab(shell: &mut Shell, ui: &mut egui::Ui, palette: &Palette) {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(icons::CUBE).color(palette.accent));
                 ui.label(RichText::new(&shell.design.name).strong());
-                if shell.document.history().undo_label().is_some() {
+                if shell.unsaved {
                     ui.label(RichText::new("•").color(palette.text_weak))
                         .on_hover_text("Unsaved changes");
                 }
