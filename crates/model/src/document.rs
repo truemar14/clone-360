@@ -439,6 +439,26 @@ impl Document {
         Ok(id)
     }
 
+    /// Evaluate a tool input expression without creating a parameter: a length in the
+    /// document's length unit (bare numbers), an angle in degrees, or a count, returned in
+    /// internal units (mm, radians).
+    pub fn evaluate(&self, expression: &str, unit: Unit) -> Result<f64, ModelError> {
+        let unit = if unit.dimension() == crate::units::Dimension::LENGTH {
+            self.data.settings.length_unit
+        } else {
+            unit
+        };
+        self.data
+            .parameters
+            .evaluate_expression(expression, unit, &self.data.settings.eval_settings())
+            .map_err(|error| {
+                ModelError::Param(ParamError::Expression {
+                    name: expression.trim().to_string(),
+                    error,
+                })
+            })
+    }
+
     /// A model parameter in the document's length unit.
     pub fn length(&mut self, expression: &str) -> Result<ParamId, ModelError> {
         let unit = self.data.settings.length_unit;

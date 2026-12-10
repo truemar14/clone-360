@@ -492,6 +492,38 @@ impl ParameterTable {
     }
 }
 
+impl ParameterTable {
+    /// Evaluate a free-standing expression (a tool input such as a fillet radius) against
+    /// the current parameter values, in `unit`'s dimension and internal units. Bare numbers
+    /// are in `unit`.
+    pub fn evaluate_expression(
+        &self,
+        expression: &str,
+        unit: Unit,
+        settings: &EvalSettings,
+    ) -> Result<f64, ExprError> {
+        let by_name: HashMap<&str, &Parameter> =
+            self.params.values().map(|p| (p.name.as_str(), p)).collect();
+        let scope = TableScope {
+            by_name: &by_name,
+            results: &self.values,
+        };
+        let own = EvalSettings {
+            length_unit: if unit.dimension() == Dimension::LENGTH {
+                unit
+            } else {
+                settings.length_unit
+            },
+            angle_unit: if unit.dimension() == Dimension::ANGLE {
+                unit
+            } else {
+                settings.angle_unit
+            },
+        };
+        Expr::parse(expression)?.eval_as(unit.dimension(), &scope, &own)
+    }
+}
+
 struct TableScope<'a> {
     by_name: &'a HashMap<&'a str, &'a Parameter>,
     results: &'a BTreeMap<ParamId, Result<f64, ParamError>>,

@@ -35,7 +35,7 @@ use crate::command::{
     self, Action, Command, CommandContext, CommandSpec, Keymap, RibbonTab, Workspace,
 };
 use crate::design::{DesignView, NodeStates};
-use crate::file::FileRequest;
+use crate::file::{DxfRequest, FileRequest};
 use crate::prefs::{PanelPrefs, Preferences};
 use crate::selection::Selection;
 use crate::sketch::plane::PlanePick;
@@ -141,6 +141,9 @@ pub struct Shell {
     pub unsaved: bool,
     /// The latest File menu request; the app takes it with [`Shell::take_file_request`].
     file_request: Option<FileRequest>,
+    /// A DXF file to ask for (Insert DXF, Save As DXF); the app takes it with
+    /// [`Shell::take_dxf_request`].
+    dxf_request: Option<DxfRequest>,
     active: Option<Box<dyn Command>>,
     command_error: Option<String>,
     message: Option<Message>,
@@ -196,6 +199,7 @@ impl Shell {
             saved_prefs: None,
             unsaved: false,
             file_request: None,
+            dxf_request: None,
             active: None,
             command_error: None,
             message: None,
@@ -722,6 +726,26 @@ impl Shell {
                 self.sync();
                 self.notify(ctx, text);
             }
+            Action::InsertDxf | Action::SaveSketchDxf => {
+                self.cancel_active();
+                if self.sketch.is_none() {
+                    self.notify(
+                        ctx,
+                        "Open a sketch first: create one or edit one from the browser",
+                    );
+                    return;
+                }
+                if let Some(s) = &mut self.sketch {
+                    s.set_tool(Tool::Select);
+                }
+                self.dxf_request = Some(if action == Action::InsertDxf {
+                    DxfRequest::Insert
+                } else {
+                    DxfRequest::Save {
+                        file_name: format!("{}.dxf", self.open_sketch_name()),
+                    }
+                });
+            }
             Action::FinishSketch => {
                 self.cancel_active();
                 self.plane_pick = None;
@@ -812,6 +836,64 @@ impl Shell {
     /// Ask the viewport to move the camera. The latest request wins.
     pub fn request_view(&mut self, request: ViewRequest) {
         self.pending_view = Some(request);
+    }
+
+    /// Take the pending DXF file request; called by the app each frame.
+    pub fn take_dxf_request(&mut self) -> Option<DxfRequest> {
+        self.dxf_request.take()
+    }
+
+    /// The open sketch's name, for file names.
+    fn open_sketch_name(&self) -> String {
+        self.sketch
+            .as_ref()
+            .and_then(|s| self.document.feature(s.feature))
+            .map(|f| f.feature.name.trim().to_owned())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| "Sketch".to_owned())
+    }
+
+    /// Insert DXF: read `path` and add its curves to the open sketch.
+    pub fn insert_dxf(&mut self, ctx: &egui::Context, path: &std::path::Path) {
+        let read = std::fs::File::open(path)
+            .map_err(|e| e.to_string())
+            .and_then(|f| {
+                c360_io::dxf::read_dxf(
+                    std::io::BufReader::new(f),
+                    &c360_io::ImportOptions::default(),
+                )
+                .map_err(|e| e.to_string())
+            });
+        let file = match read {
+            Ok(file) => file,
+            Err(e) => {
+                self.notify(ctx, format!("Could not read {}: {e}", path.display()));
+                return;
+            }
+        };
+        if let Some(Some(text)) = self.with_sketch(ctx, |s, cx| s.insert_drawings(cx, &file)) {
+            self.notify(ctx, text);
+        }
+    }
+
+    /// Save As DXF: write the open sketch to `path` in the document's length unit.
+    pub fn save_sketch_dxf(&mut self, ctx: &egui::Context, path: &std::path::Path) {
+        let Some(session) = &self.sketch else {
+            return;
+        };
+        let unit = io_unit(self.document.settings().length_unit);
+        let written = std::fs::File::create(path)
+            .map_err(|e| e.to_string())
+            .and_then(|f| {
+                let mut sink = std::io::BufWriter::new(f);
+                session.write_dxf(&self.regen, &mut sink, unit)?;
+                std::io::Write::flush(&mut sink).map_err(|e| e.to_string())
+            });
+        let text = match written {
+            Ok(()) => format!("Saved {}", path.display()),
+            Err(e) => format!("Could not save {}: {e}", path.display()),
+        };
+        self.notify(ctx, text);
     }
 
     /// Take the pending File menu request; called by the app each frame.
@@ -961,6 +1043,19 @@ impl Shell {
     }
 }
 
+/// The exchange-format unit for a document length unit (millimetres for anything else).
+fn io_unit(unit: c360_model::units::Unit) -> c360_io::LengthUnit {
+    use c360_io::LengthUnit as L;
+    use c360_model::units::Unit as U;
+    match unit {
+        U::Centimeter => L::Centimeter,
+        U::Meter => L::Meter,
+        U::Inch => L::Inch,
+        U::Foot => L::Foot,
+        _ => L::Millimeter,
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -1106,6 +1201,41 @@ pub(crate) mod tests {
         );
         shell.run_id(&ctx, "finish_sketch");
         assert_eq!(shell.document.marker(), 2, "rolled forward again");
+    }
+
+    #[test]
+    fn save_as_and_insert_dxf_round_trip_the_open_sketch() {
+        let ctx = egui::Context::default();
+        let mut shell = Shell::new(sketch_document(), "Test");
+        shell.run_id(&ctx, "insert_dxf");
+        assert_eq!(shell.take_dxf_request(), None, "needs an open sketch");
+
+        let id = shell.document.timeline()[0];
+        shell.edit_feature(&ctx, id);
+        shell.run_id(&ctx, "sketch_save_dxf");
+        let Some(DxfRequest::Save { file_name }) = shell.take_dxf_request() else {
+            panic!("Save As DXF asks for a file");
+        };
+        assert!(file_name.ends_with(".dxf"), "{file_name}");
+        let path = std::env::temp_dir().join(format!("c360-ui-{}.dxf", std::process::id()));
+        shell.save_sketch_dxf(&ctx, &path);
+        let curves = |shell: &Shell| match &shell.document.feature(id).unwrap().feature.kind {
+            c360_model::FeatureKind::Sketch(d) => d
+                .entities
+                .values()
+                .filter(|e| matches!(e, c360_model::sketch::SketchEntity::Curve { .. }))
+                .count(),
+            _ => 0,
+        };
+        assert_eq!(curves(&shell), 4);
+
+        shell.run_id(&ctx, "insert_dxf");
+        assert_eq!(shell.take_dxf_request(), Some(DxfRequest::Insert));
+        shell.insert_dxf(&ctx, &path);
+        std::fs::remove_file(&path).ok();
+        assert_eq!(curves(&shell), 8, "the rectangle again, on top");
+        shell.run_action(&ctx, Action::Undo);
+        assert_eq!(curves(&shell), 4, "one undo step");
     }
 
     #[test]

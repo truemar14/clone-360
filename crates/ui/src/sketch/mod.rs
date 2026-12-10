@@ -9,12 +9,16 @@
 //! constraint glyphs and editable dimensions.
 //!
 //! Tools are one module of this file each in spirit: a tool collects clicks in `placed`
-//! or `picks` and commits once it has enough. Other sketch tools (trim, extend, offset,
-//! …) plug in the same way: add a [`Tool`] variant, map its command id in
-//! [`Tool::for_command`], and commit through [`edit_sketch`].
+//! or `picks` and commits once it has enough. New tools plug in the same way: add a
+//! [`Tool`] variant, map its command id in [`Tool::for_command`], and commit through
+//! [`edit_sketch`]. The Modify and copy tools (Trim, Extend, Break, Fillet, Chamfer,
+//! Offset, Mirror, Rectangular and Circular Pattern) live in `modify.rs` as
+//! [`Tool::Modify`]; they run `c360-sketch`'s editing tools through
+//! [`c360_model::sketch_tools::apply_tool`], and also handle Insert DXF and Save As DXF.
 
 mod draw;
 mod edit;
+mod modify;
 pub mod plane;
 
 use std::collections::BTreeSet;
@@ -31,6 +35,7 @@ use c360_sketch::ConstraintSolver as _;
 use c360_sketch::{EntityId, EntityKind, Sketch, SolveRequest, SolveStatus, Solver};
 
 pub use edit::{angle_expression, edit_sketch, length_expression};
+pub use modify::{ModifyTool, ToolInput};
 
 /// How close, in points, the cursor must be to pick or snap to sketch geometry.
 pub const PICK_RADIUS: f32 = 7.0;
@@ -122,6 +127,8 @@ pub enum Tool {
     Constrain(ConstraintTool),
     /// A driving dimension.
     Dimension,
+    /// A Modify tool (trim, fillet, offset, …) or a copy tool (mirror, patterns).
+    Modify(ModifyTool),
 }
 
 impl Tool {
@@ -146,7 +153,12 @@ impl Tool {
             "constraint_tangent" => Self::Constrain(ConstraintTool::Tangent),
             "constraint_equal" => Self::Constrain(ConstraintTool::Equal),
             "constraint_symmetric" => Self::Constrain(ConstraintTool::Symmetric),
-            _ => return None,
+            _ => {
+                return ModifyTool::ALL
+                    .into_iter()
+                    .find(|t| t.command_id() == id)
+                    .map(Self::Modify);
+            }
         })
     }
 
@@ -174,6 +186,7 @@ impl Tool {
                 ConstraintTool::Equal => "constraint_equal",
                 ConstraintTool::Symmetric => "constraint_symmetric",
             },
+            Self::Modify(m) => m.command_id(),
         })
     }
 }
@@ -359,6 +372,12 @@ pub struct SketchSession {
     editing: Option<DimEdit>,
     /// Glyph and label rectangles from the last overlay, for picking.
     layout: Vec<(Pick, egui::Rect)>,
+    /// Number inputs of the active Modify tool.
+    inputs: Vec<ToolInput>,
+    /// Whether a copy tool's object set is complete.
+    objects_done: bool,
+    /// Whether one of the tool's number fields has keyboard focus.
+    inputs_focused: bool,
 }
 
 impl SketchSession {
@@ -377,6 +396,9 @@ impl SketchSession {
             drag: None,
             editing: None,
             layout: Vec::new(),
+            inputs: Vec::new(),
+            objects_done: false,
+            inputs_focused: false,
         }
     }
 
@@ -397,8 +419,14 @@ impl SketchSession {
     pub fn set_tool(&mut self, tool: Tool) {
         self.tool = tool;
         self.reset_input();
-        if tool != Tool::Select {
-            self.selected.clear();
+        self.inputs.clear();
+        let preselected = if tool == Tool::Select {
+            BTreeSet::new()
+        } else {
+            std::mem::take(&mut self.selected)
+        };
+        if let Tool::Modify(m) = tool {
+            self.start_modify(m, &preselected);
         }
     }
 
@@ -406,11 +434,12 @@ impl SketchSession {
         self.placed.clear();
         self.picks.clear();
         self.drag = None;
+        self.objects_done = false;
     }
 
     /// Whether a dimension value is being typed (keys belong to the text box).
     pub fn is_typing(&self) -> bool {
-        self.editing.is_some()
+        self.editing.is_some() || self.inputs_focused
     }
 
     /// Esc: drop the tool's input, then the tool, then the selection. Returns false when
@@ -424,7 +453,7 @@ impl SketchSession {
             return true;
         }
         if self.tool != Tool::Select {
-            self.tool = Tool::Select;
+            self.set_tool(Tool::Select);
             return true;
         }
         if !self.selected.is_empty() {
@@ -438,6 +467,7 @@ impl SketchSession {
     pub fn enter(&mut self, cx: &mut SketchContext<'_>) {
         match self.tool {
             Tool::Spline => self.finish_spline(cx),
+            Tool::Modify(m) => self.modify_enter(m, cx),
             _ => self.reset_input(),
         }
     }
@@ -477,6 +507,7 @@ impl SketchSession {
             Tool::Dimension => {
                 "Sketch Dimension: select a second entity, or click empty space".into()
             }
+            Tool::Modify(m) => self.modify_hint(m),
         }
     }
 
@@ -525,6 +556,7 @@ impl SketchSession {
             self.finish_spline(cx);
         }
         draw::overlay(self, ui, view, cx);
+        self.inputs_panel(ui, view, cx.document);
         if self.tool != Tool::Select || self.drag.is_some() {
             ui.ctx().request_repaint();
         }
@@ -672,6 +704,7 @@ impl SketchSession {
                     _ => {}
                 }
             }
+            Tool::Modify(m) => self.modify_click(m, view, p, cx),
             _ => {
                 let Some(placed) = self.snap(cx, view, p) else {
                     return;
@@ -827,7 +860,7 @@ impl SketchSession {
                     self.placed.push(placed);
                 }
             }
-            Tool::Select | Tool::Constrain(_) | Tool::Dimension => {}
+            Tool::Select | Tool::Constrain(_) | Tool::Dimension | Tool::Modify(_) => {}
         }
     }
 
@@ -1675,6 +1708,15 @@ mod tests {
             "constraint_horizontal_vertical",
             "constraint_symmetric",
             "constraint_fix",
+            "sketch_trim",
+            "sketch_extend",
+            "sketch_break",
+            "sketch_fillet",
+            "sketch_chamfer",
+            "sketch_offset",
+            "sketch_mirror",
+            "sketch_rectangular_pattern",
+            "sketch_circular_pattern",
         ] {
             let tool = Tool::for_command(id).unwrap();
             assert_eq!(tool.command_id(), Some(id));
@@ -1683,5 +1725,254 @@ mod tests {
                 "{id} is registered"
             );
         }
+    }
+
+    // ------------------------------------------------------------ Modify tools
+
+    impl Fixture {
+        /// Add geometry to the stored sketch directly.
+        fn setup(&mut self, f: impl FnOnce(&mut SketchData)) {
+            self.step(|s, cx| {
+                s.commit(cx, "Setup", |_, d| {
+                    f(d);
+                    Ok(())
+                })
+            })
+            .expect("setup solves");
+        }
+
+        /// The point at, or else the curve through, `(x, y)`.
+        fn near(&self, x: f64, y: f64) -> SketchEntityId {
+            use c360_geometry::Curve2 as _;
+            let g = self.geometry();
+            let p = Point2::new(x, y);
+            let point = g
+                .entities
+                .iter()
+                .find(|(_, e)| g.sketch.point(**e).is_some_and(|q| (q - p).norm() < 1e-6));
+            let curve = || {
+                g.entities.iter().find(|(_, e)| {
+                    g.sketch
+                        .curve(**e)
+                        .is_some_and(|c| c.project(&p).distance < 1e-6)
+                })
+            };
+            *point.or_else(curve).expect("something at that point").0
+        }
+
+        /// A Modify tool click at `(x, y)` on `entity`.
+        fn modify(&mut self, tool: ModifyTool, entity: Option<SketchEntityId>, x: f64, y: f64) {
+            if self.session.tool != Tool::Modify(tool) {
+                self.session.set_tool(Tool::Modify(tool));
+            }
+            self.step(|s, cx| {
+                let at = Point2::new(x, y);
+                let hit = s.hit(cx.regen, entity, at, at);
+                s.modify_at(tool, hit, cx);
+            });
+        }
+
+        /// The solved position of the point at document id `id`.
+        fn at(&self, id: SketchEntityId) -> Point2 {
+            let g = self.geometry();
+            g.sketch.point(g.entities[&id]).unwrap()
+        }
+
+        fn has_point(&self, x: f64, y: f64) -> bool {
+            let g = self.geometry();
+            g.entities.values().any(|e| {
+                g.sketch
+                    .point(*e)
+                    .is_some_and(|q| (q - Point2::new(x, y)).norm() < 1e-6)
+            })
+        }
+    }
+
+    #[test]
+    fn trim_removes_the_piece_up_to_the_crossing() {
+        let mut f = Fixture::new();
+        f.setup(|d| {
+            d.add_line([-10.0, 0.0], [10.0, 0.0]);
+            d.add_line([0.0, -10.0], [0.0, 10.0]);
+        });
+        let horizontal = f.near(5.0, 0.0);
+        f.modify(ModifyTool::Trim, Some(horizontal), 5.0, 0.0);
+        assert_eq!(f.message, None);
+        assert_eq!(f.curves(), 2);
+        assert!(f.has_point(0.0, 0.0), "the line now ends at the crossing");
+        assert!(!f.has_point(10.0, 0.0));
+        f.doc.undo().unwrap();
+        f.regen = regenerate(&f.doc, &RustKernel);
+        assert!(f.has_point(10.0, 0.0), "undo brings the piece back");
+    }
+
+    #[test]
+    fn break_and_extend() {
+        let mut f = Fixture::new();
+        f.setup(|d| {
+            d.add_line([-10.0, 0.0], [10.0, 0.0]);
+            d.add_line([0.0, -10.0], [0.0, 10.0]);
+            d.add_line([20.0, -5.0], [20.0, 5.0]);
+        });
+        let horizontal = f.near(5.0, 0.0);
+        f.modify(ModifyTool::Break, Some(horizontal), 5.0, 0.0);
+        assert_eq!(f.curves(), 4, "the line is two lines now");
+        let right = f.near(5.0, 0.0);
+        f.modify(ModifyTool::Extend, Some(right), 9.0, 0.0);
+        assert_eq!(f.message, None);
+        assert!(f.has_point(20.0, 0.0), "extended to the line at x = 20");
+    }
+
+    #[test]
+    fn fillet_a_corner_point_adds_an_arc_and_a_radius_dimension() {
+        let mut f = Fixture::new();
+        f.setup(|d| {
+            d.add_rectangle([0.0, 0.0], [20.0, 10.0]);
+        });
+        let dims = f.data().dimensions.len();
+        f.session.set_tool(Tool::Modify(ModifyTool::Fillet));
+        f.session.inputs[0].text = "3 mm".into();
+        let corner = f.near(20.0, 10.0);
+        f.modify(ModifyTool::Fillet, Some(corner), 20.0, 10.0);
+        assert_eq!(f.message, None);
+        assert_eq!(f.curves(), 5);
+        assert_eq!(f.data().dimensions.len(), dims + 1);
+        let d = f.data().dimensions.last().unwrap();
+        assert!((f.doc.parameter_value(d.param).unwrap() - 3.0).abs() < 1e-9);
+        assert!(f.has_point(17.0, 10.0) && f.has_point(20.0, 7.0));
+    }
+
+    #[test]
+    fn chamfer_two_picked_lines() {
+        let mut f = Fixture::new();
+        f.setup(|d| {
+            d.add_rectangle([0.0, 0.0], [20.0, 10.0]);
+        });
+        let (top, right) = (f.near(10.0, 10.0), f.near(20.0, 5.0));
+        f.modify(ModifyTool::Chamfer, Some(top), 10.0, 10.0);
+        assert_eq!(f.curves(), 4, "waits for the second line");
+        f.modify(ModifyTool::Chamfer, Some(right), 20.0, 5.0);
+        assert_eq!(f.message, None);
+        assert_eq!(f.curves(), 5);
+        assert!(f.has_point(18.0, 10.0) && f.has_point(20.0, 8.0));
+    }
+
+    #[test]
+    fn offset_picks_the_chain_and_goes_to_the_clicked_side() {
+        let mut f = Fixture::new();
+        f.setup(|d| {
+            d.add_rectangle([0.0, 0.0], [20.0, 10.0]);
+        });
+        let side = f.near(20.0, 5.0);
+        f.modify(ModifyTool::Offset, Some(side), 20.0, 5.0);
+        assert_eq!(f.session.picks.len(), 4, "the whole loop is picked");
+        f.modify(ModifyTool::Offset, None, 25.0, 5.0);
+        assert_eq!(f.message, None);
+        assert_eq!(f.curves(), 8);
+        assert!(f.has_point(22.0, 12.0), "outside, 2 mm away");
+
+        let inner = f.near(10.0, 0.0);
+        f.modify(ModifyTool::Offset, Some(inner), 10.0, 0.0);
+        f.modify(ModifyTool::Offset, None, 10.0, 5.0);
+        assert!(f.has_point(2.0, 2.0), "a click inside offsets inward");
+    }
+
+    #[test]
+    fn mirror_patterns_use_picked_objects() {
+        let mut f = Fixture::new();
+        f.setup(|d| {
+            d.add_line([1.0, 1.0], [5.0, 3.0]);
+            d.add_line([0.0, -10.0], [0.0, 10.0]);
+            d.add_circle([10.0, 0.0], 1.0);
+        });
+        let (slanted, axis) = (f.near(3.0, 2.0), f.near(0.0, 5.0));
+        f.modify(ModifyTool::Mirror, Some(slanted), 3.0, 2.0);
+        f.step(|s, cx| s.enter(cx));
+        f.modify(ModifyTool::Mirror, Some(axis), 0.0, 5.0);
+        assert_eq!(f.message, None);
+        assert_eq!(f.curves(), 4);
+        assert!(f.has_point(-5.0, 3.0));
+
+        let circle = f.near(11.0, 0.0);
+        f.modify(ModifyTool::RectangularPattern, Some(circle), 11.0, 0.0);
+        f.step(|s, cx| s.enter(cx));
+        assert_eq!(f.message, None);
+        assert_eq!(f.curves(), 6, "three circles along X");
+        assert!(f.has_point(30.0, 0.0));
+
+        f.modify(ModifyTool::CircularPattern, Some(circle), 11.0, 0.0);
+        f.step(|s, cx| s.enter(cx));
+        f.modify(
+            ModifyTool::CircularPattern,
+            Some(SketchData::ORIGIN),
+            0.0,
+            0.0,
+        );
+        assert_eq!(f.message, None);
+        assert_eq!(f.curves(), 11, "five more around the origin");
+        assert!(f.has_point(-10.0, 0.0));
+    }
+
+    #[test]
+    fn a_selection_made_first_is_what_mirror_copies() {
+        let mut f = Fixture::new();
+        f.setup(|d| {
+            d.add_line([1.0, 1.0], [5.0, 3.0]);
+            d.add_line([0.0, -10.0], [0.0, 10.0]);
+        });
+        let (slanted, axis) = (f.near(3.0, 2.0), f.near(0.0, 5.0));
+        f.session.selected.insert(Pick::Entity(slanted));
+        f.session.set_tool(Tool::Modify(ModifyTool::Mirror));
+        assert!(f.session.objects_done, "goes straight to the mirror line");
+        f.modify(ModifyTool::Mirror, Some(axis), 0.0, 5.0);
+        assert_eq!(f.curves(), 3);
+    }
+
+    #[test]
+    fn bad_inputs_are_reported_and_change_nothing() {
+        let mut f = Fixture::new();
+        f.setup(|d| {
+            d.add_rectangle([0.0, 0.0], [20.0, 10.0]);
+        });
+        f.session.set_tool(Tool::Modify(ModifyTool::Fillet));
+        f.session.inputs[0].text = "nonsense +".into();
+        let corner = f.near(20.0, 10.0);
+        f.modify(ModifyTool::Fillet, Some(corner), 20.0, 10.0);
+        assert!(f.message.take().is_some_and(|m| m.starts_with("Radius")));
+        f.session.inputs[0].text = "50 mm".into();
+        f.modify(ModifyTool::Fillet, Some(corner), 20.0, 10.0);
+        assert!(f.message.is_some(), "too large a fillet is refused");
+        assert_eq!(f.curves(), 4);
+    }
+
+    #[test]
+    fn dxf_round_trip_through_a_sketch() {
+        let mut f = Fixture::new();
+        f.setup(|d| {
+            d.add_rectangle([0.0, 0.0], [20.0, 10.0]);
+            d.add_circle([10.0, 5.0], 2.0);
+        });
+        let mut bytes = Vec::new();
+        f.session
+            .write_dxf(&f.regen, &mut bytes, c360_io::LengthUnit::Millimeter)
+            .unwrap();
+        let file = c360_io::dxf::read_dxf(&bytes[..], &c360_io::ImportOptions::default()).unwrap();
+        let text = f.step(|s, cx| s.insert_drawings(cx, &file));
+        assert_eq!(text.as_deref(), Some("Inserted 5 curves"));
+        assert_eq!(f.curves(), 10);
+        assert_eq!(f.at(f.near(20.0, 10.0)), Point2::new(20.0, 10.0));
+    }
+
+    #[test]
+    fn insert_dxf_leaves_out_ellipses() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/models/plate.dxf");
+        let reader = std::io::BufReader::new(std::fs::File::open(path).unwrap());
+        let file = c360_io::dxf::read_dxf(reader, &c360_io::ImportOptions::default()).unwrap();
+        let mut f = Fixture::new();
+        let text = f.step(|s, cx| s.insert_drawings(cx, &file)).unwrap();
+        assert_eq!(f.message, None);
+        assert!(text.contains("skipped 1"), "{text}");
+        // The plate has 6 lines, 6 arcs, 4 circles, 1 ellipse and 1 spline.
+        assert_eq!(f.curves(), 17, "{text}");
     }
 }

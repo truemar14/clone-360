@@ -94,6 +94,18 @@ fn fillet_and_chamfer_the_outer_corners() {
 }
 
 #[test]
+fn a_fillet_adds_no_redundant_constraints() {
+    // Tangency at a shared end point used to be a distance equation with a vanishing
+    // gradient there, which the solver reported as redundant.
+    let mut b = bracket();
+    let s = &mut b.sketch;
+    s.fillet(b.outline[0], b.outline[1], 4.0).unwrap();
+    let report = Solver::default().solve(s, &SolveRequest::default());
+    assert_eq!(report.status, SolveStatus::Solved, "{report:?}");
+    assert!(report.redundant.is_empty(), "{report:?}");
+}
+
+#[test]
 fn trim_extend_and_break_the_centreline() {
     let mut b = bracket();
     let s = &mut b.sketch;
