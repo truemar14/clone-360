@@ -243,3 +243,27 @@ fn overlapping_circles_give_three_distinct_regions() {
         assert_eq!(found.reference, region.reference);
     }
 }
+
+#[test]
+fn intersect_with_two_separate_profiles_keeps_both_overlaps() {
+    let mut doc = Document::new();
+    let mut base = SketchData::new(plane(&doc, OriginPlane::XY));
+    base.add_rectangle([0.0, 0.0], [60.0, 20.0]);
+    let base = add_sketch(&mut doc, base);
+    let p = all_profiles(&doc, base);
+    extrude(&mut doc, p, "10", BodyOperation::NewBody, false);
+
+    // Two disjoint 10×10 squares over the 60×20 block, taller than it.
+    let mut tools = SketchData::new(plane(&doc, OriginPlane::XY));
+    tools.add_rectangle([5.0, 5.0], [15.0, 15.0]);
+    tools.add_rectangle([40.0, 5.0], [50.0, 15.0]);
+    let tools = add_sketch(&mut doc, tools);
+    let p = all_profiles(&doc, tools);
+    assert_eq!(p.len(), 2);
+    let cut = extrude(&mut doc, p, "30", BodyOperation::Intersect, false);
+
+    let r = regen(&doc);
+    assert!(!r.status(cut).is_error(), "{:?}", r.status(cut));
+    // Two 10×10×10 pieces survive, not the empty t1 ∩ t2.
+    assert!((volume(&r) - 2000.0).abs() < 1e-6, "{}", volume(&r));
+}

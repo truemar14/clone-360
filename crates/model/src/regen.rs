@@ -832,6 +832,12 @@ impl Regen<'_> {
                     .entities
                     .get(line)
                     .ok_or("the axis line no longer exists")?;
+                if !matches!(
+                    g.sketch.entity(e).map(|x| &x.kind),
+                    Some(EntityKind::Line { .. })
+                ) {
+                    return Err("the axis is not a line".into());
+                }
                 let (Some(a), Some(b)) =
                     (g.sketch.curve_point(e, 0.0), g.sketch.curve_point(e, 1.0))
                 else {
@@ -921,7 +927,12 @@ impl Regen<'_> {
                     targets.contains(&b.id)
                 }
             })
-            .filter(|(_, b)| b.solid.bounding_box().intersects(&tool_box))
+            .filter(|(_, b)| {
+                // Chosen Intersect targets are all affected: one the tools miss comes
+                // out empty. Otherwise only bodies the tools can reach are touched.
+                (op == BodyOperation::Intersect && !targets.is_empty())
+                    || b.solid.bounding_box().intersects(&tool_box)
+            })
             .map(|(i, _)| i)
             .collect();
         match op {
@@ -962,21 +973,27 @@ impl Regen<'_> {
                         }
                     ));
                 }
-                let kernel_op = if op == BodyOperation::Cut {
-                    BooleanOp::Subtract
-                } else {
-                    BooleanOp::Intersect
-                };
-                let mut emptied = Vec::new();
+                // Work out every result before changing any body, so a feature that
+                // fails part-way contributes nothing.
+                let mut results = Vec::with_capacity(hit.len());
                 for &i in &hit {
-                    let result = self
-                        .kernel
-                        .boolean(kernel_op, &self.out.bodies[i].solid, &tools, self.tol)
-                        .map_err(|e| kernel_message(&e))?;
-                    if result.solid.is_empty() {
+                    let body = &self.out.bodies[i].solid;
+                    let result = if op == BodyOperation::Cut {
+                        self.kernel
+                            .boolean(BooleanOp::Subtract, body, &tools, self.tol)
+                            .map_err(|e| kernel_message(&e))?
+                            .solid
+                    } else {
+                        self.intersect(body, &tools)?
+                    };
+                    results.push((i, result));
+                }
+                let mut emptied = Vec::new();
+                for (i, solid) in results {
+                    if solid.is_empty() {
                         emptied.push(i);
                     } else {
-                        self.out.bodies[i].solid = result.solid;
+                        self.out.bodies[i].solid = solid;
                     }
                 }
                 for &i in emptied.iter().rev() {
@@ -988,6 +1005,45 @@ impl Regen<'_> {
             }
         }
         Ok(warnings)
+    }
+
+    /// The part of `body` inside any of `tools`: body ∩ (t1 ∪ t2 ∪ …). The kernel folds
+    /// a tool list as body ∩ t1 ∩ t2, so each tool is intersected on its own and the
+    /// pieces are joined.
+    fn intersect(&self, body: &Solid, tools: &[Solid]) -> Result<Solid, String> {
+        let body_box = body.bounding_box().expanded(self.tol.linear);
+        let mut pieces = Vec::new();
+        for tool in tools {
+            if !tool.bounding_box().intersects(&body_box) {
+                continue;
+            }
+            let piece = self
+                .kernel
+                .boolean(
+                    BooleanOp::Intersect,
+                    body,
+                    std::slice::from_ref(tool),
+                    self.tol,
+                )
+                .map_err(|e| kernel_message(&e))?
+                .solid;
+            if !piece.is_empty() {
+                pieces.push(piece);
+            }
+        }
+        let mut pieces = pieces.into_iter();
+        let Some(first) = pieces.next() else {
+            return Ok(Solid::default());
+        };
+        let rest: Vec<Solid> = pieces.collect();
+        if rest.is_empty() {
+            return Ok(first);
+        }
+        Ok(self
+            .kernel
+            .boolean(BooleanOp::Union, &first, &rest, self.tol)
+            .map_err(|e| kernel_message(&e))?
+            .solid)
     }
 
     /// Union touching or overlapping solids so one feature makes as few bodies as

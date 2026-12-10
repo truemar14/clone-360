@@ -361,8 +361,9 @@ impl Command for DialogCommand {
     fn commit(&mut self, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
         self.sync_active(cx);
         self.validate(cx.design)?;
-        // Commands built on this generic dialog have no modeling behind them yet; the
-        // ones that do (sketch, extrude, revolve) have their own command types.
+        // This generic dialog has no modeling behind it: it used to edit sample data,
+        // which the real document replaced. Commands that build features (sketch,
+        // extrude, revolve first) get their own command types as they are wired up.
         *cx.message = Some(format!(
             "{} is not available yet; nothing was changed",
             self.spec.name

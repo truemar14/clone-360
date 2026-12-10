@@ -107,7 +107,7 @@ fn controls(
         (icons::PLAY, "Play")
     };
     if icon_button(ui, icon, 14.0, palette.text, tip).clicked() {
-        shell.timeline.playing = !shell.timeline.playing;
+        set_playing(shell, !shell.timeline.playing);
         if shell.timeline.playing && marker >= end {
             actions.push(TimelineAction::SetMarker(0));
         }
@@ -282,6 +282,19 @@ fn marker_handle(
     }
 }
 
+/// Start or stop playback. The marker moves of one playback undo as a single step.
+fn set_playing(shell: &mut Shell, playing: bool) {
+    if playing == shell.timeline.playing {
+        return;
+    }
+    shell.timeline.playing = playing;
+    if playing {
+        shell.document.begin_group("Play timeline");
+    } else {
+        shell.document.end_group();
+    }
+}
+
 fn advance_playback(shell: &mut Shell, ctx: &egui::Context) {
     if !shell.timeline.playing {
         return;
@@ -290,7 +303,7 @@ fn advance_playback(shell: &mut Shell, ctx: &egui::Context) {
     if now - shell.timeline.last_step >= PLAY_STEP {
         shell.timeline.last_step = now;
         if shell.design.marker >= shell.design.timeline.len() {
-            shell.timeline.playing = false;
+            set_playing(shell, false);
         } else {
             let next = shell.design.marker + 1;
             shell.edit_document(ctx, |d| d.set_marker(next));

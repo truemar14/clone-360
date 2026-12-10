@@ -468,6 +468,7 @@ impl Shell {
             Action::FinishSketch => {
                 self.cancel_active();
                 self.design.active_sketch = None;
+                self.refresh_view();
                 self.notify(ctx, "Sketch finished");
             }
             Action::Delete => self.delete_selection(ctx),
