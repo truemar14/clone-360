@@ -84,6 +84,7 @@ appdir="$work/AppDir"
 install -Dm755 "$binary" "$appdir/usr/bin/$bin_name"
 install -Dm644 "$linux_dir/$app_id.desktop" "$appdir/usr/share/applications/$app_id.desktop"
 install -Dm644 "$linux_dir/$app_id.metainfo.xml" "$appdir/usr/share/metainfo/$app_id.metainfo.xml"
+install -Dm644 "$linux_dir/$app_id.mime.xml" "$appdir/usr/share/mime/packages/$app_id.xml"
 cp -r "$linux_dir/icons" "$appdir/usr/share/"
 
 # appimagetool wants the desktop file and icon at the AppDir root too.

@@ -20,16 +20,22 @@
 //! - Readers stream where the format allows (STL, OBJ, STEP read line by line or token by
 //!   token, not by loading the whole file and then copying it).
 //!
+//! # Native files
+//!
+//! [`native`] reads and writes the application's own `.c360` design files, which store a
+//! `c360_model` document rather than an [`ExchangeDocument`].
+//!
 //! # Not here yet
 //!
-//! The native project format and conversion between these neutral types and the
-//! `topology`/`model` types arrive with those crates' first real bodies. Sketches already
-//! convert to and from [`Drawing2d`] (DXF insert and export) in [`sketch`].
+//! Conversion between the neutral exchange types and the `topology`/`model` types arrives
+//! with those crates' first real bodies. Sketches already convert to and from
+//! [`Drawing2d`] (DXF insert and export) in [`sketch`].
 
 pub mod brep;
 pub mod drawing;
 pub mod dxf;
 pub mod mesh;
+pub mod native;
 pub mod obj;
 pub mod sketch;
 pub mod step;
@@ -63,6 +69,10 @@ pub enum IoError {
     /// The format exists but this direction or feature is not implemented yet.
     #[error("{0} is not supported yet")]
     Unsupported(String),
+    /// The file was written by a newer version of the application in a format this one
+    /// cannot read.
+    #[error("{0}")]
+    NewerVersion(String),
     /// The file's format could not be determined.
     #[error("cannot tell the file format of {0}")]
     UnknownFormat(String),
@@ -484,13 +494,23 @@ pub fn export_with(
     let exporter = format
         .exporter()
         .ok_or_else(|| IoError::Unsupported(format!("writing {format}")))?;
+    write_atomically(path, |sink| exporter.export(document, sink, options))
+}
+
+/// Write a file through `write`, atomically: the data goes to a temporary file next to
+/// `path`, is flushed to disk, and is renamed over `path` only if `write` succeeded. On
+/// failure the temporary file is removed and any existing file at `path` is untouched.
+pub(crate) fn write_atomically(
+    path: &Path,
+    write: impl FnOnce(&mut BufWriter<File>) -> Result<(), IoError>,
+) -> Result<(), IoError> {
     let file_name = path
         .file_name()
         .ok_or_else(|| IoError::UnknownFormat(path.display().to_string()))?;
     let temp = path.with_file_name(format!(".{}.c360-partial", file_name.to_string_lossy()));
     let result = (|| {
         let mut sink = BufWriter::with_capacity(1 << 16, File::create(&temp)?);
-        exporter.export(document, &mut sink, options)?;
+        write(&mut sink)?;
         sink.into_inner().map_err(|e| e.into_error())?.sync_all()?;
         std::fs::rename(&temp, path)?;
         Ok(())
