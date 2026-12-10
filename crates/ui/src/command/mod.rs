@@ -129,6 +129,10 @@ pub enum Action {
     ToggleConstruction,
     /// Leave the active sketch.
     FinishSketch,
+    /// Insert a DXF file into the open sketch.
+    InsertDxf,
+    /// Save the open sketch as a DXF file.
+    SaveSketchDxf,
     /// Open the Parameters dialog.
     Parameters,
     /// Start a new design (asks first if there are unsaved changes).

@@ -10,6 +10,7 @@ publish.workspace = true
 
 [dependencies]
 c360-core-math.workspace = true
+c360-geometry.workspace = true
 c360-kernel.workspace = true
 c360-io.workspace = true
 c360-model.workspace = true

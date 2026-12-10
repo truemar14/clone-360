@@ -42,6 +42,33 @@ impl FileRequest {
     }
 }
 
+/// A DXF file the shell needs picked; the app shows the dialog because it needs the
+/// window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DxfRequest {
+    /// Insert DXF: ask for a file to read.
+    Insert,
+    /// Save As DXF: ask where to write, suggesting `file_name`.
+    Save {
+        /// Suggested file name.
+        file_name: String,
+    },
+}
+
+/// Ask for a DXF file with the platform's dialog.
+pub fn pick_dxf(frame: &eframe::Frame, request: &DxfRequest) -> Option<PathBuf> {
+    let dialog = rfd::FileDialog::new()
+        .add_filter("DXF drawing", &["dxf", "DXF"])
+        .set_parent(frame);
+    match request {
+        DxfRequest::Insert => dialog.set_title("Insert DXF").pick_file(),
+        DxfRequest::Save { file_name } => dialog
+            .set_title("Save As DXF")
+            .set_file_name(file_name)
+            .save_file(),
+    }
+}
+
 /// What the app must do after a request.
 #[derive(Debug)]
 pub enum Effect {

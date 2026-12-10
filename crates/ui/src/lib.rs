@@ -200,6 +200,14 @@ impl Clone360App {
                     .handle(request, &self.shell.document, &mut dialogs),
             );
         }
+        if let Some(request) = self.shell.take_dxf_request()
+            && let Some(path) = file::pick_dxf(frame, &request)
+        {
+            match request {
+                file::DxfRequest::Insert => self.shell.insert_dxf(ctx, &path),
+                file::DxfRequest::Save { .. } => self.shell.save_sketch_dxf(ctx, &path),
+            }
+        }
         if let Some(answer) = self.file.show(ctx) {
             let mut dialogs = file::NativeDialogs { frame };
             effects.extend(self.file.answer(answer, &self.shell.document, &mut dialogs));

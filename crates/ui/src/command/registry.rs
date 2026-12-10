@@ -1784,6 +1784,24 @@ const COMMANDS: &[Builder] = &[
         ]),
     ),
     spec(
+        "sketch_rectangular_pattern",
+        "Rectangular Pattern",
+        i::GRID_FOUR,
+        SKETCH,
+        "CREATE",
+        sketch(&[]),
+    )
+    .tip("Copies sketch geometry on a grid."),
+    spec(
+        "sketch_circular_pattern",
+        "Circular Pattern",
+        i::CIRCLE_DASHED,
+        SKETCH,
+        "CREATE",
+        sketch(&[]),
+    )
+    .tip("Copies sketch geometry around a centre point."),
+    spec(
         "sketch_dimension",
         "Sketch Dimension",
         i::ARROWS_HORIZONTAL,
@@ -1809,6 +1827,15 @@ const COMMANDS: &[Builder] = &[
     )
     .promoted(),
     spec(
+        "sketch_chamfer",
+        "Chamfer",
+        i::TRIANGLE,
+        SKETCH,
+        "MODIFY",
+        sketch(&[]),
+    )
+    .tip("Cuts the corner between two lines."),
+    spec(
         "sketch_trim",
         "Trim",
         i::SCISSORS,
@@ -1825,6 +1852,15 @@ const COMMANDS: &[Builder] = &[
         "MODIFY",
         sketch(&[many("Curves", &[K::SketchEntity])]),
     ),
+    spec(
+        "sketch_break",
+        "Break",
+        i::LINK_BREAK,
+        SKETCH,
+        "MODIFY",
+        sketch(&[]),
+    )
+    .tip("Splits a curve where other curves cross it."),
     spec(
         "sketch_offset",
         "Offset",
@@ -1941,6 +1977,25 @@ const COMMANDS: &[Builder] = &[
         "CONSTRAINTS",
         sketch(&[many("Entities", SKETCH_GEOM)]),
     ),
+    spec(
+        "insert_dxf",
+        "Insert DXF",
+        i::DOWNLOAD_SIMPLE,
+        SKETCH,
+        "INSERT",
+        action(Action::InsertDxf),
+    )
+    .promoted()
+    .tip("Adds the lines, arcs, circles and splines of a DXF file to the sketch."),
+    spec(
+        "sketch_save_dxf",
+        "Save As DXF",
+        i::EXPORT,
+        SKETCH,
+        "INSERT",
+        action(Action::SaveSketchDxf),
+    )
+    .tip("Saves the sketch's curves as a DXF file."),
     spec(
         "finish_sketch",
         "Finish Sketch",
@@ -2078,7 +2133,7 @@ mod tests {
         );
         assert_eq!(
             groups(RibbonTab::Sketch),
-            ["CREATE", "MODIFY", "CONSTRAINTS", "FINISH SKETCH"]
+            ["CREATE", "MODIFY", "CONSTRAINTS", "INSERT", "FINISH SKETCH"]
         );
     }
 

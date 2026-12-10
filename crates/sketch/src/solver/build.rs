@@ -980,6 +980,19 @@ impl Builder<'_> {
                 _ => None,
             };
             if let Some((l, (round, r))) = line_round {
+                // An arc ending on the line's end (a fillet): the radius to that end is
+                // perpendicular to the line. The distance form below has a vanishing
+                // gradient there and would read as redundant with the shared point.
+                let arc = if la.is_some() { b } else { a };
+                if let Some(EntityKind::Arc { start, end, .. }) = self.kind(arc) {
+                    let ends = [self.point(*start), self.point(*end)];
+                    let line_ends = [[l[0], l[1]], [l[2], l[3]]];
+                    if let Some(shared) = ends.into_iter().find(|p| line_ends.contains(p)) {
+                        let raws = [&r[0..2], shared.as_slice(), l.as_slice()].concat();
+                        self.push(id, EqKind::Perpendicular, &raws);
+                        return Ok(());
+                    }
+                }
                 let raws = [l.as_slice(), &r].concat();
                 let side = self.eval(
                     &EqKind::PointLineDistance { target: 0.0 },
