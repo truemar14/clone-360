@@ -49,6 +49,8 @@ egui = "0.37"
 egui-wgpu = "0.37"
 wgpu = "30"
 naga = { version = "30", features = ["wgsl-in"] }
+# Benchmarks only (dev-dependency).
+criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

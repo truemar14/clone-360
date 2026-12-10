@@ -13,5 +13,12 @@ c360-core-math.workspace = true
 c360-geometry.workspace = true
 thiserror.workspace = true
 
+[dev-dependencies]
+criterion.workspace = true
+
+[[bench]]
+name = "solve"
+harness = false
+
 [lints]
 workspace = true
