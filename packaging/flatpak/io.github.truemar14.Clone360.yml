@@ -37,6 +37,7 @@ modules:
       - install -Dm755 target/release/clone-360 -t /app/bin/
       - install -Dm644 packaging/linux/io.github.truemar14.Clone360.desktop -t /app/share/applications/
       - install -Dm644 packaging/linux/io.github.truemar14.Clone360.metainfo.xml -t /app/share/metainfo/
+      - install -Dm644 packaging/linux/io.github.truemar14.Clone360.mime.xml /app/share/mime/packages/io.github.truemar14.Clone360.xml
       - cp -r packaging/linux/icons /app/share/
     sources:
       # The working tree this manifest lives in. For Flathub, replace with a `git` source

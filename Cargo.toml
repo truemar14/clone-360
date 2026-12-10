@@ -35,6 +35,15 @@ thiserror = "2"
 # Property-based tests (dev-dependency only).
 proptest = { version = "1", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }
+# Native .c360 design records (crates/io).
+# `preserve_order` keeps fields in declaration order when records pass through `Value`:
+# adjacently tagged enums (`FeatureKind`) only read integer-keyed maps when the tag comes
+# before the content, and declaration order also keeps saved files readable.
+serde_json = { version = "1", features = ["preserve_order"] }
+# Compact binary caches inside .c360 files (crates/io); postcard has a stable wire spec.
+postcard = { version = "1.1", default-features = false, features = ["use-std"] }
+# Native open/save dialogs (crates/ui). Default features: XDG desktop portal on Linux, no GTK.
+rfd = "0.18"
 toml = "1"
 log = "0.4"
 env_logger = "0.11"

@@ -62,7 +62,8 @@ that add an upward edge to the dependency graph.
   the other.
 - **model**: the parametric document: feature timeline, parameters/expressions, persistent
   naming, components/assemblies, command-based undo/redo.
-- **io**: STEP, STL, OBJ and the native project format behind `Importer`/`Exporter`.
+- **io**: STEP, STL, OBJ, 3MF and DXF behind `Importer`/`Exporter`, and the native `.c360`
+  design format (`c360_io::native`), which stores a `model` document.
 - **render**: wgpu pipelines for the viewport, upload of kernel-tessellated meshes as `f32`
   GPU buffers, GPU picking. Render does not tessellate.
 - **ui**: the egui shell (menus, browser tree, timeline, property panels, viewport widget).
