@@ -16,7 +16,7 @@ use c360_ui::prefs::APP_ID;
 /// Log folder and crash report folder.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiagnosticDirs {
-    /// Holds `clone-360.log` and its rotated predecessors.
+    /// Holds one `clone-360-<time>-<pid>.log` per run.
     pub logs: PathBuf,
     /// Holds `crash-*.txt` reports.
     pub crashes: PathBuf,

@@ -2,8 +2,9 @@
 //!
 //! A panic hook writes `crash-<UTC time>-<pid>.txt` to the crash folder with the panic
 //! message, a backtrace, the system report (version, commit, OS, GPU, window system) and
-//! the last log lines, then leaves a `pending` marker naming it. The next start takes the
-//! marker and shows a notice offering to report the crash.
+//! the last log lines. For a panic on the main thread, which ends the app, it also leaves a
+//! `pending` marker naming the report; the next start takes the marker and shows a notice
+//! offering to report the crash.
 //!
 //! A startup failure (no usable GPU, no display) is reported the same way, since nothing
 //! else would tell a user who launched from a desktop menu what went wrong.
@@ -15,10 +16,10 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use c360_ui::diagnostics::{self, AppInfo};
 
+use crate::clock::{file_stamp, unix_now, utc_timestamp};
 use crate::logging;
 
 /// Marker file naming the report the next run should show.
@@ -46,7 +47,10 @@ pub fn install(info: AppInfo) {
                 payload_text(panic.payload()),
             );
             let backtrace = std::backtrace::Backtrace::force_capture();
-            report(&message, Some(&backtrace.to_string()));
+            // A panic on the main thread ends the app. One on another thread may be caught
+            // and survived, so it is written down but not announced at the next start.
+            let fatal = thread.name() == Some("main");
+            report(&message, Some(&backtrace.to_string()), fatal);
             IN_HOOK.store(false, Ordering::SeqCst);
         }
         default_hook(panic);
@@ -55,19 +59,18 @@ pub fn install(info: AppInfo) {
 
 /// Write a report for a fatal error that is not a panic, such as a failed startup.
 pub fn report_error(message: &str) {
-    report(message, None);
+    report(message, None, true);
 }
 
-fn report(message: &str, backtrace: Option<&str>) {
+/// Write a report; `pending` marks it for the next start's notice.
+fn report(message: &str, backtrace: Option<&str>, pending: bool) {
     let Some(info) = INFO.get() else { return };
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
+    let now = unix_now();
     let text = format_report(info, now, message, backtrace, &logging::recent_lines());
     let written = info
         .crash_dir
         .as_deref()
-        .map(|dir| write_report(dir, now, &text));
+        .map(|dir| write_report(dir, now, &text, pending));
     let note = match written {
         Some(Ok(path)) => format!("crash report written to {}\n", path.display()),
         Some(Err(e)) => format!("could not write a crash report: {e}\n{text}"),
@@ -104,13 +107,16 @@ fn format_report(
     out
 }
 
-/// Write `text` as a new report in `dir`, mark it pending and prune old reports.
-fn write_report(dir: &Path, unix_secs: u64, text: &str) -> std::io::Result<PathBuf> {
+/// Write `text` as a new report in `dir`, mark it pending if asked, and prune old reports.
+fn write_report(dir: &Path, unix_secs: u64, text: &str, pending: bool) -> std::io::Result<PathBuf> {
     std::fs::create_dir_all(dir)?;
-    let stamp = utc_timestamp(unix_secs).replace([':', '-'], "");
-    let path = dir.join(format!("crash-{stamp}-{}.txt", std::process::id()));
+    let path = dir.join(format!(
+        "crash-{}-{}.txt",
+        file_stamp(unix_secs),
+        std::process::id()
+    ));
     std::fs::write(&path, text)?;
-    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+    if pending && let Some(name) = path.file_name().and_then(|n| n.to_str()) {
         std::fs::write(dir.join(PENDING), name)?;
     }
     prune(dir, KEEP_REPORTS);
@@ -162,33 +168,6 @@ fn payload_text(payload: &(dyn std::any::Any + Send)) -> &str {
         .unwrap_or("<non-string panic payload>")
 }
 
-/// `2026-12-10T18:30:05` for seconds since the Unix epoch (UTC).
-fn utc_timestamp(unix_secs: u64) -> String {
-    let days = unix_secs / 86_400;
-    let secs = unix_secs % 86_400;
-    let (y, m, d) = civil_from_days(days);
-    format!(
-        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}",
-        secs / 3600,
-        secs / 60 % 60,
-        secs % 60
-    )
-}
-
-/// Gregorian date of a day count since 1970-01-01 (Howard Hinnant's algorithm).
-fn civil_from_days(days: u64) -> (u64, u64, u64) {
-    let z = days + 719_468;
-    let era = z / 146_097;
-    let doe = z % 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + u64::from(m <= 2);
-    (y, m, d)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -197,13 +176,6 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("c360-crash-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         dir
-    }
-
-    #[test]
-    fn timestamps() {
-        assert_eq!(utc_timestamp(0), "1970-01-01T00:00:00");
-        assert_eq!(utc_timestamp(951_782_400), "2000-02-29T00:00:00");
-        assert_eq!(utc_timestamp(1_796_927_405), "2026-12-10T18:30:05");
     }
 
     #[test]
@@ -237,13 +209,19 @@ mod tests {
     fn pending_report_is_shown_once() {
         let dir = temp_dir("pending");
         assert_eq!(take_pending(&dir), None);
-        let path = write_report(&dir, 1_796_927_405, "report").unwrap();
+        let path = write_report(&dir, 1_796_927_405, "report", true).unwrap();
         assert_eq!(
             path.file_name().unwrap().to_str().unwrap(),
             format!("crash-20261210T183005-{}.txt", std::process::id())
         );
         assert_eq!(take_pending(&dir), Some(path));
         assert_eq!(take_pending(&dir), None, "the marker is consumed");
+        write_report(&dir, 1_796_927_406, "survived", false).unwrap();
+        assert_eq!(
+            take_pending(&dir),
+            None,
+            "non-fatal reports are not announced"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -260,7 +238,7 @@ mod tests {
     fn old_reports_are_pruned() {
         let dir = temp_dir("prune");
         for t in 0..5 {
-            write_report(&dir, 1_000_000 + t, "r").unwrap();
+            write_report(&dir, 1_000_000 + t, "r", true).unwrap();
         }
         std::fs::write(dir.join("notes.txt"), "kept").unwrap();
         prune(&dir, 2);

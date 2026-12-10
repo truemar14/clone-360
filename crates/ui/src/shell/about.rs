@@ -106,7 +106,7 @@ fn about(shell: &mut Shell, ctx: &egui::Context, viewport: egui::Rect) {
                     .clicked()
                 {
                     ui.ctx()
-                        .open_url(egui::OpenUrl::new_tab(diagnostics::issue_url(info)));
+                        .open_url(egui::OpenUrl::new_tab(diagnostics::issue_url(info, false)));
                 }
             });
             ui.add_space(4.0);
@@ -163,6 +163,7 @@ fn crash_notice(shell: &mut Shell, ctx: &egui::Context, viewport: egui::Rect) {
                     ui.ctx()
                         .open_url(egui::OpenUrl::new_tab(diagnostics::issue_url(
                             &shell.about.info,
+                            true,
                         )));
                 }
                 if ui

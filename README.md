@@ -114,8 +114,9 @@ start offers to report it on GitHub. **Help → About Clone 360** shows both loc
 | macOS | `~/Library/Logs/io.github.truemar14.Clone360/` |
 | Windows | `%LOCALAPPDATA%\io.github.truemar14.Clone360\` |
 
-Logs are in `logs/` (`clone-360.log`, plus the previous four runs), crash reports in
-`crashes/` (the newest 20 are kept). `RUST_LOG` sets the log level (`RUST_LOG=debug`), and
+Each run writes its own `clone-360-<time>-<pid>.log` (the newest five are kept) in `logs/`,
+except on macOS, where logs sit directly in the folder above. Crash reports go in `crashes/`
+(the newest 20 are kept). `RUST_LOG` sets the log level (`RUST_LOG=debug`), and
 `C360_LOG_DIR` moves both folders. `C360_TEST_CRASH=1` makes the app panic right after its
 window opens, to check that crash reports work.
 

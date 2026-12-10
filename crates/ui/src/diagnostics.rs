@@ -224,13 +224,14 @@ pub fn system_report(info: &AppInfo) -> String {
     out
 }
 
-/// A GitHub "new issue" link with the system report filled in.
-pub fn issue_url(info: &AppInfo) -> String {
+/// A GitHub "new issue" link with the system report filled in. `crash` asks the reporter
+/// to attach the crash report.
+pub fn issue_url(info: &AppInfo, crash: bool) -> String {
     let mut body =
         String::from("**What happened?**\n\n\n**Steps to reproduce**\n\n\n**System**\n```\n");
     body.push_str(&system_report(info));
     body.push_str("```\n");
-    if info.previous_crash.is_some() {
+    if crash {
         body.push_str("\nPlease attach the crash report file.\n");
     }
     format!("{REPOSITORY}/issues/new?body={}", percent_encode(&body))
@@ -329,7 +330,8 @@ mod tests {
 
     #[test]
     fn issue_url_is_encoded() {
-        let url = issue_url(&AppInfo::default());
+        let url = issue_url(&AppInfo::default(), false);
+        assert!(issue_url(&AppInfo::default(), true).contains("crash%20report"));
         assert!(url.starts_with("https://github.com/truemar14/clone-360/issues/new?body="));
         let query = url.split_once('?').unwrap().1;
         assert!(!query.contains(' ') && !query.contains('\n') && !query.contains('#'));

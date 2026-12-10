@@ -1,10 +1,10 @@
 //! Logging to stderr and to a log file, with the last lines kept in memory for crash
 //! reports.
 //!
-//! Each run writes `clone-360.log` in the log folder (see [`crate::paths`]); the previous
-//! [`KEEP_OLD`] runs are kept as `clone-360.1.log` (newest) to `clone-360.N.log`. `RUST_LOG`
-//! sets the level as usual for `env_logger` (default `info`, and `warn` for the noisy
-//! graphics and windowing crates).
+//! Each run writes its own `clone-360-<UTC time>-<pid>.log` in the log folder (see
+//! [`crate::paths`]), so two copies of the app never share or move each other's file. The
+//! newest [`KEEP`] logs are kept. `RUST_LOG` sets the level as usual for `env_logger`
+//! (default `info`, and `warn` for the noisy graphics and windowing crates).
 
 use std::collections::VecDeque;
 use std::fs::File;
@@ -12,10 +12,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-/// Name of the current log file.
-pub const LOG_NAME: &str = "clone-360.log";
-/// How many previous logs are kept.
-pub const KEEP_OLD: usize = 4;
+/// Log files kept, this run's included.
+pub const KEEP: usize = 5;
 /// Log lines kept in memory for crash reports.
 const RECENT_LINES: usize = 200;
 
@@ -52,25 +50,40 @@ pub fn init(log_dir: Option<&Path>) -> Option<PathBuf> {
     path
 }
 
-/// Rotate old logs and create a fresh one in `dir`.
+/// Create this run's log in `dir` and delete all but the newest [`KEEP`].
 fn open_log(dir: &Path) -> std::io::Result<(File, PathBuf)> {
     std::fs::create_dir_all(dir)?;
-    rotate(dir, KEEP_OLD);
-    let path = dir.join(LOG_NAME);
-    Ok((File::create(&path)?, path))
+    let name = format!(
+        "clone-360-{}-{}.log",
+        crate::clock::file_stamp(crate::clock::unix_now()),
+        std::process::id()
+    );
+    let path = dir.join(name);
+    let file = File::create(&path)?;
+    prune(dir, KEEP);
+    Ok((file, path))
 }
 
-/// `clone-360.log` → `clone-360.1.log` → … → `clone-360.<keep>.log`, dropping the oldest.
-fn rotate(dir: &Path, keep: usize) {
-    let numbered = |n: usize| dir.join(format!("clone-360.{n}.log"));
-    if keep == 0 {
+/// Delete all but the newest `keep` logs. Names sort by start time.
+fn prune(dir: &Path, keep: usize) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
         return;
+    };
+    let mut logs: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("clone-360-") && n.ends_with(".log"))
+        })
+        .collect();
+    logs.sort();
+    let excess = logs.len().saturating_sub(keep);
+    // A log still open in another running copy may fail to delete on Windows; that is fine.
+    for old in &logs[..excess] {
+        let _ = std::fs::remove_file(old);
     }
-    let _ = std::fs::remove_file(numbered(keep));
-    for n in (1..keep).rev() {
-        let _ = std::fs::rename(numbered(n), numbered(n + 1));
-    }
-    let _ = std::fs::rename(dir.join(LOG_NAME), numbered(1));
 }
 
 /// The last logged lines, oldest first, for a crash report. Never blocks: if the logger is
@@ -136,19 +149,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rotation_keeps_the_newest() {
-        let dir = std::env::temp_dir().join(format!("c360-log-rotate-{}", std::process::id()));
+    fn keeps_the_newest_logs() {
+        let dir = std::env::temp_dir().join(format!("c360-log-prune-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        for run in 0..6 {
-            rotate(&dir, 3);
-            std::fs::write(dir.join(LOG_NAME), format!("run {run}")).unwrap();
+        for t in 0..6 {
+            let name = format!(
+                "clone-360-{}-1.log",
+                crate::clock::file_stamp(1_000_000 + t)
+            );
+            std::fs::write(dir.join(name), "").unwrap();
         }
-        let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap();
-        assert_eq!(read(LOG_NAME), "run 5");
-        assert_eq!(read("clone-360.1.log"), "run 4");
-        assert_eq!(read("clone-360.3.log"), "run 2");
-        assert!(!dir.join("clone-360.4.log").exists());
+        std::fs::write(dir.join("notes.txt"), "").unwrap();
+        let (_file, path) = open_log(&dir).unwrap();
+        let mut names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(names.len(), KEEP + 1, "{names:?}");
+        assert!(names.contains(&"notes.txt".to_owned()));
+        let own = path.file_name().unwrap().to_str().unwrap().to_owned();
+        assert!(names.contains(&own), "this run's log is never pruned");
+        assert!(
+            !names.iter().any(|n| n.contains("T134640")),
+            "oldest dropped"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
