@@ -324,9 +324,9 @@ fn inside_faces(cdt: &ConstrainedDelaunayTriangulation<spade::Point2<f64>>) -> V
         .collect()
 }
 
-/// Grid points strictly inside the face and away from its boundary, in faces that curve
-/// in both parameter directions (single-curved faces mesh well from their boundary
-/// samples alone).
+/// Grid points strictly inside the face and away from its boundary. Steps follow the
+/// surface's curvature; along the straight direction of a cylinder or cone, rows are
+/// spaced a few cells apart so that triangles stay local around holes.
 fn grid_points(
     surface: &FaceSurface,
     loops: &[Vec<BoundaryPoint>],
@@ -343,10 +343,22 @@ fn grid_points(
     if !(lo.x.is_finite() && hi.x.is_finite()) {
         return Vec::new();
     }
-    let (nu, nv) = surface.grid_steps((lo.x, hi.x), (lo.y, hi.y), opts);
-    if nu <= 1 || nv <= 1 {
+    let (mut nu, mut nv) = surface.grid_steps((lo.x, hi.x), (lo.y, hi.y), opts);
+    if nu <= 1 && nv <= 1 {
         return Vec::new();
     }
+    // A ruled surface (cylinder, cone) needs no rows along its straight direction for
+    // accuracy, but without them a face with holes or a ragged boundary gets triangles
+    // spanning a wide angle. Rows at most a few cells apart keep triangles local.
+    let rows = |n: usize, len: f64, cell: f64| {
+        if n <= 1 && cell > 0.0 {
+            ((len / (4.0 * cell)).ceil() as usize).clamp(2, 256)
+        } else {
+            n
+        }
+    };
+    nv = rows(nv, (hi.y - lo.y) * sv, (hi.x - lo.x) * su / nu as f64);
+    nu = rows(nu, (hi.x - lo.x) * su, (hi.y - lo.y) * sv / nv as f64);
     let du = (hi.x - lo.x) / nu as f64;
     let dv = (hi.y - lo.y) / nv as f64;
     let clearance = 0.3 * (du * su).min(dv * sv);

@@ -502,3 +502,158 @@ fn invalid_revolves_are_rejected() {
     assert!(RustKernel.revolve(&rect, &axis, 0.0, TOL).is_err());
     assert!(RustKernel.revolve(&rect, &axis, 7.0, TOL).is_err());
 }
+
+fn up_to(profile: &Profile, body: &c360_kernel::Solid, face: c360_topology::FaceId) -> OpOutput {
+    RustKernel
+        .extrude(
+            profile,
+            &Extent::UpToFace {
+                dir: UnitVector3::new_normalize(Vector3::z()),
+                body: Box::new(body.clone()),
+                face,
+            },
+            TOL,
+        )
+        .unwrap_or_else(|e| panic!("up to face: {e}"))
+}
+
+fn face_where(
+    body: &c360_kernel::Solid,
+    pred: impl Fn(&c360_topology::geom::FaceSurface) -> bool,
+) -> c360_topology::FaceId {
+    body.faces()
+        .find(|(f, _)| pred(&body.face_surface(*f).unwrap()))
+        .unwrap()
+        .0
+}
+
+#[test]
+fn extrude_up_to_a_plane() {
+    use c360_topology::geom::FaceSurface;
+    let body = RustKernel
+        .primitive(
+            &c360_kernel::Primitive::Box {
+                frame: Frame3 {
+                    origin: Point3::new(-5.0, -5.0, 3.0),
+                    ..Frame3::world()
+                },
+                size: Vector3::new(10.0, 10.0, 1.0),
+            },
+            TOL,
+        )
+        .unwrap()
+        .solid;
+    let bottom = face_where(
+        &body,
+        |s| matches!(s, FaceSurface::Plane(p) if (p.frame.origin.z - 3.0).abs() < 1e-9 && p.frame.z.z < -0.5),
+    );
+    let out = up_to(&square(Frame3::world(), 1.0), &body, bottom);
+    assert_solid(&out, 3.0);
+    assert_eq!(counts(&out), (8, 12, 6));
+    // The far face is the end cap.
+    let ends: Vec<EntityRef> = out
+        .history
+        .generated_from(Origin::Cap { start: false })
+        .collect();
+    assert_eq!(ends.len(), 1);
+    assert!(matches!(ends[0], EntityRef::Face(_)));
+}
+
+#[test]
+fn extrude_up_to_a_cylinder_and_a_sphere() {
+    use c360_topology::geom::FaceSurface;
+    let r = 0.5;
+    let disc = Profile::circle(Frame3::world(), Point2::origin(), r);
+    // A cylinder of radius 2 along x with its axis at z = 5: the extrusion stops on its
+    // underside z = 5 − √(4 − y²).
+    let cyl = RustKernel
+        .primitive(
+            &c360_kernel::Primitive::Cylinder {
+                frame: Frame3::new(Point3::new(-5.0, 0.0, 5.0), Vector3::x(), Vector3::y())
+                    .unwrap(),
+                radius: 2.0,
+                height: 10.0,
+            },
+            TOL,
+        )
+        .unwrap()
+        .solid;
+    let side = face_where(&cyl, |s| matches!(s, FaceSurface::Cylinder(_)));
+    let out = up_to(&disc, &cyl, side);
+    let n = 400;
+    let h = 2.0 * r / n as f64;
+    let mut vol = 0.0;
+    for i in 0..n {
+        let y = -r + (i as f64 + 0.5) * h;
+        vol += 2.0 * (r * r - y * y).sqrt() * (5.0 - (4.0 - y * y).sqrt()) * h;
+    }
+    assert_solid(&out, vol);
+    // A sphere of radius 2 at z = 5: the extrusion stops on its lower cap.
+    let ball = RustKernel
+        .primitive(
+            &c360_kernel::Primitive::Sphere {
+                frame: Frame3 {
+                    origin: Point3::new(0.0, 0.0, 5.0),
+                    ..Frame3::world()
+                },
+                radius: 2.0,
+            },
+            TOL,
+        )
+        .unwrap()
+        .solid;
+    let surface = face_where(&ball, |s| matches!(s, FaceSurface::Sphere(_)));
+    let out = up_to(&disc, &ball, surface);
+    let want = PI * r * r * 5.0 - 2.0 * PI / 3.0 * (8.0 - (4.0 - r * r).powf(1.5));
+    assert_solid(&out, want);
+    // A profile wider than the sphere is not fully stopped.
+    let wide = square(
+        Frame3 {
+            origin: Point3::new(-5.0, -5.0, 0.0),
+            ..Frame3::world()
+        },
+        10.0,
+    );
+    assert!(matches!(
+        RustKernel.extrude(
+            &wide,
+            &Extent::UpToFace {
+                dir: UnitVector3::new_normalize(Vector3::z()),
+                body: Box::new(ball.clone()),
+                face: surface,
+            },
+            TOL,
+        ),
+        Err(c360_kernel::KernelError::InvalidInput(_))
+    ));
+}
+
+#[test]
+fn extrude_up_to_a_cone() {
+    use c360_topology::geom::FaceSurface;
+    // A cone with its apex at z = 4 over a base of radius 2 at z = 2: inside it the
+    // surface is z = 4 − ρ.
+    let cone = RustKernel
+        .primitive(
+            &c360_kernel::Primitive::Cone {
+                frame: Frame3 {
+                    origin: Point3::new(0.0, 0.0, 2.0),
+                    ..Frame3::world()
+                },
+                bottom_radius: 2.0,
+                top_radius: 0.0,
+                height: 2.0,
+            },
+            TOL,
+        )
+        .unwrap()
+        .solid;
+    let side = face_where(&cone, |s| matches!(s, FaceSurface::Cone(_)));
+    let r: f64 = 0.3;
+    let out = up_to(
+        &Profile::circle(Frame3::world(), Point2::origin(), r),
+        &cone,
+        side,
+    );
+    assert_solid(&out, 2.0 * PI * (2.0 * r * r - r * r * r / 3.0));
+}

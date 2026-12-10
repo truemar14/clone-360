@@ -1,7 +1,7 @@
 //! Geometry attached to topology: edge curves, face surfaces and p-curves.
 //!
-//! Edge curves are `c360-geometry` curves ([`Line3`], [`Circle3`]) wrapped in the closed
-//! [`EdgeCurve`] enum. `c360-geometry` defines the [`Surface`] trait but no analytic
+//! Edge curves are `c360-geometry` curves ([`Line3`], [`Circle3`], [`Ellipse3`] and
+//! [`NurbsCurve3`]) wrapped in the closed [`EdgeCurve`] enum. `c360-geometry` defines the [`Surface`] trait but no analytic
 //! surfaces yet, so this module carries a small closed set (plane, cylinder, cone, sphere,
 //! torus) in [`FaceSurface`], which implements that trait. When the geometry crate
 //! publishes its own analytic surfaces, the variants will wrap those instead.
@@ -17,9 +17,13 @@
 //!   with them.
 
 use std::f64::consts::TAU;
+use std::sync::Arc;
 
 use c360_core_math::{Aabb3, Frame3, Interval, Point2, Point3, Similarity3, Vector2, Vector3};
-use c360_geometry::{Circle3, Curve3, Line3, Surface, SurfaceDomain, SurfaceEval};
+use c360_geometry::{
+    Circle3, Curve2, Curve3, Ellipse3, Line3, NurbsCurve2, NurbsCurve3, Surface, SurfaceDomain,
+    SurfaceEval,
+};
 
 /// How finely curved geometry is sampled for display, meshing and bounding boxes.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -116,12 +120,19 @@ fn radial(f: &Frame3, u: f64) -> Vector3 {
 }
 
 /// The curve underlying an edge.
-#[derive(Debug, Clone, Copy, PartialEq)]
+///
+/// Cloning is cheap: NURBS curves are shared behind an [`Arc`].
+#[derive(Debug, Clone, PartialEq)]
 pub enum EdgeCurve {
     /// A straight line; edges built by the kernel use `t ∈ [0, 1]` from start to end.
     Line(Line3),
     /// A circle parameterised by angle; arcs are bounded by the edge's parameter range.
     Circle(Circle3),
+    /// An ellipse parameterised by eccentric angle (oblique plane cuts of cylinders).
+    Ellipse(Ellipse3),
+    /// A NURBS curve (general intersection curves, imported and swept geometry). Not
+    /// periodic: closed NURBS edges have equal end points and span the whole domain.
+    Nurbs(Arc<NurbsCurve3>),
 }
 
 impl EdgeCurve {
@@ -134,11 +145,19 @@ impl EdgeCurve {
         })
     }
 
-    fn curve(&self) -> &dyn Curve3 {
+    /// The curve as a trait object.
+    pub fn curve(&self) -> &dyn Curve3 {
         match self {
             Self::Line(c) => c,
             Self::Circle(c) => c,
+            Self::Ellipse(c) => c,
+            Self::Nurbs(c) => c.as_ref(),
         }
+    }
+
+    /// Whether the curve is periodic in its parameter (circles and ellipses).
+    pub fn is_periodic(&self) -> bool {
+        matches!(self, Self::Circle(_) | Self::Ellipse(_))
     }
 
     /// The point at parameter `t`.
@@ -161,16 +180,24 @@ impl EdgeCurve {
     /// Parameters at which to sample `[t0, t1]` (inclusive), meeting `opts`. Full circles
     /// get at least three segments so they never collapse.
     pub fn sample_params(&self, t0: f64, t1: f64, opts: &SamplingTolerance) -> Vec<f64> {
+        let full = |n: usize| {
+            if (t1 - t0).abs() >= TAU - 1e-9 {
+                n.max(3 * opts.subdivisions.max(1))
+            } else {
+                n
+            }
+        };
         let n = match self {
             Self::Line(_) => 1,
-            Self::Circle(c) => {
-                let n = arc_segments(c.radius, t1 - t0, opts);
-                if (t1 - t0).abs() >= TAU - 1e-9 {
-                    n.max(3 * opts.subdivisions.max(1))
-                } else {
-                    n
-                }
-            }
+            Self::Circle(c) => full(arc_segments(c.radius, t1 - t0, opts)),
+            // The tightest curvature of an ellipse is at the ends of its major axis,
+            // radius b²/a.
+            Self::Ellipse(e) => full(arc_segments(
+                e.minor_radius * e.minor_radius / e.major_radius,
+                t1 - t0,
+                opts,
+            )),
+            Self::Nurbs(c) => nurbs_segments(c, t0, t1, opts),
         };
         (0..=n)
             .map(|i| t0 + (t1 - t0) * (i as f64) / (n as f64))
@@ -187,31 +214,89 @@ impl EdgeCurve {
         match self {
             Self::Line(c) => Self::Line(c.transformed(xf)),
             Self::Circle(c) => Self::Circle(c.transformed(xf)),
+            Self::Ellipse(c) => Self::Ellipse(c.transformed(xf)),
+            Self::Nurbs(c) => Self::Nurbs(Arc::new(c.transformed(xf))),
         }
     }
 }
 
-/// An edge's image in a face's `(u, v)` parameter space: `uv(t) = origin + t·dir`, where
-/// `t` is the *edge's* parameter. Every analytic edge on the analytic surfaces the kernel
-/// builds maps affinely into `(u, v)`, so this one form covers them all for now; NURBS
-/// p-curves will add a variant.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PCurve {
-    /// `(u, v)` at edge parameter `t = 0`.
-    pub origin: Point2,
-    /// Change of `(u, v)` per unit edge parameter.
-    pub dir: Vector2,
+/// Segments for a NURBS edge over `[t0, t1]`: enough that the tangent turns by at most
+/// the angle tolerance and the chord error stays within the chord tolerance, estimated
+/// from dense samples of the curvature.
+fn nurbs_segments(c: &NurbsCurve3, t0: f64, t1: f64, opts: &SamplingTolerance) -> usize {
+    let probe = (c.sample_hint() * 2).clamp(16, 512);
+    let mut turn = 0.0;
+    let mut max_k: f64 = 0.0;
+    let mut length = 0.0;
+    let mut prev: Option<(Point3, Vector3)> = None;
+    for i in 0..=probe {
+        let t = t0 + (t1 - t0) * i as f64 / probe as f64;
+        let e = c.eval(t);
+        max_k = max_k.max(c.curvature_at(t));
+        if let Some((p, d)) = prev {
+            length += (e.point - p).norm();
+            let (a, b) = (d.norm(), e.d1.norm());
+            if a > 0.0 && b > 0.0 {
+                turn += (d.dot(&e.d1) / (a * b)).clamp(-1.0, 1.0).acos();
+            }
+        }
+        prev = Some((e.point, e.d1));
+    }
+    let by_angle = (turn / opts.angle.max(1e-6)).ceil();
+    // Sagitta of a chord of length s on radius 1/k is about k s² / 8.
+    let by_chord = if max_k > 0.0 && opts.chord.is_finite() {
+        (length / (8.0 * opts.chord / max_k).sqrt()).ceil()
+    } else {
+        0.0
+    };
+    let n = by_angle.max(by_chord).max(1.0) as usize;
+    (n.clamp(1, 4096) * opts.subdivisions.max(1)).min(4096)
+}
+
+/// An edge's image in a face's `(u, v)` parameter space, as a function of the *edge's*
+/// parameter `t`.
+///
+/// Most analytic edges on analytic surfaces map affinely (`uv(t) = origin + t·dir`);
+/// general intersection curves and plane cuts of spheres and tori need a spline.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PCurve {
+    /// `uv(t) = origin + t·dir`.
+    Linear {
+        /// `(u, v)` at edge parameter `t = 0`.
+        origin: Point2,
+        /// Change of `(u, v)` per unit edge parameter.
+        dir: Vector2,
+    },
+    /// A 2D NURBS curve whose parameter is the edge parameter (its domain covers the
+    /// edge's range).
+    Spline(Arc<NurbsCurve2>),
 }
 
 impl PCurve {
-    /// A p-curve from its origin and direction.
+    /// The affine p-curve `uv(t) = origin + t·dir`.
     pub const fn new(origin: Point2, dir: Vector2) -> Self {
-        Self { origin, dir }
+        Self::Linear { origin, dir }
     }
 
     /// `(u, v)` at edge parameter `t`.
     pub fn uv_at(&self, t: f64) -> Point2 {
-        self.origin + self.dir * t
+        match self {
+            Self::Linear { origin, dir } => origin + dir * t,
+            Self::Spline(c) => c.point_at(t),
+        }
+    }
+
+    /// The p-curve with `u` scaled by `su` and `v` by `sv` (surface parameters scale this
+    /// way under a uniform scaling of the model).
+    pub fn scaled(&self, su: f64, sv: f64) -> Self {
+        let s = |p: Vector2| Vector2::new(p.x * su, p.y * sv);
+        match self {
+            Self::Linear { origin, dir } => Self::Linear {
+                origin: Point2::from(s(origin.coords)),
+                dir: s(*dir),
+            },
+            Self::Spline(c) => Self::Spline(Arc::new(c.map_points(|p| s(*p)))),
+        }
     }
 }
 
@@ -354,6 +439,92 @@ impl FaceSurface {
             Self::Sphere(_) => Point2::new(u, l.z.atan2(rho)),
             Self::Torus(s) => Point2::new(u, l.z.atan2(rho - s.major_radius).rem_euclid(TAU)),
         }
+    }
+
+    /// A signed distance-like function that is zero exactly on the surface, positive on
+    /// the side the natural normal points to, and has unit gradient on the surface
+    /// (exact signed distance for planes, cylinders, spheres and tori; for cones, the
+    /// distance to the generator line in the half-plane through the axis).
+    pub fn implicit(&self, p: &Point3) -> f64 {
+        let l = self.frame().to_local(p);
+        let rho = l.x.hypot(l.y);
+        match self {
+            Self::Plane(_) => l.z,
+            Self::Cylinder(s) => rho - s.radius,
+            Self::Cone(s) => {
+                let (sa, ca) = s.half_angle.sin_cos();
+                (rho - s.radius) * ca - l.z * sa
+            }
+            Self::Sphere(s) => (l.x * l.x + l.y * l.y + l.z * l.z).sqrt() - s.radius,
+            Self::Torus(s) => (rho - s.major_radius).hypot(l.z) - s.minor_radius,
+        }
+    }
+
+    /// Whether `self` and `other` are the same point set (either orientation), within
+    /// `tol` (a length) and a matching angular tolerance.
+    pub fn same_surface(&self, other: &FaceSurface, tol: f64) -> bool {
+        let (fa, fb) = (self.frame(), other.frame());
+        let (za, zb) = (fa.z.into_inner(), fb.z.into_inner());
+        let parallel = za.cross(&zb).norm() <= 1e-9;
+        let on_axis = |p: &Point3, f: &Frame3| {
+            let d = p - f.origin;
+            (d - f.z.into_inner() * d.dot(&f.z)).norm() <= tol
+        };
+        let near = |a: f64, b: f64| (a - b).abs() <= tol;
+        match (self, other) {
+            (Self::Plane(_), Self::Plane(_)) => {
+                parallel && za.dot(&(fb.origin - fa.origin)).abs() <= tol
+            }
+            (Self::Cylinder(a), Self::Cylinder(b)) => {
+                parallel && on_axis(&fb.origin, fa) && near(a.radius, b.radius)
+            }
+            (Self::Sphere(a), Self::Sphere(b)) => {
+                (fa.origin - fb.origin).norm() <= tol && near(a.radius, b.radius)
+            }
+            (Self::Torus(a), Self::Torus(b)) => {
+                parallel
+                    && (fa.origin - fb.origin).norm() <= tol
+                    && near(a.major_radius, b.major_radius)
+                    && near(a.minor_radius, b.minor_radius)
+            }
+            (Self::Cone(a), Self::Cone(b)) => {
+                if !(parallel && on_axis(&fb.origin, fa)) {
+                    return false;
+                }
+                // Compare apexes and the half-angle measured against the same axis.
+                let apex = |c: &Cone| {
+                    let (sa, ca) = c.half_angle.sin_cos();
+                    // Radius r + v·sin a reaches zero at v = −r / sin a.
+                    if sa.abs() < 1e-12 {
+                        None
+                    } else {
+                        let v = -c.radius / sa;
+                        Some(c.frame.origin + c.frame.z.into_inner() * (v * ca))
+                    }
+                };
+                // Signed: how fast the radius grows along the common axis, so cones that
+                // share an apex but open in opposite directions differ.
+                let slope = |c: &Cone, z: Vector3| {
+                    let (sa, ca) = c.half_angle.sin_cos();
+                    let ca = if c.frame.z.dot(&z) < 0.0 { -ca } else { ca };
+                    sa / ca
+                };
+                match (apex(a), apex(b)) {
+                    (Some(pa), Some(pb)) => {
+                        (pa - pb).norm() <= tol && (slope(a, za) - slope(b, za)).abs() <= 1e-9
+                    }
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// The axis of a surface of revolution (cylinder, cone, sphere, torus) as a point and
+    /// unit direction; `None` for planes. A sphere's axis is its frame's `z`.
+    pub fn axis(&self) -> Option<(Point3, Vector3)> {
+        let f = self.frame();
+        (!self.is_planar()).then(|| (f.origin, f.z.into_inner()))
     }
 
     /// Distance from `p` to the (untrimmed) surface.

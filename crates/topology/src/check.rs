@@ -401,7 +401,7 @@ impl Solid {
                             distance: off,
                         });
                     }
-                    match co.pcurve {
+                    match &co.pcurve {
                         None if !surface.is_planar() => {
                             issues.push(ValidityIssue::MissingPCurve { coedge: c });
                         }

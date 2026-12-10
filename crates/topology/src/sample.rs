@@ -8,7 +8,7 @@ use c360_core_math::{Point2, Point3};
 
 use crate::TopologyError;
 use crate::geom::{FaceSurface, SamplingTolerance};
-use crate::solid::{EdgeId, LoopId, Solid};
+use crate::solid::{CoedgeId, EdgeId, LoopId, Solid};
 
 /// One point of a sampled face boundary: its position in the face's parameter space and
 /// in model space.
@@ -58,7 +58,14 @@ impl Solid {
         opts: &SamplingTolerance,
     ) -> Result<Vec<BoundaryPoint>, TopologyError> {
         let mut out = Vec::new();
-        for c in self.loop_coedges(l) {
+        let coedges = self.loop_coedges(l);
+        let uv_of =
+            |c: CoedgeId, t: f64, p: &Point3| match (&self.coedge(c).pcurve, surface.is_planar()) {
+                (Some(pc), _) => Ok(pc.uv_at(t)),
+                (None, true) => Ok(surface.param_of(p)),
+                (None, false) => Err(TopologyError::MissingPCurve(c)),
+            };
+        for (k, &c) in coedges.iter().enumerate() {
             let co = self.coedge(c);
             let mut ts = self.edge_params(co.edge, opts);
             let mut pts = self.edge_points(co.edge, &ts);
@@ -66,15 +73,33 @@ impl Solid {
                 ts.reverse();
                 pts.reverse();
             }
-            ts.pop();
-            pts.pop();
+            let (t_end, p_end) = (ts.pop().unwrap_or_default(), pts.pop());
             for (t, p) in ts.into_iter().zip(pts) {
-                let uv = match (&co.pcurve, surface.is_planar()) {
-                    (Some(pc), _) => pc.uv_at(t),
-                    (None, true) => surface.param_of(&p),
-                    (None, false) => return Err(TopologyError::MissingPCurve(c)),
+                out.push(BoundaryPoint {
+                    uv: uv_of(c, t, &p)?,
+                    point: p,
+                });
+            }
+            // Where the next coedge starts elsewhere in parameter space (along a pole or
+            // an apex, which is one point in model space), keep this one's end too, so the
+            // polygon follows the singular line.
+            if let (Some(p_end), Some(pc)) = (p_end, &co.pcurve) {
+                let next = coedges[(k + 1) % coedges.len()];
+                let nco = self.coedge(next);
+                let nedge = self.edge(nco.edge);
+                let t_next = if nco.forward {
+                    nedge.t_start
+                } else {
+                    nedge.t_end
                 };
-                out.push(BoundaryPoint { uv, point: p });
+                let end_uv = pc.uv_at(t_end);
+                let next_uv = uv_of(next, t_next, &p_end)?;
+                if (end_uv - next_uv).norm() > 1e-9 * (1.0 + end_uv.coords.norm()) {
+                    out.push(BoundaryPoint {
+                        uv: end_uv,
+                        point: p_end,
+                    });
+                }
             }
         }
         Ok(out)

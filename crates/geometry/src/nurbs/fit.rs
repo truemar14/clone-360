@@ -1,6 +1,6 @@
 //! Fitting B-spline curves through points.
 
-use c360_core_math::nalgebra::{DMatrix, SVector};
+use c360_core_math::nalgebra::SVector;
 
 use super::curve::NurbsCurve;
 use super::knots::KnotVector;
@@ -57,29 +57,77 @@ impl<const D: usize> NurbsCurve<D> {
             }
         }
         let kv = KnotVector::new(p, knots)?;
-        let mut m = DMatrix::<f64>::zeros(n, n);
-        for (r, &tr) in t.iter().enumerate() {
-            let span = kv.span(tr);
-            let basis = kv.basis(span, tr);
-            for (j, bj) in basis.iter().enumerate() {
-                m[(r, span - p + j)] = *bj;
-            }
-        }
-        let lu = m.lu();
-        let mut rhs = DMatrix::<f64>::zeros(n, D);
-        for (r, q) in points.iter().enumerate() {
-            for c in 0..D {
-                rhs[(r, c)] = q[c];
-            }
-        }
-        let sol = lu.solve(&rhs).ok_or(GeometryError::Degenerate(
+        // The collocation matrix is banded (row r is non-zero only in the p + 1 columns
+        // of its knot span) and totally positive, so banded elimination without pivoting
+        // is stable and costs O(n·p²) instead of a dense O(n³) solve.
+        let mut rows: Vec<(usize, Vec<f64>)> = t
+            .iter()
+            .map(|&tr| {
+                let span = kv.span(tr);
+                (span - p, kv.basis(span, tr))
+            })
+            .collect();
+        let rhs: Vec<SVector<f64, D>> = points.to_vec();
+        let sol = solve_banded(&mut rows, rhs).ok_or(GeometryError::Degenerate(
             "interpolation system is singular",
         ))?;
-        let ctrl = (0..n)
-            .map(|r| SVector::<f64, D>::from_fn(|c, _| sol[(r, c)]))
-            .collect();
+        let ctrl = sol;
         Self::bspline(kv, ctrl)
     }
+}
+
+/// Solve `A x = b` where row `r` of `A` is `rows[r].1` starting at column `rows[r].0`
+/// (start columns non-decreasing, each row ending no earlier than the one above), by
+/// Gaussian elimination without pivoting. `None` if a pivot vanishes.
+fn solve_banded<const D: usize>(
+    rows: &mut [(usize, Vec<f64>)],
+    mut rhs: Vec<SVector<f64, D>>,
+) -> Option<Vec<SVector<f64, D>>> {
+    let n = rows.len();
+    let end = |row: &(usize, Vec<f64>)| row.0 + row.1.len();
+    let at = |row: &(usize, Vec<f64>), c: usize| {
+        if c >= row.0 && c < end(row) {
+            row.1[c - row.0]
+        } else {
+            0.0
+        }
+    };
+    for k in 0..n {
+        let pivot = at(&rows[k], k);
+        if pivot.is_nan() || pivot.abs() <= 1e-300 {
+            return None;
+        }
+        let (head, tail) = rows.split_at_mut(k + 1);
+        let pk = &head[k];
+        let (pk_end, rk) = (end(pk), rhs[k]);
+        for (i, row) in tail.iter_mut().enumerate() {
+            if row.0 > k {
+                break;
+            }
+            let f = at(row, k) / pivot;
+            if f != 0.0 {
+                if end(row) < pk_end {
+                    let extra = pk_end - end(row);
+                    row.1.extend(std::iter::repeat_n(0.0, extra));
+                }
+                for c in k..pk_end {
+                    let v = at(pk, c);
+                    row.1[c - row.0] -= f * v;
+                }
+                rhs[k + 1 + i] -= rk * f;
+            }
+        }
+    }
+    let mut x = vec![SVector::<f64, D>::zeros(); n];
+    for k in (0..n).rev() {
+        let row = &rows[k];
+        let mut acc = rhs[k];
+        for (c, xc) in x.iter().enumerate().take(end(row)).skip(k + 1) {
+            acc -= xc * at(row, c);
+        }
+        x[k] = acc / at(row, k);
+    }
+    Some(x)
 }
 
 /// Centripetal parameters on `[0, 1]`: steps proportional to the square root of the
