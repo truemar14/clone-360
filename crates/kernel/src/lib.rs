@@ -18,6 +18,7 @@
 //!   which inputs, so `model` can maintain persistent names across recomputes.
 //! - Tolerances come from `c360_core_math::Tolerance` and are passed explicitly.
 
+mod boolean;
 mod mass;
 mod primitives;
 mod profile;
@@ -88,7 +89,7 @@ pub enum BooleanOp {
 pub struct SourceTag(pub u64);
 
 /// An entity of one of an operation's input solids.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct InputRef {
     /// Which operand: 0 is the target, 1.. are tools.
     pub operand: u16,
