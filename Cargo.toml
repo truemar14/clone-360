@@ -30,6 +30,8 @@ robust = "1"
 # f32 GPU-side math, used only inside crates/render (see docs/adr/0002).
 glam = { version = "0.34", features = ["bytemuck"] }
 thiserror = "2"
+# Property-based tests (dev-dependency only).
+proptest = { version = "1", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }
 log = "0.4"
 env_logger = "0.11"
