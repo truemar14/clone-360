@@ -51,6 +51,9 @@ wgpu = "30"
 naga = { version = "30", features = ["wgsl-in"] }
 # Benchmarks only (dev-dependency).
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
+# Headless rendering in c360-render (blocking on wgpu futures, PNG snapshots).
+pollster = "1"
+png = "0.18"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

@@ -57,6 +57,36 @@ jobs:
       - run: cargo test --workspace --locked
       - run: cargo build --workspace --locked
 
+  render-snapshots:
+    name: render snapshots (lavapipe)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Mesa's software Vulkan driver and system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            mesa-vulkan-drivers libvulkan1 vulkan-tools \
+            pkg-config libx11-dev libxcursor-dev libxrandr-dev libxi-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Show the Vulkan adapter
+        run: vulkaninfo --summary || true
+      - name: GPU snapshot tests
+        env:
+          # Fail instead of skipping when no adapter is found.
+          C360_REQUIRE_GPU: "1"
+          WGPU_BACKEND: vulkan
+        run: cargo test -p c360-render --test snapshot --locked
+      - name: Upload rendered images on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: render-snapshots
+          path: target/snapshots/
+
   deny:
     name: cargo-deny
     runs-on: ubuntu-latest
