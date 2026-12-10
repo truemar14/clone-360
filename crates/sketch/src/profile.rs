@@ -120,6 +120,12 @@ impl Geom {
         Some(Geom { curve, ends })
     }
 
+    /// Wrap a curve that is not (yet) a sketch entity; its ends are evaluated.
+    pub(crate) fn new(curve: SketchCurve) -> Geom {
+        let ends = curve.end_points();
+        Geom { curve, ends }
+    }
+
     pub(crate) fn domain(&self) -> (f64, f64) {
         let d = self.curve.domain();
         (d.min, d.max)
@@ -652,6 +658,37 @@ impl<'a> Graph<'a> {
         }
         ProfileLoop { curves, polyline }
     }
+}
+
+/// Where `target` meets each of `others` (crossings, touching points, and ends of either
+/// lying on the other): parameter on `target`, position, and index into `others`.
+pub(crate) fn meetings(
+    target: &Geom,
+    others: &[(EntityId, Geom)],
+    tol: f64,
+) -> Vec<(f64, Point2, usize)> {
+    let mut curves: Vec<(EntityId, Geom)> = Vec::with_capacity(others.len() + 1);
+    curves.push((EntityId(u32::MAX), target.clone()));
+    curves.extend(others.iter().cloned());
+    let fine: Vec<Vec<(f64, Point2)>> = curves
+        .iter()
+        .map(|(_, g)| {
+            let (a, b) = g.domain();
+            g.sample(a, b)
+        })
+        .collect();
+    let mut out = Vec::new();
+    let mut splits = Vec::new();
+    for j in 1..curves.len() {
+        splits.clear();
+        intersect(&curves, &fine, 0, j, tol, &mut splits);
+        for s in &splits {
+            if s.curve == 0 {
+                out.push((s.t, s.pos, j - 1));
+            }
+        }
+    }
+    out
 }
 
 /// Intersections of curves `i` and `j`, plus ends of either lying on the other.
