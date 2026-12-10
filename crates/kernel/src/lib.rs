@@ -25,6 +25,7 @@ mod profile;
 mod rust_kernel;
 mod sweep;
 mod tessellate;
+mod up_to;
 
 use c360_core_math::{Frame3, Point3, Similarity3, Tolerance, UnitVector3};
 use c360_topology::{EdgeId, FaceId};
@@ -219,7 +220,8 @@ pub enum Extent {
         /// Distance against `dir`.
         backward: f64,
     },
-    /// Up to a face of another body (not implemented yet).
+    /// Up to a face of a body: the extrusion stops where it meets the face's surface
+    /// (extended past the face's edges). Every part of the profile must reach it.
     UpToFace {
         /// Direction.
         dir: UnitVector3,

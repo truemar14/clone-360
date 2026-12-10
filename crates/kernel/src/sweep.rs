@@ -56,7 +56,11 @@ pub(crate) fn extrude(
             forward,
             backward,
         } => (dir, -backward, forward),
-        Extent::UpToFace { .. } => return Err(KernelError::Unsupported("extrude up to face")),
+        Extent::UpToFace {
+            dir,
+            ref body,
+            face,
+        } => return crate::up_to::extrude_up_to_face(profile, dir, body, face, tol),
     };
     if !(a.is_finite() && b.is_finite()) || b - a <= tol.linear {
         return Err(KernelError::InvalidInput(

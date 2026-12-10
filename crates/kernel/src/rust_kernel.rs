@@ -47,6 +47,7 @@ impl ModelingKernel for RustKernel {
             extrude: true,
             revolve: true,
             planar_booleans: true,
+            curved_booleans: true,
             ..Capabilities::default()
         }
     }

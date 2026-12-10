@@ -134,7 +134,7 @@ pub enum EntityRef {
 }
 
 /// One coedge of a face boundary, as passed to [`Solid::add_face`].
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct CoedgeSpec {
     /// Edge to use.
     pub edge: EdgeId,
@@ -363,19 +363,31 @@ impl Solid {
             let Some(surface) = face.surface.filter(|s| !s.is_planar()) else {
                 continue;
             };
-            // P-curves are affine in the edge parameter, so their end points bound them.
+            // Affine p-curves are bounded by their end points, splines by their hulls.
             let mut uv = Aabb2::EMPTY;
             let mut complete = true;
             for &l in &face.loops {
                 for c in self.loop_coedges(l) {
                     let co = &self.coedges[c];
-                    let Some(pc) = co.pcurve else {
+                    let Some(pc) = &co.pcurve else {
                         complete = false;
                         continue;
                     };
                     let e = &self.edges[co.edge];
-                    uv.include(&pc.uv_at(e.t_start));
-                    uv.include(&pc.uv_at(e.t_end));
+                    match pc {
+                        PCurve::Linear { .. } => {
+                            uv.include(&pc.uv_at(e.t_start));
+                            uv.include(&pc.uv_at(e.t_end));
+                        }
+                        PCurve::Spline(c) => {
+                            let bb = c360_geometry::Curve2::bounding_box(
+                                c.as_ref(),
+                                Interval::new(e.t_start, e.t_end),
+                            );
+                            uv.include(&bb.min);
+                            uv.include(&bb.max);
+                        }
+                    }
                 }
             }
             if complete && !uv.is_empty() {
@@ -511,7 +523,7 @@ impl Solid {
                     loop_id: l,
                     next: Id::new(base + (i + 1) % n),
                     prev: Id::new(base + (i + n - 1) % n),
-                    pcurve: s.pcurve,
+                    pcurve: s.pcurve.clone(),
                 });
                 self.edges[s.edge].coedges.push(c);
             }
@@ -556,10 +568,7 @@ impl Solid {
                 loop {
                     let co = &mut self.coedges[c];
                     if let Some(pc) = &mut co.pcurve {
-                        pc.origin.x *= su;
-                        pc.origin.y *= sv;
-                        pc.dir.x *= su;
-                        pc.dir.y *= sv;
+                        *pc = pc.scaled(su, sv);
                     }
                     c = co.next;
                     if c == first {

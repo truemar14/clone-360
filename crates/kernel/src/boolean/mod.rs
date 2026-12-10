@@ -1,4 +1,7 @@
-//! Boolean operations (union, subtract, intersect) on solids bounded by planes.
+//! Boolean operations (union, subtract, intersect) on solids.
+//!
+//! This module holds the fast path for solids bounded by planes; see [`curved`] for
+//! the general one.
 //!
 //! # Algorithm
 //!
@@ -22,22 +25,15 @@
 //! T-junctions are split, adjacent coplanar faces merged, collinear vertices removed,
 //! and faces grouped into shells and lumps by connectivity and signed volume.
 //!
-//! # Roadmap for curved faces
+//! # Curved faces
 //!
-//! The pipeline generalises face by face rather than being replaced:
-//!
-//! - *Intersect*: replace plane–plane lines with analytic surface–surface curves
-//!   (plane–cylinder/cone/sphere/torus give lines, circles and ellipses; quadric pairs in
-//!   general position need marching with the `c360-geometry` numeric tools), each trimmed
-//!   to both faces by intersecting it with their boundaries in parameter space.
-//! - *Split*: run the same arrangement in each face's `(u, v)` space with p-curves
-//!   instead of 2D projections, handling seams by splitting periodic faces at `u = 0`.
-//! - *Classify*: the winding-number test works on any watertight tessellation of the
-//!   other solid; the coplanar *on* test becomes a same-surface test.
-//! - *Build*: emit circle and NURBS edges with p-curves instead of polygon loops.
+//! Operands with any curved face or edge go through [`curved`] instead, which follows the
+//! same steps with exact surface/surface intersection curves, face splitting by traced
+//! cycles in each surface's parameter space, and p-curves on the result.
 
 mod arrange;
 mod build;
+mod curved;
 
 use std::collections::HashMap;
 
@@ -58,7 +54,7 @@ pub(crate) struct Pool {
 }
 
 impl Pool {
-    fn new(tol: f64) -> Self {
+    pub(crate) fn new(tol: f64) -> Self {
         Self {
             pts: Vec::new(),
             grid: HashMap::new(),
@@ -215,6 +211,10 @@ pub(crate) fn boolean(
         return Err(KernelError::InvalidInput(
             "a boolean needs at least one tool".into(),
         ));
+    }
+    let all: Vec<&Solid> = std::iter::once(target).chain(tools).collect();
+    if curved::needs_curved(&all) {
+        return curved::boolean(op, target, tools, tol);
     }
     let t = tol.linear;
     let mut pool = Pool::new(t);

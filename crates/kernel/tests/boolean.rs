@@ -249,23 +249,8 @@ fn history_tracks_faces_and_new_edges() {
 }
 
 #[test]
-fn curved_operands_are_unsupported() {
+fn a_boolean_needs_a_tool() {
     let a = cuboid([0.0; 3], [2.0; 3]);
-    let c = RustKernel
-        .primitive(
-            &Primitive::Cylinder {
-                frame: Frame3::world(),
-                radius: 1.0,
-                height: 3.0,
-            },
-            TOL,
-        )
-        .unwrap()
-        .solid;
-    assert!(matches!(
-        RustKernel.boolean(BooleanOp::Union, &a, &[c], TOL),
-        Err(KernelError::Unsupported(_))
-    ));
     assert!(matches!(
         RustKernel.boolean(BooleanOp::Union, &a, &[], TOL),
         Err(KernelError::InvalidInput(_))
