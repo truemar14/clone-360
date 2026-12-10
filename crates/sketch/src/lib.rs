@@ -25,15 +25,21 @@
 //! ```
 
 mod constraint;
+mod curve;
 mod dual;
+mod edit;
 mod entity;
+mod fit;
 mod profile;
 mod sketch;
 mod solver;
 mod spline;
 
 pub use constraint::{Constraint, ConstraintId, Dimension, NoParameters, ParameterResolver};
+pub use curve::{BSpline2, SketchCurve};
+pub use edit::{CircularPattern, EditError, EditResult, Projectable, RectangularPattern};
 pub use entity::{Entity, EntityId, EntityKind};
+pub use fit::fit_spline;
 pub use profile::{Profile, ProfileCurve, ProfileLoop};
 pub use sketch::{Sketch, SketchError, SketchPlane};
 pub use solver::{

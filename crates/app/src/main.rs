@@ -60,7 +60,15 @@ fn main() -> eframe::Result {
         c360_ui::APP_NAME,
         options,
         Box::new(move |cc| {
-            let app = c360_ui::Clone360App::new(cc)?.with_app_info(info);
+            let mut app = c360_ui::Clone360App::new(cc)?.with_app_info(info);
+            // `clone-360 part.c360`, as the desktop entry and file managers call it.
+            // Skips flags such as macOS's `-psn_…` process serial number.
+            let file = std::env::args_os()
+                .skip(1)
+                .find(|a| !a.to_string_lossy().starts_with('-'));
+            if let Some(path) = file {
+                app.open_on_start(path.into());
+            }
             if std::env::var_os(TEST_CRASH_VAR).is_some() {
                 panic!("crash requested by {TEST_CRASH_VAR}");
             }

@@ -66,12 +66,12 @@ document open/save, CI matrix building Linux, Windows and macOS artifacts.
       orientation; clicking a face, edge or corner animates to that view, and
       a Home button returns to the default isometric view.
 - [ ] Perspective and orthographic projection can be toggled.
-- [ ] File, New creates an empty design; File, Save writes a native project
+- [x] File, New creates an empty design; File, Save writes a native project
       file; File, Open restores it (the file is empty but valid).
 - [ ] Resizing the window, moving it between monitors with different DPI
       scaling, and fullscreen all redraw correctly with crisp text.
 - [ ] Light and dark UI themes are available.
-- [ ] Closing the window with unsaved changes asks to save.
+- [x] Closing the window with unsaved changes asks to save.
 - [ ] Help, About shows version, commit hash, license and the GPU adapter
       in use.
 - [ ] The app writes a log file and, on panic, a crash report the user can
