@@ -25,6 +25,7 @@
 //! ```
 
 mod constraint;
+mod curve;
 mod dual;
 mod entity;
 mod profile;
@@ -33,6 +34,7 @@ mod solver;
 mod spline;
 
 pub use constraint::{Constraint, ConstraintId, Dimension, NoParameters, ParameterResolver};
+pub use curve::{BSpline2, SketchCurve};
 pub use entity::{Entity, EntityId, EntityKind};
 pub use profile::{Profile, ProfileCurve, ProfileLoop};
 pub use sketch::{Sketch, SketchError, SketchPlane};
