@@ -167,10 +167,14 @@ fn right(shell: &mut Shell, ui: &mut egui::Ui, palette: &Palette) {
         {
             shell.run_action(&ctx, Action::Shortcuts);
         }
-        ui.hyperlink_to(
-            "Project on GitHub",
-            "https://github.com/truemar14/clone-360",
-        );
+        ui.hyperlink_to("Project on GitHub", crate::diagnostics::REPOSITORY);
+        ui.separator();
+        if ui
+            .button(format!("{}  About Clone 360", icons::INFO))
+            .clicked()
+        {
+            shell.run_action(&ctx, Action::About);
+        }
     });
     ui.label(
         RichText::new(icons::BELL)

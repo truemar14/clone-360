@@ -1647,6 +1647,14 @@ const COMMANDS: &[Builder] = &[
         "UTILITY",
         action(Action::Shortcuts),
     ),
+    spec(
+        "about",
+        "About Clone 360",
+        i::INFO,
+        UTIL,
+        "UTILITY",
+        action(Action::About),
+    ),
     // ---------------------------------------------------------------- SKETCH (contextual)
     spec(
         "line",

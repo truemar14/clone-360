@@ -101,10 +101,32 @@ packaging/appimage/build-appimage.sh target/release/clone-360 dist/
 ./dist/Clone_360-*-x86_64.AppImage
 ```
 
+## Logs and crash reports
+
+Each run writes a log file, and a crash writes a report with the panic message, a
+backtrace, the version, commit, OS, GPU and window system, and the last log lines. The next
+start offers to report it on GitHub. **Help → About Clone 360** shows both locations and has
+**Copy System Info** for bug reports.
+
+| Platform | Folder |
+|---|---|
+| Linux | `$XDG_STATE_HOME/clone-360/` (default `~/.local/state/clone-360/`) |
+| macOS | `~/Library/Logs/io.github.truemar14.Clone360/` |
+| Windows | `%LOCALAPPDATA%\io.github.truemar14.Clone360\` |
+
+Logs are in `logs/` (`clone-360.log`, plus the previous four runs), crash reports in
+`crashes/` (the newest 20 are kept). `RUST_LOG` sets the log level (`RUST_LOG=debug`), and
+`C360_LOG_DIR` moves both folders. `C360_TEST_CRASH=1` makes the app panic right after its
+window opens, to check that crash reports work.
+
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 
-Dual-licensed under MIT or Apache-2.0, at your option (as declared in `Cargo.toml`).
+Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
+
+Release packages also contain `THIRD-PARTY-LICENSES.txt`, the licenses of the open-source
+components built into the app, generated with
+[cargo-about](https://github.com/EmbarkStudios/cargo-about) from `packaging/licenses/`.
