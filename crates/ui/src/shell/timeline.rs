@@ -29,6 +29,8 @@ enum TimelineAction {
     Edit(FeatureId),
     ToggleSuppress(FeatureId),
     Delete(FeatureId),
+    /// Move a feature to a new timeline index (its index after the move).
+    Move(FeatureId, usize),
 }
 
 pub(super) fn show(shell: &mut Shell, ui: &mut egui::Ui) {
@@ -142,11 +144,16 @@ fn features(
                 ui.spacing_mut().item_spacing.x = 6.0;
                 ui.add_space(4.0);
                 let mut cells = Vec::with_capacity(shell.design.timeline.len());
+                // The feature being dragged to a new place, and whether it was dropped.
+                let mut dragged: Option<(usize, FeatureId, bool)> = None;
                 for (i, feature) in shell.design.timeline.iter().enumerate() {
                     let rolled_back = i >= shell.design.marker;
                     let selected = shell.timeline.selected == Some(feature.id);
-                    let (rect, response) = ui.allocate_exact_size(CELL, Sense::click());
+                    let (rect, response) = ui.allocate_exact_size(CELL, Sense::click_and_drag());
                     cells.push(rect);
+                    if response.dragged() || response.drag_stopped() {
+                        dragged = Some((i, feature.id, response.drag_stopped()));
+                    }
                     if selected {
                         ui.painter().rect_filled(rect, 2.0, palette.selected);
                     } else if response.hovered() {
@@ -198,7 +205,7 @@ fn features(
                         if let Some(message) = &feature.message {
                             ui.label(message);
                         }
-                        ui.weak("Double-click to edit");
+                        ui.weak("Double-click to edit, drag to reorder");
                     });
                     if response.clicked() {
                         actions.push(TimelineAction::Select(feature.id));
@@ -232,8 +239,54 @@ fn features(
                 }
                 ui.add_space(4.0);
                 marker_handle(ui, palette, &cells, shell.design.marker, actions);
+                if let Some((from, id, dropped)) = dragged
+                    && let Some(pos) = ui.ctx().pointer_latest_pos()
+                {
+                    reorder(ui, palette, &cells, from, id, dropped, pos.x, actions);
+                }
             });
         });
+}
+
+/// While a feature is dragged along the timeline, show where it would land; on drop,
+/// move it there. The document refuses moves that break dependencies or cross the
+/// marker, and the reason shows as a notification.
+#[allow(clippy::too_many_arguments)]
+fn reorder(
+    ui: &egui::Ui,
+    palette: &Palette,
+    cells: &[egui::Rect],
+    from: usize,
+    id: FeatureId,
+    dropped: bool,
+    x: f32,
+    actions: &mut Vec<TimelineAction>,
+) {
+    let target = drop_index(cells, from, x);
+    ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+    if target != from {
+        // The gap the feature would go into, counted among all cells.
+        let gap = if target > from { target + 1 } else { target };
+        let gx = match gap.checked_sub(1).and_then(|i| cells.get(i)) {
+            Some(cell) => cell.right() + 3.0,
+            None => cells[0].left() - 3.0,
+        };
+        ui.painter()
+            .vline(gx, cells[0].y_range(), Stroke::new(2.0, palette.accent));
+    }
+    if dropped && target != from {
+        actions.push(TimelineAction::Move(id, target));
+    }
+}
+
+/// The index a feature dragged from `from` lands on when dropped at `x`: the number of
+/// other features whose cells are left of `x`.
+fn drop_index(cells: &[egui::Rect], from: usize, x: f32) -> usize {
+    cells
+        .iter()
+        .enumerate()
+        .filter(|(i, c)| *i != from && c.center().x < x)
+        .count()
 }
 
 /// Draw the rollback marker after the `marker`-th cell; dragging snaps it to the gap
@@ -282,10 +335,19 @@ fn marker_handle(
     }
 }
 
+/// Stop playback, if it is running.
+pub(super) fn stop_playback(shell: &mut Shell) {
+    set_playing(shell, false);
+}
+
 /// Start or stop playback. The marker moves of one playback undo as a single step.
 fn set_playing(shell: &mut Shell, playing: bool) {
     if playing == shell.timeline.playing {
         return;
+    }
+    if playing {
+        // A running command's history group must close before playback opens its own.
+        shell.cancel_active();
     }
     shell.timeline.playing = playing;
     if playing {
@@ -337,6 +399,7 @@ fn apply(shell: &mut Shell, ctx: &egui::Context, actions: Vec<TimelineAction>) {
                 let suppressed = shell.document.feature(id).is_some_and(|n| n.suppressed);
                 shell.edit_document(ctx, |d| d.set_suppressed(id, !suppressed));
             }
+            TimelineAction::Move(id, to) => shell.edit_document(ctx, |d| d.move_feature(id, to)),
             TimelineAction::Delete(id) => {
                 shell.edit_document(ctx, |d| d.delete_feature(id));
                 if shell.timeline.selected == Some(id) {
@@ -344,5 +407,25 @@ fn apply(shell: &mut Shell, ctx: &egui::Context, actions: Vec<TimelineAction>) {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cells(n: usize) -> Vec<egui::Rect> {
+        (0..n)
+            .map(|i| egui::Rect::from_min_size(egui::pos2(i as f32 * 30.0, 0.0), CELL))
+            .collect()
+    }
+
+    #[test]
+    fn dropping_picks_the_gap_under_the_pointer() {
+        let cells = cells(4); // centres at 13, 43, 73, 103
+        assert_eq!(drop_index(&cells, 0, 50.0), 1, "past the second cell");
+        assert_eq!(drop_index(&cells, 0, 200.0), 3, "to the end");
+        assert_eq!(drop_index(&cells, 3, 0.0), 0, "to the start");
+        assert_eq!(drop_index(&cells, 1, 40.0), 1, "on itself: no move");
     }
 }

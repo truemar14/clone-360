@@ -329,3 +329,18 @@ fn features_cannot_be_renamed_to_empty_or_taken_names() {
         Err(ModelError::NameTaken(_))
     ));
 }
+
+#[test]
+fn aborting_a_group_reverts_it_without_a_history_step() {
+    let mut doc = Document::new();
+    let before = doc.history().undo_len();
+    doc.begin_group("Extrude");
+    let s = sketch(&mut doc);
+    extrude(&mut doc, s, "10");
+    assert_eq!(doc.timeline().len(), 2);
+    assert!(doc.abort_group());
+    assert!(doc.timeline().is_empty());
+    assert_eq!(doc.parameters().len(), 0);
+    assert_eq!(doc.history().undo_len(), before);
+    assert!(!doc.abort_group(), "nothing left open");
+}

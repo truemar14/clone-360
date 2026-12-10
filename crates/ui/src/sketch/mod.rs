@@ -1356,6 +1356,56 @@ fn b0_point(shown: &Shown<'_>, id: SketchEntityId) -> Option<SketchEntityId> {
     shown.geometry.document_id(*start)
 }
 
+/// Triangulate a region given as closed polylines (outer loop and holes, even-odd).
+pub fn triangulate(loops: &[Vec<Point2>]) -> Vec<[Point2; 3]> {
+    use spade::{ConstrainedDelaunayTriangulation, Point2 as SP, Triangulation};
+    let mut cdt: ConstrainedDelaunayTriangulation<SP<f64>> =
+        ConstrainedDelaunayTriangulation::new();
+    for l in loops {
+        let handles: Vec<_> = l
+            .iter()
+            .filter_map(|p| cdt.insert(SP::new(p.x, p.y)).ok())
+            .collect();
+        for w in 0..handles.len() {
+            let (a, b) = (handles[w], handles[(w + 1) % handles.len()]);
+            if a != b && cdt.can_add_constraint(a, b) {
+                cdt.add_constraint(a, b);
+            }
+        }
+    }
+    let inside = |p: Point2| loops.iter().filter(|l| crossing(l, p)).count() % 2 == 1;
+    cdt.inner_faces()
+        .map(|face| {
+            face.vertices().map(|v| {
+                let p = v.position();
+                Point2::new(p.x, p.y)
+            })
+        })
+        .filter(|v| {
+            inside(Point2::new(
+                (v[0].x + v[1].x + v[2].x) / 3.0,
+                (v[0].y + v[1].y + v[2].y) / 3.0,
+            ))
+        })
+        .collect()
+}
+
+/// Whether a ray from `p` towards +x crosses the closed polyline an odd number of times.
+fn crossing(poly: &[Point2], p: Point2) -> bool {
+    let mut inside = false;
+    let n = poly.len();
+    for i in 0..n {
+        let (a, b) = (poly[i], poly[(i + 1) % n]);
+        if (a.y > p.y) != (b.y > p.y) {
+            let x = a.x + (p.y - a.y) / (b.y - a.y) * (b.x - a.x);
+            if x > p.x {
+                inside = !inside;
+            }
+        }
+    }
+    inside
+}
+
 /// Distance from `p` to a screen polyline.
 fn polyline_distance(pts: &[egui::Pos2], p: egui::Pos2) -> f32 {
     pts.windows(2)

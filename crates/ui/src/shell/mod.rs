@@ -296,6 +296,20 @@ impl Shell {
 
     /// Whether a selected entity still refers to something in the design.
     fn entity_exists(&self, e: crate::selection::EntityRef) -> bool {
+        if let Some((sketch, region)) = crate::design::profile_of(e) {
+            return self
+                .regen
+                .sketches
+                .get(&sketch)
+                .is_some_and(|g| region < g.regions.len());
+        }
+        if let Some((sketch, entity)) = crate::design::sketch_entity_of(e) {
+            return self
+                .regen
+                .sketches
+                .get(&sketch)
+                .is_some_and(|g| g.entities.contains_key(&entity));
+        }
         if let Some((body, _)) = crate::design::topo_of(e) {
             return self.regen.body(body).is_some();
         }
@@ -323,8 +337,11 @@ impl Shell {
         ctx: &egui::Context,
         f: impl FnOnce(&mut Document) -> Result<(), c360_model::ModelError>,
     ) {
+        // A running command may hold an open history group (a live preview); an edit
+        // from elsewhere must not land inside it, so the command ends first.
+        self.cancel_active();
         if let Err(e) = f(&mut self.document) {
-            self.notify(ctx, e.to_string());
+            self.notify(ctx, crate::design::sentence(&e.to_string()));
         }
         self.sync();
     }
@@ -473,6 +490,7 @@ impl Shell {
 
     /// Add a sketch on `plane` and open it.
     fn start_sketch(&mut self, ctx: &egui::Context, plane: c360_model::PlaneRef) {
+        self.cancel_active();
         self.plane_pick = None;
         let component = self.document.root_component();
         let result = self.document.add_feature(c360_model::Feature {
@@ -635,6 +653,8 @@ impl Shell {
     /// Start an interactive command, cancelling any running one.
     pub fn start(&mut self, ctx: &egui::Context, mut cmd: Box<dyn Command>) {
         self.cancel_active();
+        // Playback holds a history group of its own; stop it before the command opens one.
+        timeline::stop_playback(self);
         // A modeling command ends sketch mode, as in Fusion. Sketch-only commands (not
         // built yet: they report "not available") leave it open.
         if !matches!(cmd.spec().behavior, command::Behavior::Sketch { .. }) {
@@ -644,6 +664,7 @@ impl Shell {
         self.pending_tool = None;
         let mut message = None;
         cmd.begin(&mut CommandContext {
+            regen: &self.regen,
             design: &self.design,
             document: &mut self.document,
             selection: &mut self.selection,
@@ -662,8 +683,11 @@ impl Shell {
         let Some(mut cmd) = self.active.take() else {
             return;
         };
+        // Validate against the latest preview the command made.
+        self.sync();
         let mut message = None;
         let result = cmd.commit(&mut CommandContext {
+            regen: &self.regen,
             design: &self.design,
             document: &mut self.document,
             selection: &mut self.selection,
@@ -689,6 +713,7 @@ impl Shell {
         if let Some(mut cmd) = self.active.take() {
             let mut message = None;
             cmd.cancel(&mut CommandContext {
+                regen: &self.regen,
                 design: &self.design,
                 document: &mut self.document,
                 selection: &mut self.selection,
@@ -826,6 +851,20 @@ impl Shell {
             self.open_sketch(id, restore);
             return;
         }
+        // End the running command first: its preview may be the very feature, or change it.
+        self.cancel_active();
+        self.finish_sketch();
+        let spec = match self.document.feature(id).map(|n| &n.feature.kind) {
+            Some(c360_model::FeatureKind::Extrude(_)) => command::registry::find("extrude"),
+            Some(c360_model::FeatureKind::Revolve(_)) => command::registry::find("revolve"),
+            _ => None,
+        };
+        if let Some(cmd) = spec
+            .and_then(|spec| command::FeatureCommand::edit(spec, id, &self.document, &self.regen))
+        {
+            self.start(ctx, Box::new(cmd));
+            return;
+        }
         let name = self
             .document
             .feature(id)
@@ -925,6 +964,10 @@ impl Shell {
         // Sketches and construction features delete their timeline feature.
         let features: Vec<_> = targets
             .iter()
+            .filter(|e| {
+                use crate::selection::EntityKind as K;
+                matches!(e.kind, K::Sketch | K::Construction)
+            })
             .filter_map(|e| crate::design::node_feature(e.id))
             .filter(|f| self.document.feature(*f).is_some())
             .collect();
@@ -1236,6 +1279,46 @@ pub(crate) mod tests {
         assert_eq!(curves(&shell), 8, "the rectangle again, on top");
         shell.run_action(&ctx, Action::Undo);
         assert_eq!(curves(&shell), 4, "one undo step");
+    }
+
+    #[test]
+    fn an_outside_edit_ends_a_previewing_command() {
+        let ctx = egui::Context::default();
+        let mut shell = Shell::new(sketch_document(), "Test");
+        let sketch = shell.document.timeline()[0];
+        shell.run_id(&ctx, "extrude");
+        assert_eq!(shell.document.timeline().len(), 2, "previewing");
+        shell.edit_document(&ctx, |d| d.rename_feature(sketch, "Base"));
+        assert!(shell.active_command().is_none());
+        assert_eq!(shell.document.timeline().len(), 1, "preview reverted");
+        assert_eq!(shell.design.timeline[0].name, "Base", "the rename kept");
+        shell.run_action(&ctx, Action::Undo);
+        assert_eq!(shell.design.timeline[0].name, "Sketch1");
+    }
+
+    #[test]
+    fn editing_the_previewed_feature_cancels_cleanly() {
+        let ctx = egui::Context::default();
+        let mut shell = Shell::new(sketch_document(), "Test");
+        shell.run_id(&ctx, "extrude");
+        let preview = shell.document.timeline()[1];
+        shell.edit_feature(&ctx, preview);
+        assert!(shell.active_command().is_none());
+        assert_eq!(shell.document.timeline().len(), 1);
+    }
+
+    #[test]
+    fn deleting_a_face_never_deletes_a_feature() {
+        let ctx = egui::Context::default();
+        let mut shell = Shell::new(sketch_document(), "Test");
+        let sketch = shell.document.timeline()[0];
+        // A face id that happens to fall in the feature-row range.
+        shell.selection.pick(
+            EntityRef::new(EntityKind::Face, crate::design::feature_node(sketch)),
+            PickMode::Replace,
+        );
+        shell.delete_selection(&ctx);
+        assert_eq!(shell.document.timeline().len(), 1);
     }
 
     #[test]

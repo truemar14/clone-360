@@ -322,6 +322,19 @@ impl Document {
         self.history.end()
     }
 
+    /// Close the innermost group and revert every edit made in it, as if it never
+    /// happened (a cancelled command with a live preview). Returns false if none was open.
+    pub fn abort_group(&mut self) -> bool {
+        let Some(group) = self.history.open.pop() else {
+            return false;
+        };
+        // Reverting edits that just succeeded cannot fail.
+        let _ = group.revert(&mut self.data);
+        self.revision += 1;
+        self.reevaluate_parameters();
+        true
+    }
+
     /// Run `f` as one undoable step. If it fails, every edit it made is rolled back and
     /// the error is returned.
     pub fn transaction<T>(

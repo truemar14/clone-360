@@ -24,7 +24,15 @@ pub struct SceneSync {
     epoch: u64,
     bodies: BTreeMap<InstanceId, BodyId>,
     sketches: BTreeMap<CurveSetId, FeatureId>,
+    /// Shaded, pickable closed regions of each visible sketch; face ids are region indices.
+    profiles: BTreeMap<InstanceId, FeatureId>,
 }
+
+/// Construction curves of sketches outside sketch mode.
+pub const SKETCH_CONSTRUCTION_COLOR: [f32; 3] = [0.89, 0.49, 0.14];
+
+/// Profile shading outside sketch mode.
+pub const PROFILE_COLOR: [f32; 3] = [1.0, 0.70, 0.36];
 
 impl SceneSync {
     /// Rebuild the scene's bodies and sketch curves if the shell's view changed. Returns
@@ -44,6 +52,12 @@ impl SceneSync {
             scene.remove_curves(set);
         }
         self.sketches.clear();
+        for &instance in self.profiles.keys() {
+            if let Some(mesh) = scene.instance(instance).map(|i| i.mesh) {
+                scene.remove_mesh(mesh);
+            }
+        }
+        self.profiles.clear();
 
         let kernel = shell.kernel();
         for body in &shell.regen.bodies {
@@ -74,21 +88,45 @@ impl SceneSync {
             if active == Some(node) || !shell.design.is_visible(node) {
                 continue;
             }
-            let curves = sketch_curves(geometry, false);
-            if curves.is_empty() {
-                continue;
-            }
-            let set = CurveSet {
-                curves,
-                color: SKETCH_COLOR,
-                width: 1.5,
-                visible: true,
-            };
-            match scene.add_curves(&set) {
-                Ok(id) => {
-                    self.sketches.insert(id, feature);
+            if let Some(mesh) = profile_mesh(geometry) {
+                let style = BodyStyle {
+                    color: PROFILE_COLOR,
+                    opacity: 0.25,
+                    visible: true,
+                    show_edges: false,
+                };
+                match scene
+                    .add_mesh(&mesh)
+                    .and_then(|m| scene.add_instance(m, Default::default(), style))
+                {
+                    Ok(instance) => {
+                        self.profiles.insert(instance, feature);
+                    }
+                    Err(e) => log::error!("sketch profiles rejected by the renderer: {e}"),
                 }
-                Err(e) => log::error!("sketch curves rejected by the renderer: {e}"),
+            }
+            // Construction curves too, fainter: a construction centreline is the usual
+            // revolve axis.
+            for (construction, color, width) in [
+                (false, SKETCH_COLOR, 1.5),
+                (true, SKETCH_CONSTRUCTION_COLOR, 1.0),
+            ] {
+                let curves = sketch_curves(geometry, construction);
+                if curves.is_empty() {
+                    continue;
+                }
+                let set = CurveSet {
+                    curves,
+                    color,
+                    width,
+                    visible: true,
+                };
+                match scene.add_curves(&set) {
+                    Ok(id) => {
+                        self.sketches.insert(id, feature);
+                    }
+                    Err(e) => log::error!("sketch curves rejected by the renderer: {e}"),
+                }
             }
         }
         true
@@ -112,13 +150,20 @@ impl SceneSync {
     pub fn entity(&self, item: SceneItem, filter: SelectionFilter) -> Option<EntityRef> {
         let (body, kind, index) = match item {
             SceneItem::Body(i) => (self.body(i)?, EntityKind::Body, 0),
+            SceneItem::Face { instance, face } if self.profiles.contains_key(&instance) => {
+                return Some(design::profile_ref(self.profiles[&instance], face as usize));
+            }
             SceneItem::Face { instance, face } => (self.body(instance)?, EntityKind::Face, face),
             SceneItem::Edge { instance, edge } => (self.body(instance)?, EntityKind::Edge, edge),
             SceneItem::Vertex { instance, vertex } => {
                 (self.body(instance)?, EntityKind::Vertex, vertex)
             }
-            SceneItem::Curve { set, .. } => {
+            SceneItem::Curve { set, curve } => {
                 let sketch = *self.sketches.get(&set)?;
+                // A curve when a command asks for sketch geometry, else the whole sketch.
+                if filter.allows(EntityKind::SketchEntity) && !filter.allows(EntityKind::Sketch) {
+                    return Some(design::sketch_entity_ref(sketch, SketchEntityId(curve)));
+                }
                 return Some(EntityRef::new(EntityKind::Sketch, feature_node(sketch)));
             }
         };
@@ -152,12 +197,48 @@ impl SceneSync {
                     },
                 })
             }
+            EntityKind::SketchProfile => {
+                let (sketch, region) = design::profile_of(entity)?;
+                let instance = self
+                    .profiles
+                    .iter()
+                    .find(|(_, f)| **f == sketch)
+                    .map(|(i, _)| *i)?;
+                Some(SceneItem::Face {
+                    instance,
+                    face: region as u32,
+                })
+            }
+            EntityKind::SketchEntity => {
+                let (sketch, entity) = design::sketch_entity_of(entity)?;
+                let set = self
+                    .sketches
+                    .iter()
+                    .find(|(_, f)| **f == sketch)
+                    .map(|(s, _)| *s)?;
+                Some(SceneItem::Curve {
+                    set,
+                    curve: curve_id(entity),
+                })
+            }
             _ => None,
         }
     }
 
     /// Mirror the shell's selection and hover into the scene for highlighting.
     pub fn sync_selection(&self, scene: &mut Scene, shell: &Shell, viewport_hover: bool) {
+        // Profile shading shows (and takes clicks) only while profiles may be picked, so
+        // it never hides the body face it lies on from a face or edge pick.
+        let profiles = shell.selection.filter().allows(EntityKind::SketchProfile);
+        for &instance in self.profiles.keys() {
+            if scene
+                .instance(instance)
+                .is_some_and(|i| i.style.visible != profiles)
+                && let Some(i) = scene.instance_mut(instance)
+            {
+                i.style.visible = profiles;
+            }
+        }
         let selected: std::collections::BTreeSet<SceneItem> = shell
             .selection
             .selected()
@@ -201,6 +282,36 @@ pub fn sketch_curves(geometry: &c360_model::SketchGeometry, construction: bool) 
             })
         })
         .collect()
+}
+
+/// A two-sided flat mesh of a sketch's closed regions, one face id per region.
+/// How far (mm) profile shading floats off its sketch plane; see [`profile_mesh`].
+const PROFILE_LIFT: f64 = 0.01;
+
+fn profile_mesh(geometry: &c360_model::SketchGeometry) -> Option<MeshData> {
+    let normal = geometry.frame.z.into_inner();
+    let mut mesh = MeshData::default();
+    for (index, region) in geometry.regions.iter().enumerate() {
+        let loops: Vec<Vec<c360_core_math::Point2>> = std::iter::once(&region.profile.outer)
+            .chain(&region.profile.holes)
+            .map(|l| l.polyline.clone())
+            .collect();
+        for t in crate::sketch::triangulate(&loops) {
+            // Both windings, so the region shows and picks from either side. Each side is
+            // lifted a hair off the plane towards its viewer, so a profile lying on a body
+            // face draws over it instead of flickering.
+            for (tri, n) in [([t[0], t[1], t[2]], normal), ([t[0], t[2], t[1]], -normal)] {
+                let base = mesh.positions.len() as u32;
+                for p in tri {
+                    mesh.positions.push(geometry.to_world(p) + n * PROFILE_LIFT);
+                    mesh.normals.push(n);
+                }
+                mesh.indices.extend([base, base + 1, base + 2]);
+                mesh.face_ids.push(index as u32);
+            }
+        }
+    }
+    (!mesh.indices.is_empty()).then_some(mesh)
 }
 
 fn curve_id(id: SketchEntityId) -> u32 {
