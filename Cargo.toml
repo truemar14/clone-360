@@ -35,12 +35,14 @@ thiserror = "2"
 # Property-based tests (dev-dependency only).
 proptest = { version = "1", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }
+toml = "1"
 log = "0.4"
 env_logger = "0.11"
 bytemuck = { version = "1", features = ["derive"] }
 eframe = { version = "0.37", default-features = false, features = [
     "accesskit",
     "default_fonts",
+    "persistence",
     "wayland",
     "wgpu",
     "x11",

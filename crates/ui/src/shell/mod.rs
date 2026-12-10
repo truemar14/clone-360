@@ -18,18 +18,24 @@
 mod app_bar;
 mod browser;
 mod command_dialog;
+mod dialogs;
 mod navbar;
+mod palette;
 mod side_panels;
 mod status_bar;
 mod timeline;
 mod toolbar;
 pub mod widgets;
 
-use crate::command::{self, Action, Command, CommandContext, CommandSpec, RibbonTab, Workspace};
+use crate::command::{
+    self, Action, Command, CommandContext, CommandSpec, Keymap, RibbonTab, Workspace,
+};
 use crate::design::DesignView;
 use crate::history::History;
+use crate::prefs::{PanelPrefs, Preferences};
 use crate::selection::Selection;
-use crate::theme::ThemeChoice;
+use crate::theme::{self, ThemeChoice};
+use crate::units::LengthUnit;
 
 pub use navbar::{NavMode, ViewRequest, ViewSettings, VisualStyle};
 
@@ -44,6 +50,28 @@ pub struct Panels {
     pub comments: bool,
     /// Timeline strip.
     pub timeline: bool,
+}
+
+impl From<PanelPrefs> for Panels {
+    fn from(p: PanelPrefs) -> Self {
+        Self {
+            browser: p.browser,
+            data: p.data,
+            comments: p.comments,
+            timeline: p.timeline,
+        }
+    }
+}
+
+impl From<Panels> for PanelPrefs {
+    fn from(p: Panels) -> Self {
+        Self {
+            browser: p.browser,
+            timeline: p.timeline,
+            comments: p.comments,
+            data: p.data,
+        }
+    }
 }
 
 impl Default for Panels {
@@ -86,6 +114,14 @@ pub struct Shell {
     pending_view: Option<ViewRequest>,
     /// The user's theme choice.
     pub theme: ThemeChoice,
+    /// Length unit for new designs.
+    pub default_units: LengthUnit,
+    /// Keyboard shortcuts.
+    pub keymap: Keymap,
+    /// Recently run command ids, newest first (ranks the command palette).
+    pub recent: Vec<String>,
+    /// Preferences as last saved, so unchanged ones are not rewritten.
+    saved_prefs: Option<Preferences>,
     active: Option<Box<dyn Command>>,
     command_error: Option<String>,
     message: Option<Message>,
@@ -93,6 +129,11 @@ pub struct Shell {
     timeline: timeline::TimelineState,
     side: side_panels::SidePanelState,
     filter_menu_open: bool,
+    /// A text field had focus at the end of the last frame. egui drops that focus on
+    /// Esc before the frame's widgets run, so this is how Esc knows it belongs to a field.
+    typing: bool,
+    palette: palette::PaletteState,
+    dialogs: dialogs::DialogState,
 }
 
 impl Default for Shell {
@@ -114,6 +155,10 @@ impl Shell {
             view: ViewSettings::default(),
             pending_view: None,
             theme: ThemeChoice::default(),
+            default_units: LengthUnit::Mm,
+            keymap: Keymap::default(),
+            recent: Vec::new(),
+            saved_prefs: None,
             active: None,
             command_error: None,
             message: None,
@@ -121,6 +166,48 @@ impl Shell {
             timeline: timeline::TimelineState::default(),
             side: side_panels::SidePanelState::default(),
             filter_menu_open: false,
+            typing: false,
+            palette: palette::PaletteState::default(),
+            dialogs: dialogs::DialogState::default(),
+        }
+    }
+
+    /// Apply loaded preferences: theme, UI scale, units, panels and recent commands.
+    pub fn apply_preferences(&mut self, ctx: &egui::Context, prefs: &Preferences) {
+        self.theme = prefs.theme;
+        theme::set_choice(ctx, prefs.theme);
+        ctx.set_zoom_factor(prefs.ui_scale);
+        self.default_units = prefs.default_units;
+        self.panels = prefs.panels.into();
+        self.recent.clone_from(&prefs.recent_commands);
+    }
+
+    /// The current preferences.
+    pub fn preferences(&self, ctx: &egui::Context) -> Preferences {
+        Preferences {
+            theme: self.theme,
+            ui_scale: ctx.zoom_factor(),
+            default_units: self.default_units,
+            panels: self.panels.into(),
+            recent_commands: self.recent.clone(),
+        }
+        .sanitized()
+    }
+
+    /// Remember `prefs` as the state on disk, so [`Shell::save_preferences`] skips them.
+    pub fn mark_preferences_saved(&mut self, prefs: Preferences) {
+        self.saved_prefs = Some(prefs);
+    }
+
+    /// Write preferences to the platform config directory if they changed.
+    pub fn save_preferences(&mut self, ctx: &egui::Context) {
+        let prefs = self.preferences(ctx);
+        if self.saved_prefs.as_ref() == Some(&prefs) {
+            return;
+        }
+        match prefs.save() {
+            Ok(()) => self.saved_prefs = Some(prefs),
+            Err(e) => log::warn!("could not save preferences: {e}"),
         }
     }
 
@@ -150,6 +237,11 @@ impl Shell {
 
     /// Run a command by spec: start its dialog or perform its action.
     pub fn run(&mut self, ctx: &egui::Context, spec: &'static CommandSpec) {
+        if spec.id != "command_palette" {
+            self.recent.retain(|r| r != spec.id);
+            self.recent.insert(0, spec.id.to_owned());
+            self.recent.truncate(Preferences::RECENT_LIMIT);
+        }
         match command::instantiate(spec) {
             Ok(cmd) => self.start(ctx, cmd),
             Err(action) => self.run_action(ctx, action),
@@ -273,11 +365,11 @@ impl Shell {
                 };
                 self.notify(ctx, text);
             }
-            Action::CommandPalette
-            | Action::Parameters
-            | Action::Preferences
-            | Action::Shortcuts
-            | Action::NotAvailable => {
+            Action::CommandPalette => self.palette.open(),
+            Action::Parameters => self.dialogs.parameters = true,
+            Action::Preferences => self.dialogs.preferences = true,
+            Action::Shortcuts => self.dialogs.shortcuts = true,
+            Action::NotAvailable => {
                 self.notify(ctx, "Not available yet");
             }
         }
@@ -332,6 +424,7 @@ impl Shell {
     /// Draw all panels that take space from the viewport. Call before the central panel.
     pub fn show_panels(&mut self, ui: &mut egui::Ui) {
         self.handle_dialog_keys(ui.ctx());
+        self.handle_shortcuts(ui.ctx());
         app_bar::show(self, ui);
         toolbar::show(self, ui);
         status_bar::show(self, ui);
@@ -362,14 +455,27 @@ impl Shell {
         if self.filter_menu_open {
             toolbar::selection_filter_window(self, ctx, viewport);
         }
+        dialogs::show(self, ctx, viewport);
+        palette::show(self, ctx, viewport);
+        self.typing = ctx.text_edit_focused();
+    }
+
+    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        if self.palette.open {
+            return;
+        }
+        for id in self.keymap.take_pressed(ctx) {
+            self.run_id(ctx, id);
+        }
     }
 
     fn handle_dialog_keys(&mut self, ctx: &egui::Context) {
-        if self.active.is_none() {
+        if self.active.is_none() || self.palette.open {
             return;
         }
-        let typing = ctx.text_edit_focused();
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+        // Esc and Enter in a text field are the field's: leave the field, or commit it.
+        let typing = self.typing || ctx.text_edit_focused();
+        if !typing && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
             self.cancel_active();
         } else if !typing
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
@@ -465,6 +571,91 @@ mod tests {
             // No renderer consumes the font atlas here.
             output.textures_delta.clear();
         }
+    }
+
+    fn key_press(key: egui::Key) -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            events: vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        }
+    }
+
+    fn run_frame(shell: &mut Shell, ctx: &egui::Context, input: egui::RawInput) {
+        let mut output = ctx.run_ui(input, |ui| {
+            shell.show_panels(ui);
+            let viewport = egui::CentralPanel::default().show(ui, |_| {}).response.rect;
+            shell.show_overlays(ui.ctx(), viewport);
+        });
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn shortcuts_start_commands_and_open_the_palette() {
+        let ctx = egui::Context::default();
+        let mut shell = Shell::default();
+        run_frame(&mut shell, &ctx, key_press(egui::Key::E));
+        assert_eq!(shell.active_command().unwrap().spec().id, "extrude");
+        assert_eq!(shell.recent, ["extrude"]);
+        run_frame(&mut shell, &ctx, key_press(egui::Key::Escape));
+        assert!(shell.active_command().is_none());
+        run_frame(&mut shell, &ctx, key_press(egui::Key::S));
+        assert!(shell.palette.open);
+        // While the palette is open, letters are search text, not shortcuts.
+        run_frame(&mut shell, &ctx, key_press(egui::Key::F));
+        assert!(shell.active_command().is_none());
+        assert_eq!(
+            shell.recent,
+            ["extrude"],
+            "opening the palette is not recent"
+        );
+    }
+
+    #[test]
+    fn preferences_round_trip_through_the_shell() {
+        let ctx = egui::Context::default();
+        let mut shell = Shell::default();
+        let prefs = Preferences {
+            theme: ThemeChoice::Dark,
+            ui_scale: 1.5,
+            default_units: LengthUnit::In,
+            panels: PanelPrefs {
+                comments: true,
+                ..Default::default()
+            },
+            recent_commands: vec!["hole".into()],
+        };
+        shell.apply_preferences(&ctx, &prefs);
+        // Zoom changes take effect on the next frame.
+        run_frame(&mut shell, &ctx, egui::RawInput::default());
+        assert_eq!(shell.theme, ThemeChoice::Dark);
+        assert!(shell.panels.comments);
+        assert_eq!(ctx.zoom_factor(), 1.5);
+        assert_eq!(shell.preferences(&ctx), prefs);
+    }
+
+    #[test]
+    fn actions_open_dialogs_and_palette() {
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx, ThemeChoice::Light);
+        let mut shell = Shell::default();
+        for id in ["parameters", "preferences", "shortcuts"] {
+            shell.run_id(&ctx, id);
+        }
+        assert!(shell.dialogs.parameters && shell.dialogs.preferences && shell.dialogs.shortcuts);
+        shell.run_action(&ctx, Action::CommandPalette);
+        assert!(shell.palette.open);
+        render_headless(&mut shell, &ctx, 3);
+        assert!(shell.palette.open, "palette stays open while focused");
     }
 
     #[test]

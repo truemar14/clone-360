@@ -246,6 +246,8 @@ pub const SQUARE_SPLIT_HORIZONTAL: &str = "\u{E870}";
 pub const SQUARES_FOUR: &str = "\u{E464}";
 /// Phosphor `stack` glyph.
 pub const STACK: &str = "\u{E466}";
+/// Phosphor `star` glyph.
+pub const STAR: &str = "\u{E46A}";
 /// Phosphor `sticker` glyph.
 pub const STICKER: &str = "\u{E5AC}";
 /// Phosphor `sun` glyph.

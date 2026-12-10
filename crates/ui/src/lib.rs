@@ -29,6 +29,7 @@ pub mod command;
 pub mod design;
 pub mod history;
 pub mod icons;
+pub mod prefs;
 pub mod selection;
 pub mod shell;
 pub mod theme;
@@ -50,6 +51,7 @@ pub struct Clone360App {
     document: Document,
     shell: Shell,
     viewport: ViewportPanel,
+    ctx: egui::Context,
 }
 
 impl Clone360App {
@@ -61,12 +63,16 @@ impl Clone360App {
             .wgpu_render_state
             .as_ref()
             .ok_or("Clone 360 requires the wgpu renderer")?;
-        let shell = Shell::default();
+        let mut shell = Shell::default();
         theme::apply(&cc.egui_ctx, shell.theme);
+        let prefs = prefs::Preferences::load();
+        shell.apply_preferences(&cc.egui_ctx, &prefs);
+        shell.mark_preferences_saved(prefs);
         Ok(Self {
             document: Document::new(),
             shell,
             viewport: ViewportPanel::new(render_state),
+            ctx: cc.egui_ctx.clone(),
         })
     }
 }
@@ -92,5 +98,15 @@ impl eframe::App for Clone360App {
             ui.ctx().request_repaint();
         }
         log::trace!("{} model features", self.document.timeline().len());
+    }
+
+    /// Called periodically and on exit when eframe persistence is on; writes
+    /// preferences only if they changed.
+    fn save(&mut self, _storage: &mut dyn eframe::Storage) {
+        self.shell.save_preferences(&self.ctx);
+    }
+
+    fn on_exit(&mut self) {
+        self.shell.save_preferences(&self.ctx);
     }
 }
