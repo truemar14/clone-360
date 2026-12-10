@@ -629,10 +629,7 @@ name = "c360-model"
 version = "0.1.0"
 dependencies = [
  "c360-core-math",
- "c360-geometry",
- "c360-kernel",
- "c360-sketch",
- "c360-topology",
+ "serde",
  "thiserror 2.0.21",
 ]
 

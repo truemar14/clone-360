@@ -96,7 +96,7 @@ impl eframe::App for Clone360App {
                 );
             });
         self.shell.show_overlays(ui.ctx(), viewport.response.rect);
-        log::trace!("{} model features", self.document.timeline.len());
+        log::trace!("{} model features", self.document.timeline().len());
     }
 }
 
