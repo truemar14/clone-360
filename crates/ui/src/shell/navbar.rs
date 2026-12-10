@@ -106,6 +106,8 @@ pub enum ViewRequest {
     LookAtSelection,
     /// Return to the home view.
     Home,
+    /// Look straight at a sketch's plane (entering sketch mode).
+    LookAtSketch(c360_model::FeatureId),
 }
 
 pub(super) fn show(shell: &mut Shell, ctx: &egui::Context, viewport: egui::Rect) {

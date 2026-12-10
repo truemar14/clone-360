@@ -175,6 +175,11 @@ pub struct SketchData {
 }
 
 impl SketchData {
+    /// The sketch origin: a fixed point at (0, 0) of the sketch plane that every sketch
+    /// has, so geometry can be constrained to it. It is not stored in `entities`;
+    /// constraints and dimensions may still refer to it.
+    pub const ORIGIN: SketchEntityId = SketchEntityId(0);
+
     /// An empty sketch on `plane`.
     pub fn new(plane: PlaneRef) -> Self {
         Self {
@@ -248,6 +253,176 @@ impl SketchData {
     /// Parameters driving this sketch's dimensions.
     pub fn parameters(&self) -> Vec<ParamId> {
         self.dimensions.iter().map(|d| d.param).collect()
+    }
+
+    /// Add a counter-clockwise arc about `center` from `start` to `end` (the end is moved
+    /// onto the circle through `start`); returns the arc id.
+    pub fn add_arc(&mut self, center: [f64; 2], start: [f64; 2], end: [f64; 2]) -> SketchEntityId {
+        let r = (start[0] - center[0]).hypot(start[1] - center[1]);
+        let (dx, dy) = (end[0] - center[0], end[1] - center[1]);
+        let d = dx.hypot(dy).max(f64::MIN_POSITIVE);
+        let end = [center[0] + dx / d * r, center[1] + dy / d * r];
+        let center = self.add_point(center[0], center[1]);
+        let start = self.add_point(start[0], start[1]);
+        let end = self.add_point(end[0], end[1]);
+        self.add_curve(SketchCurve::Arc { center, start, end })
+    }
+
+    /// Add a spline through new control points; returns the spline id.
+    pub fn add_spline(&mut self, control_points: &[[f64; 2]], degree: u32) -> SketchEntityId {
+        let control_points = control_points
+            .iter()
+            .map(|p| self.add_point(p[0], p[1]))
+            .collect();
+        self.add_curve(SketchCurve::Spline {
+            control_points,
+            degree,
+        })
+    }
+
+    /// Move a point entity. Returns false if `id` is not a stored point.
+    pub fn set_point(&mut self, id: SketchEntityId, position: [f64; 2]) -> bool {
+        match self.entities.get_mut(&id) {
+            Some(SketchEntity::Point { position: p }) => {
+                *p = position;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The curve stored under `id`, if it is one.
+    pub fn curve(&self, id: SketchEntityId) -> Option<&SketchCurve> {
+        match self.entities.get(&id) {
+            Some(SketchEntity::Curve { curve, .. }) => Some(curve),
+            _ => None,
+        }
+    }
+
+    /// Whether `id` is a construction curve.
+    pub fn is_construction(&self, id: SketchEntityId) -> bool {
+        matches!(
+            self.entities.get(&id),
+            Some(SketchEntity::Curve {
+                construction: true,
+                ..
+            })
+        )
+    }
+
+    /// Mark a curve as construction or normal geometry. Returns false for points.
+    pub fn set_construction(&mut self, id: SketchEntityId, value: bool) -> bool {
+        match self.entities.get_mut(&id) {
+            Some(SketchEntity::Curve { construction, .. }) => {
+                *construction = value;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Curves that use point `id`.
+    pub fn curves_using(&self, id: SketchEntityId) -> Vec<SketchEntityId> {
+        self.entities
+            .iter()
+            .filter_map(|(&c, e)| match e {
+                SketchEntity::Curve { curve, .. } if curve.points().contains(&id) => Some(c),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Delete entities the way Fusion does: a deleted point takes the curves built on it,
+    /// a deleted curve takes its points unless another curve shares them, and every
+    /// constraint and dimension on a deleted entity goes too. Returns the parameters of
+    /// the dimensions removed, which the caller should delete once the sketch is saved.
+    pub fn remove(&mut self, ids: &[SketchEntityId]) -> Vec<ParamId> {
+        // The origin is not stored and is never deleted.
+        let mut gone: std::collections::BTreeSet<SketchEntityId> = ids
+            .iter()
+            .copied()
+            .filter(|id| self.entities.contains_key(id))
+            .collect();
+        // Curves on a deleted point.
+        let on_deleted: Vec<_> = self
+            .entities
+            .iter()
+            .filter_map(|(&c, e)| match e {
+                SketchEntity::Curve { curve, .. }
+                    if curve.points().iter().any(|p| gone.contains(p)) =>
+                {
+                    Some(c)
+                }
+                _ => None,
+            })
+            .collect();
+        gone.extend(on_deleted);
+        // Points only deleted curves used.
+        let curves: Vec<SketchCurve> = gone
+            .iter()
+            .filter_map(|c| self.curve(*c).cloned())
+            .collect();
+        for curve in curves {
+            for p in curve.points() {
+                if p != Self::ORIGIN && self.curves_using(p).iter().all(|c| gone.contains(c)) {
+                    gone.insert(p);
+                }
+            }
+        }
+        for id in &gone {
+            self.entities.remove(id);
+        }
+        self.constraints
+            .retain(|c| c.entities().iter().all(|e| !gone.contains(e)));
+        let mut params = Vec::new();
+        self.dimensions.retain(|d| {
+            let keep = d.kind.entities().iter().all(|e| !gone.contains(e));
+            if !keep {
+                params.push(d.param);
+            }
+            keep
+        });
+        params
+    }
+}
+
+impl SketchConstraint {
+    /// The entities the constraint refers to.
+    pub fn entities(&self) -> Vec<SketchEntityId> {
+        use SketchConstraint as C;
+        match *self {
+            C::Horizontal(a) | C::Vertical(a) | C::Fix(a) => vec![a],
+            C::Coincident(a, b)
+            | C::HorizontalPoints(a, b)
+            | C::VerticalPoints(a, b)
+            | C::Collinear(a, b)
+            | C::Curvature(a, b)
+            | C::Parallel(a, b)
+            | C::Perpendicular(a, b)
+            | C::Tangent(a, b)
+            | C::Equal(a, b)
+            | C::Concentric(a, b) => vec![a, b],
+            C::Midpoint { point, line } => vec![point, line],
+            C::Symmetric { a, b, line } => vec![a, b, line],
+        }
+    }
+}
+
+impl DimensionKind {
+    /// The entities the dimension measures.
+    pub fn entities(&self) -> Vec<SketchEntityId> {
+        use DimensionKind as D;
+        match *self {
+            D::Length(a) | D::Radius(a) | D::Diameter(a) => vec![a],
+            D::Distance(a, b) | D::Horizontal(a, b) | D::Vertical(a, b) | D::Angle(a, b) => {
+                vec![a, b]
+            }
+        }
+    }
+
+    /// Whether the dimension is an angle (its parameter is in degrees).
+    pub fn is_angle(&self) -> bool {
+        matches!(self, DimensionKind::Angle(..))
     }
 }
 
@@ -561,6 +736,27 @@ pub fn find_profiles(sketch: &SketchData, solved: &SolvedSketch) -> Vec<Profile>
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn removing_a_line_from_the_origin_keeps_origin_constraints() {
+        let mut d = SketchData::new(PlaneRef::Origin {
+            component: crate::ids::ComponentId(0),
+            plane: crate::naming::OriginPlane::XY,
+        });
+        let p = d.add_point(3.0, 4.0);
+        d.constraints
+            .push(SketchConstraint::Coincident(p, SketchData::ORIGIN));
+        let end = d.add_point(10.0, 0.0);
+        let line = d.add_curve(SketchCurve::Line {
+            start: SketchData::ORIGIN,
+            end,
+        });
+        d.remove(&[line]);
+        assert!(d.curve(line).is_none());
+        assert!(d.point(end).is_none(), "its own end point goes");
+        assert_eq!(d.constraints.len(), 1, "the origin constraint stays");
+    }
+
     use super::*;
     use crate::ids::ComponentId;
     use crate::naming::OriginPlane;

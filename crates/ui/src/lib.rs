@@ -37,6 +37,7 @@ pub mod prefs;
 pub mod scene_sync;
 pub mod selection;
 pub mod shell;
+pub mod sketch;
 pub mod theme;
 pub mod units;
 
@@ -94,6 +95,58 @@ impl Clone360App {
     /// The document being edited.
     pub fn document(&self) -> &Document {
         &self.shell.document
+    }
+
+    /// Turn the camera to look straight at a sketch, framing its geometry (or the model,
+    /// or a default area around the sketch origin when there is neither).
+    fn look_at_sketch(&mut self, id: c360_model::FeatureId, size: egui::Vec2) {
+        use c360_render::glam::{DVec2, DVec3};
+        let Some(geometry) = self.shell.regen.sketches.get(&id) else {
+            return;
+        };
+        let to = |p: c360_core_math::Point3| DVec3::new(p.x, p.y, p.z);
+        // Every curve's extent, not just its points (a circle's points are its centre).
+        let mut points: Vec<DVec3> = geometry
+            .sketch
+            .entities()
+            .flat_map(|(e, _)| {
+                let mut pts = c360_model::regen::curve_polyline(&geometry.sketch, e);
+                pts.extend(geometry.sketch.point(e));
+                pts
+            })
+            .map(|p| to(geometry.to_world(p)))
+            .collect();
+        let degenerate = {
+            let min = points
+                .iter()
+                .fold(DVec3::splat(f64::INFINITY), |a, p| a.min(*p));
+            let max = points
+                .iter()
+                .fold(DVec3::splat(f64::NEG_INFINITY), |a, p| a.max(*p));
+            !(max - min).max_element().is_finite() || (max - min).max_element() < 1e-3
+        };
+        if degenerate {
+            let scene = self.viewport.scene().bounds();
+            points = match scene {
+                Some(b) => vec![b.min, b.max],
+                None => [(-50.0, -50.0), (50.0, 50.0)]
+                    .into_iter()
+                    .map(|(x, y)| to(geometry.to_world(c360_core_math::Point2::new(x, y))))
+                    .collect(),
+            };
+        }
+        let min = points
+            .iter()
+            .fold(DVec3::splat(f64::INFINITY), |a, p| a.min(*p));
+        let max = points
+            .iter()
+            .fold(DVec3::splat(f64::NEG_INFINITY), |a, p| a.max(*p));
+        let normal = geometry.frame.z;
+        self.viewport.look_at(
+            DVec3::new(normal.x, normal.y, normal.z),
+            c360_render::Aabb { min, max },
+            DVec2::new(f64::from(size.x.max(1.0)), f64::from(size.y.max(1.0))),
+        );
     }
 
     /// Turn a viewport click into a selection change.
@@ -214,11 +267,28 @@ impl eframe::App for Clone360App {
         {
             ui.ctx().request_repaint();
         }
+        let shell = &mut self.shell;
+        let panel = &mut self.viewport;
         let viewport = egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
-            .show(ui, |ui| self.viewport.show(ui));
+            .show(ui, |ui| {
+                let response = panel.show(ui);
+                // Sketch mode draws over the viewport and takes its clicks.
+                if shell.sketch_owns_viewport() {
+                    let view = sketch::View {
+                        camera: panel.camera(),
+                        rect: response.response.rect,
+                        pixels_per_point: ui.ctx().pixels_per_point(),
+                        primary_navigates: panel.primary_navigates(),
+                    };
+                    shell.sketch_frame(ui, &response.response, response.click.is_some(), &view);
+                }
+                response
+            });
         let response = viewport.inner;
-        if let Some((hit, toggle)) = response.click {
+        if let Some((hit, toggle)) = response.click
+            && !self.shell.sketch_owns_viewport()
+        {
             self.handle_click(hit, toggle);
         }
         self.scene.sync_selection(
@@ -232,7 +302,10 @@ impl eframe::App for Clone360App {
         let mut changed = self.viewport.apply_view_settings(&self.shell.view);
         if let Some(request) = self.shell.take_view_request() {
             let size = viewport.response.rect.size() * ui.ctx().pixels_per_point();
-            self.viewport.handle_view_request(request, size);
+            match request {
+                shell::ViewRequest::LookAtSketch(id) => self.look_at_sketch(id, size),
+                other => self.viewport.handle_view_request(other, size),
+            }
             changed = true;
         }
         if changed {

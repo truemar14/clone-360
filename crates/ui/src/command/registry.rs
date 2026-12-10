@@ -1729,12 +1729,13 @@ const COMMANDS: &[Builder] = &[
     .promoted(),
     spec(
         "spline",
-        "Fit Point Spline",
+        "Control Point Spline",
         i::BEZIER_CURVE,
         SKETCH,
         "CREATE",
-        sketch(&[choice("Type", &["Fit Point", "Control Point"], 0)]),
-    ),
+        sketch(&[]),
+    )
+    .tip("Draws a spline through control points; Enter or double-click finishes it."),
     spec(
         "slot",
         "Center to Center Slot",
@@ -1854,6 +1855,49 @@ const COMMANDS: &[Builder] = &[
         sketch(&[sel("Entities", SKETCH_GEOM, 2, Some(2))]),
     )
     .promoted(),
+    spec(
+        "constraint_horizontal_vertical",
+        "Horizontal/Vertical",
+        i::ARROWS_OUT_CARDINAL,
+        SKETCH,
+        "CONSTRAINTS",
+        sketch(&[sel("Entities", SKETCH_GEOM, 1, Some(2))]),
+    )
+    .promoted()
+    .tip("Makes a line, or two points, horizontal or vertical."),
+    spec(
+        "constraint_collinear",
+        "Collinear",
+        i::LINE_SEGMENTS,
+        SKETCH,
+        "CONSTRAINTS",
+        sketch(&[sel("Lines", &[K::SketchEntity], 2, Some(2))]),
+    ),
+    spec(
+        "constraint_concentric",
+        "Concentric",
+        i::TARGET,
+        SKETCH,
+        "CONSTRAINTS",
+        sketch(&[sel("Curves", &[K::SketchEntity], 2, Some(2))]),
+    ),
+    spec(
+        "constraint_midpoint",
+        "Midpoint",
+        i::TRIANGLE,
+        SKETCH,
+        "CONSTRAINTS",
+        sketch(&[sel("Entities", SKETCH_GEOM, 2, Some(2))]),
+    ),
+    spec(
+        "constraint_symmetric",
+        "Symmetry",
+        i::FLIP_HORIZONTAL,
+        SKETCH,
+        "CONSTRAINTS",
+        sketch(&[sel("Entities", SKETCH_GEOM, 3, Some(3))]),
+    )
+    .tip("Makes two entities symmetric about a line: pick both, then the line."),
     spec(
         "constraint_parallel",
         "Parallel",

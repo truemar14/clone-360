@@ -38,6 +38,8 @@ use crate::design::{DesignView, NodeStates};
 use crate::file::FileRequest;
 use crate::prefs::{PanelPrefs, Preferences};
 use crate::selection::Selection;
+use crate::sketch::plane::PlanePick;
+use crate::sketch::{MarkerRestore, SketchContext, SketchSession, Tool, View};
 use crate::theme::{self, ThemeChoice};
 use crate::units::LengthUnit;
 
@@ -151,6 +153,12 @@ pub struct Shell {
     typing: bool,
     palette: palette::PaletteState,
     dialogs: dialogs::DialogState,
+    /// The sketch being edited, if any.
+    pub sketch: Option<SketchSession>,
+    /// Create Sketch waiting for a plane.
+    plane_pick: Option<PlanePick>,
+    /// A sketch tool to start once the plane is picked.
+    pending_tool: Option<Tool>,
     about: about::AboutState,
 }
 
@@ -198,6 +206,9 @@ impl Shell {
             typing: false,
             palette: palette::PaletteState::default(),
             dialogs: dialogs::DialogState::default(),
+            sketch: None,
+            plane_pick: None,
+            pending_tool: None,
             about: about::AboutState::default(),
         }
     }
@@ -207,6 +218,9 @@ impl Shell {
     pub fn replace_document(&mut self, document: Document, name: &str) {
         self.cancel_active();
         self.selection.clear();
+        self.sketch = None;
+        self.plane_pick = None;
+        self.pending_tool = None;
         self.document = document;
         self.document_name = name.to_owned();
         self.node_states = NodeStates::default();
@@ -234,20 +248,34 @@ impl Shell {
             return false;
         }
         self.regen = c360_model::regenerate(&self.document, &self.kernel);
+        if let Some(s) = &mut self.sketch {
+            s.document_changed(self.document.revision());
+        }
         self.refresh_view();
         true
     }
 
     /// Rebuild the panels' view (after browser state changes) without regenerating.
     pub fn refresh_view(&mut self) {
-        let active = self.design.active_sketch;
         self.design = DesignView::project(
             &self.document,
             &self.regen,
             &self.document_name,
             &self.node_states,
         );
-        self.design.active_sketch = active.filter(|n| self.design.root.find(*n).is_some());
+        // Leave sketch mode if the sketch went away (undo, delete, another file).
+        if let Some(s) = &self.sketch
+            && !matches!(
+                self.document.feature(s.feature).map(|n| &n.feature.kind),
+                Some(c360_model::FeatureKind::Sketch(_))
+            )
+        {
+            self.sketch = None;
+        }
+        self.design.active_sketch = self
+            .sketch
+            .as_ref()
+            .map(|s| crate::design::feature_node(s.feature));
         // Forget picks of things that no longer exist (deleted, rolled back, cut away).
         let stale: Vec<_> = self
             .selection
@@ -379,10 +407,217 @@ impl Shell {
             self.recent.insert(0, spec.id.to_owned());
             self.recent.truncate(Preferences::RECENT_LIMIT);
         }
+        if spec.id == "create_sketch" {
+            self.create_sketch(ctx, None);
+            return;
+        }
+        if let Some(tool) = Tool::for_command(spec.id) {
+            self.cancel_active();
+            match &mut self.sketch {
+                // The status bar shows the tool's prompt.
+                Some(s) => s.set_tool(tool),
+                // Fusion asks for a plane first, then starts the tool.
+                None => self.create_sketch(ctx, Some(tool)),
+            }
+            return;
+        }
         match command::instantiate(spec) {
             Ok(cmd) => self.start(ctx, cmd),
             Err(action) => self.run_action(ctx, action),
         }
+    }
+
+    /// Create Sketch: on a plane picked in the browser, or ask for one in the viewport.
+    fn create_sketch(&mut self, ctx: &egui::Context, tool: Option<Tool>) {
+        self.cancel_active();
+        self.finish_sketch();
+        self.pending_tool = tool;
+        if let Some(plane) = self.selected_plane() {
+            self.selection.clear();
+            self.start_sketch(ctx, plane);
+            return;
+        }
+        let extent = self
+            .regen
+            .bodies
+            .iter()
+            .map(|b| {
+                let bb = b.solid.bounding_box();
+                [bb.min.x, bb.min.y, bb.min.z, bb.max.x, bb.max.y, bb.max.z]
+                    .into_iter()
+                    .fold(0.0_f64, |m, v| m.max(v.abs()))
+            })
+            .fold(40.0_f64, f64::max);
+        self.plane_pick = Some(PlanePick::new(extent * 1.1));
+        // A leftover message would hide the "select a plane" prompt.
+        self.message = None;
+    }
+
+    /// An origin plane picked in the browser, if any.
+    fn selected_plane(&self) -> Option<c360_model::PlaneRef> {
+        self.selection
+            .selected()
+            .iter()
+            .find_map(|e| match crate::design::origin_item(e.id)? {
+                crate::design::OriginItem::Plane(plane) => Some(c360_model::PlaneRef::Origin {
+                    component: self.document.root_component(),
+                    plane,
+                }),
+                _ => None,
+            })
+    }
+
+    /// Add a sketch on `plane` and open it.
+    fn start_sketch(&mut self, ctx: &egui::Context, plane: c360_model::PlaneRef) {
+        self.plane_pick = None;
+        let component = self.document.root_component();
+        let result = self.document.add_feature(c360_model::Feature {
+            name: String::new(),
+            component,
+            kind: c360_model::FeatureKind::Sketch(c360_model::sketch::SketchData::new(plane)),
+        });
+        self.sync();
+        match result {
+            Ok(id) => self.open_sketch(id, None),
+            Err(e) => self.notify(ctx, e.to_string()),
+        }
+    }
+
+    /// Enter sketch mode on sketch `id` and look straight at it.
+    fn open_sketch(&mut self, id: c360_model::FeatureId, restore: Option<MarkerRestore>) {
+        let mut session = SketchSession::new(id);
+        session.restore_marker = restore;
+        session.document_changed(self.document.revision());
+        if let Some(tool) = self.pending_tool.take() {
+            session.set_tool(tool);
+        }
+        self.sketch = Some(session);
+        self.refresh_view();
+        self.request_view(ViewRequest::LookAtSketch(id));
+        // A leftover message would hide the tool's prompt.
+        self.message = None;
+    }
+
+    /// Leave sketch mode, rolling the timeline forward again if it was rolled back to
+    /// edit the sketch.
+    fn finish_sketch(&mut self) {
+        let Some(session) = self.sketch.take() else {
+            return;
+        };
+        let marker = match session.restore_marker {
+            Some(MarkerRestore::Start) => Some(0),
+            Some(MarkerRestore::After(f)) => self
+                .document
+                .timeline()
+                .iter()
+                .position(|x| *x == f)
+                .map(|i| i + 1),
+            None => None,
+        };
+        if let Some(marker) = marker {
+            let _ = self.document.set_marker(marker);
+        }
+        self.sync();
+        self.refresh_view();
+    }
+
+    /// Status bar prompt from sketch mode, if it has one.
+    pub fn sketch_hint(&self) -> Option<String> {
+        if self.plane_pick.is_some() {
+            return Some("Create Sketch: select a plane (Esc cancels)".into());
+        }
+        self.sketch.as_ref().map(SketchSession::hint)
+    }
+
+    /// How constrained the open sketch is, e.g. "4 DOF" or "Fully constrained".
+    pub fn sketch_freedom(&self) -> Option<String> {
+        let session = self.sketch.as_ref()?;
+        let report = &self.regen.sketches.get(&session.feature)?.report;
+        Some(match (report.status, report.dof) {
+            (c360_sketch::SolveStatus::Solved, Some(0)) => "Fully constrained".into(),
+            (c360_sketch::SolveStatus::Solved, Some(n)) => format!("{n} DOF"),
+            (c360_sketch::SolveStatus::Solved, None) => return None,
+            _ => "Not solved".into(),
+        })
+    }
+
+    /// The command id of the active sketch tool, for highlighting its button.
+    pub fn sketch_tool_command(&self) -> Option<&'static str> {
+        self.sketch.as_ref().and_then(|s| s.tool.command_id())
+    }
+
+    /// Whether viewport clicks belong to sketch mode (drawing or picking a plane).
+    pub fn sketch_owns_viewport(&self) -> bool {
+        self.sketch.is_some() || self.plane_pick.is_some()
+    }
+
+    /// One frame of sketch mode in the viewport: pick a plane, or run the active tool
+    /// and draw the sketch.
+    pub fn sketch_frame(
+        &mut self,
+        ui: &mut egui::Ui,
+        response: &egui::Response,
+        clicked: bool,
+        view: &View<'_>,
+    ) {
+        let ctx = ui.ctx().clone();
+        if let Some(pick) = &mut self.plane_pick {
+            if let Some(plane) = pick.frame(ui, response, clicked, view) {
+                let plane = c360_model::PlaneRef::Origin {
+                    component: self.document.root_component(),
+                    plane,
+                };
+                self.start_sketch(&ctx, plane);
+            } else if let Some(plane) = self.selected_plane() {
+                self.selection.clear();
+                self.start_sketch(&ctx, plane);
+            }
+            return;
+        }
+        let Some(mut session) = self.sketch.take() else {
+            return;
+        };
+        let mut message = None;
+        session.frame(
+            ui,
+            response,
+            clicked,
+            view,
+            &mut SketchContext {
+                document: &mut self.document,
+                regen: &self.regen,
+                message: &mut message,
+            },
+        );
+        self.sketch = Some(session);
+        self.sync();
+        if let Some(m) = message {
+            self.notify(&ctx, m);
+        }
+    }
+
+    /// Run `f` on the open sketch with access to the document, then regenerate.
+    fn with_sketch<T>(
+        &mut self,
+        ctx: &egui::Context,
+        f: impl FnOnce(&mut SketchSession, &mut SketchContext<'_>) -> T,
+    ) -> Option<T> {
+        let mut session = self.sketch.take()?;
+        let mut message = None;
+        let out = f(
+            &mut session,
+            &mut SketchContext {
+                document: &mut self.document,
+                regen: &self.regen,
+                message: &mut message,
+            },
+        );
+        self.sketch = Some(session);
+        self.sync();
+        if let Some(m) = message {
+            self.notify(ctx, m);
+        }
+        Some(out)
     }
 
     /// Run a command by id. Unknown ids are logged and ignored.
@@ -396,6 +631,13 @@ impl Shell {
     /// Start an interactive command, cancelling any running one.
     pub fn start(&mut self, ctx: &egui::Context, mut cmd: Box<dyn Command>) {
         self.cancel_active();
+        // A modeling command ends sketch mode, as in Fusion. Sketch-only commands (not
+        // built yet: they report "not available") leave it open.
+        if !matches!(cmd.spec().behavior, command::Behavior::Sketch { .. }) {
+            self.finish_sketch();
+        }
+        self.plane_pick = None;
+        self.pending_tool = None;
         let mut message = None;
         cmd.begin(&mut CommandContext {
             design: &self.design,
@@ -482,11 +724,21 @@ impl Shell {
             }
             Action::FinishSketch => {
                 self.cancel_active();
-                self.design.active_sketch = None;
-                self.refresh_view();
-                self.notify(ctx, "Sketch finished");
+                self.plane_pick = None;
+                self.pending_tool = None;
+                if self.sketch.is_some() {
+                    self.finish_sketch();
+                    self.notify(ctx, "Sketch finished");
+                }
             }
-            Action::Delete => self.delete_selection(ctx),
+            Action::Delete => {
+                if self.active.is_none()
+                    && self.with_sketch(ctx, |s, cx| s.delete_selected(cx)) == Some(true)
+                {
+                    return;
+                }
+                self.delete_selection(ctx);
+            }
             Action::SelectionFilters => self.filter_menu_open = true,
             Action::FitView => self.request_view(ViewRequest::FitAll),
             Action::ComputeAll => {
@@ -505,12 +757,11 @@ impl Shell {
             Action::Save => self.request_file(FileRequest::Save),
             Action::SaveAs => self.request_file(FileRequest::SaveAs),
             Action::ToggleConstruction => {
-                let text = if self.design.active_sketch.is_some() {
-                    "Toggled construction on selected sketch geometry"
-                } else {
-                    "Normal/Construction needs an active sketch"
-                };
-                self.notify(ctx, text);
+                match self.with_sketch(ctx, |s, cx| s.toggle_construction(cx)) {
+                    Some(true) => {}
+                    Some(false) => self.notify(ctx, "Select sketch curves to toggle construction"),
+                    None => self.notify(ctx, "Normal/Construction needs an active sketch"),
+                }
             }
             Action::CommandPalette => self.palette.open(),
             Action::Parameters => self.dialogs.parameters = true,
@@ -525,6 +776,32 @@ impl Shell {
 
     /// Open a timeline feature for editing.
     pub fn edit_feature(&mut self, ctx: &egui::Context, id: c360_model::FeatureId) {
+        if matches!(
+            self.document.feature(id).map(|n| &n.feature.kind),
+            Some(c360_model::FeatureKind::Sketch(_))
+        ) {
+            self.cancel_active();
+            self.finish_sketch();
+            self.plane_pick = None;
+            // Roll back to just after the sketch so later features do not hide it, and
+            // roll forward again on Finish Sketch.
+            let index = self.document.timeline().iter().position(|f| *f == id);
+            let marker = self.document.marker();
+            let restore = match index {
+                Some(i) if marker != i + 1 => {
+                    let restore = match marker {
+                        0 => MarkerRestore::Start,
+                        m => MarkerRestore::After(self.document.timeline()[m - 1]),
+                    };
+                    let _ = self.document.set_marker(i + 1);
+                    self.sync();
+                    Some(restore)
+                }
+                _ => None,
+            };
+            self.open_sketch(id, restore);
+            return;
+        }
         let name = self
             .document
             .feature(id)
@@ -626,7 +903,37 @@ impl Shell {
         self.typing = ctx.text_edit_focused();
     }
 
+    /// Esc steps out of the sketch tool (then the selection); Enter ends a spline or line
+    /// chain. Keys typed into a field are the field's.
+    fn handle_sketch_keys(&mut self, ctx: &egui::Context) {
+        let typing = self.typing
+            || ctx.text_edit_focused()
+            || self.sketch.as_ref().is_some_and(SketchSession::is_typing);
+        if typing {
+            return;
+        }
+        if self.plane_pick.is_some() {
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+                self.plane_pick = None;
+                self.pending_tool = None;
+            }
+            return;
+        }
+        let Some(session) = &mut self.sketch else {
+            return;
+        };
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && session.escape() {
+            ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)) {
+            self.with_sketch(ctx, |s, cx| s.enter(cx));
+        }
+    }
+
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        // Shortcuts are letters; while a dimension value is typed they are text.
+        if self.sketch.as_ref().is_some_and(SketchSession::is_typing) {
+            return;
+        }
         if self.palette.open {
             return;
         }
@@ -636,6 +943,9 @@ impl Shell {
     }
 
     fn handle_dialog_keys(&mut self, ctx: &egui::Context) {
+        if self.active.is_none() && !self.palette.open {
+            self.handle_sketch_keys(ctx);
+        }
         if self.active.is_none() || self.palette.open {
             return;
         }
@@ -725,6 +1035,100 @@ pub(crate) mod tests {
         assert!(shell.design.timeline.is_empty());
         shell.run_action(&ctx, Action::Undo);
         assert!(shell.design.root.find(node).is_some());
+    }
+
+    #[test]
+    fn create_sketch_on_a_selected_plane_opens_sketch_mode() {
+        use crate::design::{OriginItem, origin_node};
+        use c360_model::naming::OriginPlane;
+        let ctx = egui::Context::default();
+        let mut shell = Shell::default();
+        shell.selection.pick(
+            EntityRef::new(
+                EntityKind::Construction,
+                origin_node(OriginItem::Plane(OriginPlane::XZ)),
+            ),
+            PickMode::Replace,
+        );
+        shell.run_id(&ctx, "line");
+        let session = shell.sketch.clone().expect("sketch mode is open");
+        assert_eq!(
+            session.tool,
+            Tool::Line,
+            "the tool that asked for a plane starts"
+        );
+        assert_eq!(shell.visible_tab(), RibbonTab::Sketch);
+        assert_eq!(shell.design.timeline.len(), 1);
+        assert_eq!(shell.sketch_freedom().as_deref(), Some("Fully constrained"));
+        assert_eq!(
+            shell.take_view_request(),
+            Some(ViewRequest::LookAtSketch(session.feature))
+        );
+
+        shell.run_id(&ctx, "finish_sketch");
+        assert!(shell.sketch.is_none());
+        assert_eq!(shell.visible_tab(), RibbonTab::Solid);
+
+        // Editing it again from the timeline reopens sketch mode; undo removes it.
+        let id = shell.document.timeline()[0];
+        shell.edit_feature(&ctx, id);
+        assert!(shell.sketch.is_some());
+        shell.run_action(&ctx, Action::Undo);
+        assert!(
+            shell.sketch.is_none(),
+            "the sketch is gone, so is sketch mode"
+        );
+        assert!(shell.design.timeline.is_empty());
+    }
+
+    #[test]
+    fn editing_an_earlier_sketch_rolls_back_and_forward() {
+        let ctx = egui::Context::default();
+        let mut doc = sketch_document();
+        let mut second = c360_model::sketch::SketchData::new(c360_model::PlaneRef::Origin {
+            component: doc.root_component(),
+            plane: c360_model::naming::OriginPlane::XY,
+        });
+        second.add_circle([0.0, 0.0], 5.0);
+        doc.add_feature(c360_model::Feature {
+            name: String::new(),
+            component: doc.root_component(),
+            kind: c360_model::FeatureKind::Sketch(second),
+        })
+        .unwrap();
+        let mut shell = Shell::new(doc, "Test");
+        let first = shell.document.timeline()[0];
+        shell.edit_feature(&ctx, first);
+        assert_eq!(
+            shell.document.marker(),
+            1,
+            "rolled back to just after the sketch"
+        );
+        shell.run_id(&ctx, "finish_sketch");
+        assert_eq!(shell.document.marker(), 2, "rolled forward again");
+    }
+
+    #[test]
+    fn a_modeling_command_ends_sketch_mode() {
+        let ctx = egui::Context::default();
+        let mut shell = Shell::new(sketch_document(), "Test");
+        let id = shell.document.timeline()[0];
+        shell.edit_feature(&ctx, id);
+        assert!(shell.sketch.is_some());
+        shell.run_id(&ctx, "fillet");
+        assert!(shell.sketch.is_none());
+    }
+
+    #[test]
+    fn create_sketch_without_a_plane_waits_for_one() {
+        let ctx = egui::Context::default();
+        let mut shell = Shell::default();
+        shell.run_id(&ctx, "create_sketch");
+        assert!(shell.sketch_owns_viewport());
+        assert!(shell.sketch.is_none());
+        assert!(shell.sketch_hint().unwrap().contains("select a plane"));
+        run_frame(&mut shell, &ctx, key_press(egui::Key::Escape));
+        assert!(!shell.sketch_owns_viewport(), "Esc cancels");
     }
 
     #[test]

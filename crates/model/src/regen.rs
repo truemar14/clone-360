@@ -159,6 +159,31 @@ impl SketchGeometry {
         }
     }
 
+    /// Copy the solved point positions and circle radii into `data`, so the stored
+    /// sketch matches what is shown and the next solve starts from it.
+    pub fn write_back(&self, data: &mut SketchData) {
+        for (&id, &e) in &self.entities {
+            match data.entities.get_mut(&id) {
+                Some(SketchEntity::Point { position }) => {
+                    if let Some(p) = self.sketch.point(e) {
+                        *position = [p.x, p.y];
+                    }
+                }
+                Some(SketchEntity::Curve {
+                    curve: SketchCurve::Circle { radius, .. },
+                    ..
+                }) => {
+                    if let Some(EntityKind::Circle { radius: r, .. }) =
+                        self.sketch.entity(e).map(|x| &x.kind)
+                    {
+                        *radius = *r;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     /// A polyline through a curve entity, in sketch coordinates (empty for points).
     pub fn curve_polyline(&self, id: SketchEntityId) -> Vec<Point2> {
         let Some(&e) = self.entities.get(&id) else {
@@ -263,6 +288,10 @@ pub fn build_sketch(
     let mut sketch = Sketch::new(plane);
     let mut ids = BTreeMap::new();
     let mut problems = Vec::new();
+    // The fixed sketch origin.
+    let origin = sketch.add_point(Point2::origin());
+    let _ = sketch.set_fixed(origin, true);
+    ids.insert(SketchData::ORIGIN, origin);
     // Points first: curves reference them.
     for (&id, entity) in &data.entities {
         if let SketchEntity::Point { position } = entity {

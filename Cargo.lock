@@ -702,6 +702,7 @@ dependencies = [
  "log",
  "rfd",
  "serde",
+ "spade",
  "thiserror 2.0.21",
  "toml",
 ]
