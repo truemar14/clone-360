@@ -616,7 +616,9 @@ name = "c360-io"
 version = "0.1.0"
 dependencies = [
  "c360-core-math",
+ "c360-geometry",
  "c360-model",
+ "c360-sketch",
  "postcard",
  "quick-xml",
  "serde",
