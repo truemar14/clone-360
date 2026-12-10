@@ -27,6 +27,8 @@ c360-cam = { path = "crates/cam" }
 # External crates. Add new ones here and reference them with `workspace = true`.
 nalgebra = "0.35"
 robust = "1"
+# Constrained Delaunay triangulation for tessellation (MIT OR Apache-2.0).
+spade = "2.15"
 # f32 GPU-side math, used only inside crates/render (see docs/adr/0002).
 glam = { version = "0.34", features = ["bytemuck"] }
 thiserror = "2"
