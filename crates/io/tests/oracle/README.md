@@ -1,0 +1,1 @@
+Optional, not run by CI: Python scripts that check our DXF output with ezdxf's auditor (`dxf_check.py`) and regenerate the ezdxf-made samples in `../data` (`make_dxf_samples.py`); they need `pip install ezdxf`.
