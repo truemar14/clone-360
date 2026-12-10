@@ -24,9 +24,11 @@
 //! - [`selection`]: selection filter, hover and selection sets shared with the viewport.
 //! - [`theme`] and [`icons`]: Fusion's light and dark themes and the Phosphor icon font.
 //! - [`design`]: the shell's view of a design, with stub data until `model` lands.
+//! - [`file`]: New, Open, Save, Save As and the unsaved-changes prompt (`.c360` files).
 
 pub mod command;
 pub mod design;
+pub mod file;
 pub mod history;
 pub mod icons;
 pub mod prefs;
@@ -36,6 +38,8 @@ pub mod theme;
 pub mod units;
 
 mod viewport;
+
+use std::path::PathBuf;
 
 use c360_model::Document;
 pub use viewport::{ViewportPanel, ViewportResponse};
@@ -49,6 +53,9 @@ pub const APP_NAME: &str = "Clone 360";
 #[derive(Debug)]
 pub struct Clone360App {
     document: Document,
+    file: file::FileState,
+    /// The window title last sent, so it is only sent on change.
+    title: String,
     shell: Shell,
     viewport: ViewportPanel,
     ctx: egui::Context,
@@ -68,8 +75,11 @@ impl Clone360App {
         let prefs = prefs::Preferences::load();
         shell.apply_preferences(&cc.egui_ctx, &prefs);
         shell.mark_preferences_saved(prefs);
+        let document = Document::new();
         Ok(Self {
-            document: Document::new(),
+            file: file::FileState::new(&document),
+            title: String::new(),
+            document,
             shell,
             viewport: ViewportPanel::new(render_state),
             ctx: cc.egui_ctx.clone(),
@@ -77,8 +87,68 @@ impl Clone360App {
     }
 }
 
+impl Clone360App {
+    /// Open `path` once the window is up (from the command line or a file manager).
+    pub fn open_on_start(&mut self, path: PathBuf) {
+        // Absolute, so the dialogs start in its folder and messages show where it is.
+        let path = std::path::absolute(&path).unwrap_or(path);
+        self.shell.request_file(file::FileRequest::OpenPath(path));
+    }
+
+    /// Show `document` instead of the current one: drops the open command, selection
+    /// and history.
+    pub fn replace_document(&mut self, document: Document) {
+        self.document = document;
+        self.shell.document_replaced(&self.file.display_name());
+    }
+
+    /// File requests, the unsaved-changes prompt, close requests and the window title.
+    fn update_file(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        let mut effects = Vec::new();
+        // One full comparison per frame, unless a file effect replaced or saved the design.
+        let mut unsaved = self.file.is_dirty(&self.document);
+        if ctx.input(|i| i.viewport().close_requested()) && !self.file.close_allowed(unsaved) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.shell.request_file(file::FileRequest::Close);
+        }
+        if let Some(request) = self.shell.take_file_request() {
+            let mut dialogs = file::NativeDialogs { frame };
+            effects.extend(self.file.handle(request, &self.document, &mut dialogs));
+        }
+        if let Some(answer) = self.file.show(ctx) {
+            let mut dialogs = file::NativeDialogs { frame };
+            effects.extend(self.file.answer(answer, &self.document, &mut dialogs));
+        }
+        if !effects.is_empty() {
+            ctx.request_repaint();
+        }
+        let refresh = !effects.is_empty();
+        for effect in effects {
+            match effect {
+                file::Effect::Replace(document) => self.replace_document(*document),
+                file::Effect::Close => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                file::Effect::Message(text) => self.shell.notify(ctx, text),
+            }
+        }
+        // The tab shows the file's name; Save As renames it.
+        let name = self.file.display_name();
+        if self.shell.design.name != name {
+            self.shell.design.name = name;
+        }
+        if refresh {
+            unsaved = self.file.is_dirty(&self.document);
+        }
+        self.shell.unsaved = unsaved;
+        let title = self.file.window_title(self.shell.unsaved);
+        if title != self.title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.title = title;
+        }
+    }
+}
+
 impl eframe::App for Clone360App {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.shell.show_panels(ui);
         let viewport = egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
@@ -97,6 +167,9 @@ impl eframe::App for Clone360App {
         if changed {
             ui.ctx().request_repaint();
         }
+        // After the shell, so a File menu click or shortcut is handled in the same frame
+        // and the prompt draws on top.
+        self.update_file(&ui.ctx().clone(), frame);
         log::trace!("{} model features", self.document.timeline().len());
     }
 

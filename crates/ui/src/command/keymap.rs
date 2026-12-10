@@ -63,6 +63,9 @@ impl Keymap {
             (cmd(Key::Y), "redo"),
             (cmd_shift(Key::Z), "redo"),
             (cmd(Key::S), "save"),
+            (cmd_shift(Key::S), "save_as"),
+            (cmd(Key::O), "open"),
+            (cmd(Key::N), "new_design"),
         ];
         Self { bindings }
     }

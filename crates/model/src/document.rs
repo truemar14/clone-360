@@ -114,11 +114,40 @@ pub struct DocumentData {
     /// Number of features before the timeline marker; features at or after it are rolled
     /// back (not computed).
     pub marker: usize,
-    /// User-assigned body names.
-    #[serde(default)]
+    /// User-assigned body names. Saved as a list of `{body, name}` pairs because JSON
+    /// object keys must be strings and [`BodyId`] is a struct.
+    #[serde(default, with = "body_name_pairs")]
     pub body_names: BTreeMap<BodyId, String>,
     /// Id allocator, saved so ids stay unique after reload.
     pub ids: IdAllocator,
+}
+
+mod body_name_pairs {
+    use std::collections::BTreeMap;
+
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    use crate::ids::BodyId;
+
+    #[derive(Serialize, Deserialize)]
+    struct Pair<N> {
+        body: BodyId,
+        name: N,
+    }
+
+    pub(super) fn serialize<S: Serializer>(
+        names: &BTreeMap<BodyId, String>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(names.iter().map(|(&body, name)| Pair { body, name }))
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<BTreeMap<BodyId, String>, D::Error> {
+        let pairs = Vec::<Pair<String>>::deserialize(deserializer)?;
+        Ok(pairs.into_iter().map(|p| (p.body, p.name)).collect())
+    }
 }
 
 impl DocumentData {
