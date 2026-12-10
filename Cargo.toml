@@ -54,6 +54,11 @@ criterion = { version = "0.8", default-features = false, features = ["cargo_benc
 # Headless rendering in c360-render (blocking on wgpu futures, PNG snapshots).
 pollster = "1"
 png = "0.18"
+# 3MF packages (crates/io). Deflate only, via the pure-Rust zlib-rs backend: 3MF parts are
+# stored or deflated, so the other codecs, encryption and timestamps are not needed.
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+# Streaming XML for 3MF model parts (crates/io).
+quick-xml = "0.41"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
