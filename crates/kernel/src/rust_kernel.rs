@@ -4,6 +4,7 @@ use c360_core_math::{Similarity3, Tolerance};
 use c360_topology::geom::SamplingTolerance;
 use c360_topology::{EntityRef, Solid, ValidityIssue};
 
+use crate::boolean;
 use crate::mass::{MeshIntegrals, mean_vertex};
 use crate::primitives::{self, Built};
 use crate::tessellate::tessellate_with;
@@ -43,6 +44,9 @@ impl ModelingKernel for RustKernel {
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             primitives: true,
+            extrude: true,
+            revolve: true,
+            planar_booleans: true,
             ..Capabilities::default()
         }
     }
@@ -59,8 +63,18 @@ impl ModelingKernel for RustKernel {
         Self::finish(sweep::revolve(profile, axis, angle, &tol)?, &tol)
     }
 
-    fn boolean(&self, _: BooleanOp, _: &Solid, _: &[Solid], _: Tolerance) -> OpResult {
-        Err(KernelError::Unsupported("boolean"))
+    fn boolean(&self, op: BooleanOp, target: &Solid, tools: &[Solid], tol: Tolerance) -> OpResult {
+        let out = boolean::boolean(op, target, tools, &tol)?;
+        let warnings = out.warnings;
+        let mut done = Self::finish(
+            Built {
+                solid: out.solid,
+                history: out.history,
+            },
+            &tol,
+        )?;
+        done.warnings = warnings;
+        Ok(done)
     }
 
     fn transform(&self, body: &Solid, xf: &Similarity3) -> OpResult {
