@@ -13,6 +13,13 @@ constraint solver, and profile extraction for the modeling kernel.
   their defining points by id; connected curves share a point entity, as in Fusion.
   `add_polyline` and `add_rectangle` build shared-corner geometry; `add_rectangle` also adds
   the horizontal/vertical constraints Fusion adds.
+- Geometry: `Sketch::curve(id)` resolves a curve entity's point references into a
+  `SketchCurve`, a closed enum over `c360_geometry`'s `Curve2` types (`Trimmed<Line2>`,
+  `Circle2`, `Trimmed<Circle2>`, `Ellipse2`) plus `BSpline2` for the control-point spline.
+  Profiles, the editing tools and export evaluate curves only through `Curve2`. Lines run
+  over `[0, 1]`; circles and arcs use the polar angle from the sketch x axis; ellipses the
+  eccentric angle from the longer semi-axis; splines `[0, 1]`. `BSpline2` moves to the
+  geometry crate's NURBS type once that lands.
 - Flags: `construction` (solved normally, never bounds a profile) and `fixed` (Fusion's
   Fix/Unfix; fixing a curve pins its defining points too).
 - Constraints: coincident (point–point and point-on-curve), collinear, concentric, midpoint,
@@ -145,6 +152,29 @@ plus holes (clockwise), and each loop lists the curve pieces it runs along
    a hole, and the disk.
 
 Limits: a spline crossing itself is not split at the crossing.
+
+## Editing tools
+
+`src/edit/` holds Fusion's sketch Modify and Create tools as `Sketch` methods. Each edits
+the sketch without solving it and returns an `EditResult` (created, modified and removed
+entity ids); on failure the sketch is unchanged.
+
+| Tool | Method | Notes |
+|---|---|---|
+| Trim | `trim(curve, pick)` | Removes the piece between the crossings around `pick`; a curve nothing crosses is deleted. Middle pieces split into a collinear (line) or equal concentric (arc) pair; a circle becomes an arc. New ends get coincident constraints with the cutting curve. |
+| Extend | `extend(curve, pick)` | Lines and arcs, nearest end to the next crossing. |
+| Break | `break_curve(curve, pick)` | Splits at the crossings around `pick`, keeping all pieces (sharing end points). |
+| Offset | `offset(curves, d)` | A connected chain of lines/arcs (outwards for closed chains, left for open ones) or circles. Joints meet where the offset carriers cross; lines get parallel + distance constraints, arcs share the original centre. |
+| Mirror | `mirror(entities, axis)` | Symmetric constraints per copied point, equal for circles/ellipses; points on the axis are shared. |
+| Rectangular / circular pattern | `rectangular_pattern`, `circular_pattern` | Copies constraints internal to the pattern set (horizontal/vertical only where the copy keeps them). |
+| Fillet | `fillet(a, b, r)` | Lines and arcs sharing an end, or two lines whose extensions cross; tangent + radius constraints. |
+| Chamfer | `chamfer(a, b, d1, d2)` | Lines; distance–distance. |
+| Project / Include | `project(&Projectable)` | Points, segments, circles, ellipses and any `Curve3` onto the plane, as fixed geometry: exact lines, circles, arcs and ellipses where the sketch can hold them, otherwise a spline fitted by `fit_spline`. |
+
+Crossings come from the profile code's intersector, so tools and profiles agree on where
+curves meet. Limits: ellipses and splines can be deleted by Trim but not cut (the sketch
+has no elliptical arcs or knot insertion yet), and Extend/Break/Offset/Fillet do not take
+them. `tests/editing.rs` runs every tool on the bracket reference sketch.
 
 ## Performance
 
