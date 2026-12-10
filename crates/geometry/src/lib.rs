@@ -31,8 +31,10 @@ mod arclength;
 mod circle;
 mod curve;
 mod ellipse;
+pub mod intersect;
 mod line;
 mod numeric;
+mod nurbs;
 mod surface;
 
 pub use arclength::ArcLength;
@@ -42,6 +44,7 @@ pub use curve::{
 };
 pub use ellipse::{Ellipse2, Ellipse3};
 pub use line::{Line2, Line3};
+pub use nurbs::{KnotVector, NurbsCurve, NurbsCurve2, NurbsCurve3, NurbsSurface};
 pub use surface::{Surface, SurfaceDomain, SurfaceEval, SurfaceProjection};
 
 /// Errors produced when constructing geometry from invalid input.
