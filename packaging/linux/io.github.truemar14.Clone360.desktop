@@ -3,7 +3,7 @@
 # share/applications/io.github.truemar14.Clone360.desktop by the AppImage and Flatpak builds.
 # Validate with: desktop-file-validate packaging/linux/io.github.truemar14.Clone360.desktop
 Type=Application
-Version=1.5
+Version=1.4
 Name=Clone 360
 GenericName=Parametric CAD
 Comment=Parametric 3D CAD modeling
