@@ -15,6 +15,7 @@
 //! [`Shell::show_panels`] draws everything that takes space from the viewport;
 //! [`Shell::show_overlays`] draws what floats over it, given the viewport rectangle.
 
+mod about;
 mod app_bar;
 mod browser;
 mod command_dialog;
@@ -139,6 +140,7 @@ pub struct Shell {
     typing: bool,
     palette: palette::PaletteState,
     dialogs: dialogs::DialogState,
+    about: about::AboutState,
 }
 
 impl Default for Shell {
@@ -176,6 +178,7 @@ impl Shell {
             typing: false,
             palette: palette::PaletteState::default(),
             dialogs: dialogs::DialogState::default(),
+            about: about::AboutState::default(),
         }
     }
 
@@ -199,6 +202,18 @@ impl Shell {
             recent_commands: self.recent.clone(),
         }
         .sanitized()
+    }
+
+    /// Set what the About dialog shows. A crash report from the previous run opens the
+    /// crash notice.
+    pub fn set_app_info(&mut self, info: crate::diagnostics::AppInfo) {
+        self.about.crash_notice = info.previous_crash.is_some();
+        self.about.info = info;
+    }
+
+    /// Build, log and crash report details shown in About.
+    pub fn app_info(&self) -> &crate::diagnostics::AppInfo {
+        &self.about.info
     }
 
     /// Remember `prefs` as the state on disk, so [`Shell::save_preferences`] skips them.
@@ -376,6 +391,7 @@ impl Shell {
             Action::Parameters => self.dialogs.parameters = true,
             Action::Preferences => self.dialogs.preferences = true,
             Action::Shortcuts => self.dialogs.shortcuts = true,
+            Action::About => self.about.open = true,
             Action::NotAvailable => {
                 self.notify(ctx, "Not available yet");
             }
@@ -483,6 +499,7 @@ impl Shell {
             toolbar::selection_filter_window(self, ctx, viewport);
         }
         dialogs::show(self, ctx, viewport);
+        about::show(self, ctx, viewport);
         palette::show(self, ctx, viewport);
         self.typing = ctx.text_edit_focused();
     }
@@ -513,7 +530,7 @@ impl Shell {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::selection::{EntityKind, EntityRef, PickMode};
 

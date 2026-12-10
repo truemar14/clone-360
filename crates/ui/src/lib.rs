@@ -24,10 +24,12 @@
 //! - [`selection`]: selection filter, hover and selection sets shared with the viewport.
 //! - [`theme`] and [`icons`]: Fusion's light and dark themes and the Phosphor icon font.
 //! - [`design`]: the shell's view of a design, with stub data until `model` lands.
+//! - [`diagnostics`]: build, GPU and windowing details for About, logs and crash reports.
 //! - [`file`]: New, Open, Save, Save As and the unsaved-changes prompt (`.c360` files).
 
 pub mod command;
 pub mod design;
+pub mod diagnostics;
 pub mod file;
 pub mod history;
 pub mod icons;
@@ -70,6 +72,7 @@ impl Clone360App {
             .wgpu_render_state
             .as_ref()
             .ok_or("Clone 360 requires the wgpu renderer")?;
+        record_graphics(cc, render_state);
         let mut shell = Shell::default();
         theme::apply(&cc.egui_ctx, shell.theme);
         let prefs = prefs::Preferences::load();
@@ -145,6 +148,30 @@ impl Clone360App {
             self.title = title;
         }
     }
+
+    /// Set the build and diagnostics details shown in About. If `info` names a crash
+    /// report from the previous run, a notice offers to report it.
+    #[must_use]
+    pub fn with_app_info(mut self, info: diagnostics::AppInfo) -> Self {
+        self.shell.set_app_info(info);
+        self
+    }
+}
+
+/// Note which GPU and window system eframe picked, for About and crash reports.
+fn record_graphics(cc: &eframe::CreationContext<'_>, render_state: &egui_wgpu::RenderState) {
+    use egui_wgpu::wgpu::rwh::HasDisplayHandle as _;
+    let windowing = match cc.display_handle() {
+        Ok(handle) => diagnostics::windowing_name(&handle.as_raw()),
+        Err(e) => {
+            log::warn!("no display handle: {e}");
+            "unknown"
+        }
+    };
+    diagnostics::set_graphics(diagnostics::GraphicsInfo::new(
+        &render_state.adapter.get_info(),
+        windowing,
+    ));
 }
 
 impl eframe::App for Clone360App {

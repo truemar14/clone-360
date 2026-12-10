@@ -141,6 +141,8 @@ pub enum Action {
     Preferences,
     /// Show the keyboard shortcut reference.
     Shortcuts,
+    /// Show the About dialog: version, commit, license, GPU, log file.
+    About,
     /// Delete the selection.
     Delete,
     /// Open the selection filter menu.
