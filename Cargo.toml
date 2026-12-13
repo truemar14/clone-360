@@ -17,6 +17,7 @@ c360-core-math = { path = "crates/core-math" }
 c360-geometry = { path = "crates/geometry" }
 c360-topology = { path = "crates/topology" }
 c360-kernel = { path = "crates/kernel" }
+c360-step = { path = "crates/step" }
 c360-sketch = { path = "crates/sketch" }
 c360-model = { path = "crates/model" }
 c360-io = { path = "crates/io" }

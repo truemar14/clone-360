@@ -1,0 +1,18 @@
+[package]
+name = "c360-step"
+description = "STEP (ISO 10303-21) reader and writer and the neutral exact B-rep exchange model"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+c360-core-math.workspace = true
+c360-geometry.workspace = true
+c360-topology.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

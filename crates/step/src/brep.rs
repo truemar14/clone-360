@@ -2,9 +2,9 @@
 //!
 //! This mirrors what STEP (and later IGES) can say about solids: analytic and NURBS
 //! curves and surfaces, vertices, edges, loops, faces, shells and solids, grouped into
-//! products and assembled by occurrences. It deliberately does not depend on `topology`;
-//! the topology crate converts between this and its own `Body` so neither side's internal
-//! representation leaks into the other.
+//! products and assembled by occurrences. It deliberately mirrors STEP rather than
+//! `topology`; [`crate::topo`] converts between this and `c360_topology::Solid` so neither
+//! side's internal representation leaks into the other.
 //!
 //! Entities live in flat arenas addressed by typed indices, the way STEP shares them by
 //! instance id: an edge used by two faces appears once. All lengths are millimetres;
@@ -311,7 +311,12 @@ pub struct Face {
     pub bounds: Vec<FaceBound>,
     /// Face name, if any.
     pub name: String,
+    /// Display colour, if the source styled this face.
+    pub color: Option<Rgb>,
 }
+
+/// A display colour, linear components in `[0, 1]`.
+pub type Rgb = [f64; 3];
 
 /// A connected set of faces.
 #[derive(Debug, Clone, PartialEq)]
@@ -347,6 +352,8 @@ pub struct Solid {
     pub name: String,
     /// Topology.
     pub kind: SolidKind,
+    /// Display colour, if the source styled this body.
+    pub color: Option<Rgb>,
 }
 
 /// A part or sub-assembly: its own bodies plus placed child products.
@@ -564,6 +571,7 @@ mod tests {
                 outer: true,
             }],
             name: String::new(),
+            color: None,
         });
         assert!(b.validate().is_ok());
         b.faces[0].bounds[0].r#loop = Loop::Edges(vec![oe(true), oe(true)]);
