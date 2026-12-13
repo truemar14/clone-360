@@ -870,10 +870,12 @@ impl Regen<'_> {
     }
 
     fn extrude(&mut self, id: FeatureId, component: ComponentId, e: &ExtrudeFeature) -> Outcome {
-        if let Some(t) = e.taper
-            && self.value(t)?.abs() > 1e-12
-        {
-            return Err("tapered extrudes are not supported yet".into());
+        let taper = match e.taper {
+            Some(t) => self.value(t)?,
+            None => 0.0,
+        };
+        if !taper.is_finite() {
+            return Err("the taper angle is not a number".into());
         }
         let (profiles, mut warnings) = self.profiles(&e.profiles)?;
         let mut tools = Vec::new();
@@ -927,10 +929,19 @@ impl Regen<'_> {
                         distance: reach + 1.0,
                     }
                 }
-                ExtrudeExtent::ToObject { .. } => {
-                    return Err("extruding to an object is not supported yet".into());
+                ExtrudeExtent::ToObject { target } => {
+                    self.to_object(&profile.plane, dir, target)?
                 }
             };
+            if taper.abs() > 1e-12 {
+                let Extent::Distance { dir, distance } = extent else {
+                    return Err(
+                        "a taper needs a one-sided distance or a parallel plane to stop at".into(),
+                    );
+                };
+                tools.push(self.tapered(id, &profile, dir, distance, taper)?);
+                continue;
+            }
             let out = self
                 .kernel
                 .extrude(&profile, &extent, self.tol)

@@ -9,10 +9,10 @@ use std::f64::consts::{PI, TAU};
 use std::sync::Arc;
 
 use c360_core_math::nalgebra::{Isometry3, Translation3, UnitQuaternion};
-use c360_core_math::{Frame3, Point2, Point3, Similarity3, Vector3};
-use c360_geometry::{Circle3, Curve3, NurbsCurve3};
+use c360_core_math::{Frame3, Point2, Point3, Similarity3, UnitVector3, Vector2, Vector3};
+use c360_geometry::{Circle2, Circle3, Curve3, NurbsCurve3};
 use c360_kernel::{
-    Axis, PathSegment, Profile as KernelProfile, ProfileSegment,
+    Axis, Extent, PathSegment, Profile as KernelProfile, ProfileCurve, ProfileSegment, Region,
     SweepOrientation as KernelOrientation, SweepPath,
 };
 use c360_sketch::EntityKind;
@@ -21,12 +21,12 @@ use c360_topology::EntityRef;
 use super::names::{self, Named};
 use super::{Outcome, Regen, corners, kernel_message};
 use crate::feature::{
-    BodyOperation, CircularPatternFeature, HoleExtent, HoleFeature, HoleKind, LoftFeature,
-    MirrorFeature, PatternDirection, PatternTarget, RectangularPatternFeature, SketchCurveRef,
-    SweepFeature, SweepOrientation, ThreadFeature, ThreadSpec,
+    BodyOperation, CircularPatternFeature, ExtentTarget, HoleExtent, HoleFeature, HoleKind,
+    LoftFeature, MirrorFeature, PatternDirection, PatternTarget, RectangularPatternFeature,
+    SketchCurveRef, SweepFeature, SweepOrientation, ThreadFeature, ThreadSpec,
 };
 use crate::ids::{BodyId, ComponentId, FeatureId};
-use crate::naming::{FaceKey, FaceRole, GeneratedRole};
+use crate::naming::{FaceKey, FaceRole, GeneratedRole, PlaneRef};
 
 /// The tool solids a feature combined with the bodies, kept for patterns and mirrors.
 #[derive(Debug, Clone)]
@@ -201,6 +201,103 @@ impl Regen<'_> {
                 solids: solids.to_vec(),
             }),
         }
+    }
+
+    /// The extent of an extrude from `plane` along `dir` that stops at `target`.
+    pub(super) fn to_object(
+        &self,
+        plane: &Frame3,
+        dir: UnitVector3,
+        target: &ExtentTarget,
+    ) -> Result<Extent, String> {
+        // Like Fusion 360, a point or parallel plane is reached on whichever side it lies.
+        let towards = |d: f64| -> Result<Extent, String> {
+            if d.abs() <= self.tol.linear {
+                return Err("the object lies in the profile plane".into());
+            }
+            Ok(Extent::Distance {
+                dir: if d > 0.0 { dir } else { -dir },
+                distance: d.abs(),
+            })
+        };
+        let distance_to = |origin: Point3, normal: Vector3| -> Result<Extent, String> {
+            towards((origin - plane.origin).dot(&normal) / dir.dot(&normal))
+        };
+        let parallel = |n: &Vector3| plane.z.cross(n).norm() < 1e-9;
+        match target {
+            ExtentTarget::Point(p) => towards((self.point(p)? - plane.origin).dot(&dir)),
+            ExtentTarget::Plane(PlaneRef::Face(r)) => {
+                let (body, face, _) = self
+                    .out
+                    .resolve_face(r)
+                    .ok_or("the face to extrude to no longer exists")?;
+                let solid = &self.out.body(body).ok_or("its body is gone")?.solid;
+                if let Some(c360_topology::geom::FaceSurface::Plane(p)) = solid.face_surface(face)
+                    && parallel(&p.frame.z)
+                {
+                    return distance_to(p.frame.origin, p.frame.z.into_inner());
+                }
+                Ok(Extent::UpToFace {
+                    dir,
+                    body: Box::new(solid.clone()),
+                    face,
+                })
+            }
+            ExtentTarget::Plane(r) => {
+                let f = self.plane(r)?;
+                if !parallel(&f.z) {
+                    return Err(
+                        "extruding to a plane at an angle is not supported yet; pick a face".into(),
+                    );
+                }
+                distance_to(f.origin, f.z.into_inner())
+            }
+        }
+    }
+
+    /// A tapered extrude of `profile` by `distance` along `dir` (the profile normal or its
+    /// opposite): a loft to the profile offset by `distance × tan(taper)`, outwards for a
+    /// positive angle as in Fusion 360.
+    pub(super) fn tapered(
+        &self,
+        id: FeatureId,
+        profile: &KernelProfile,
+        dir: UnitVector3,
+        distance: f64,
+        taper: f64,
+    ) -> Result<Named, String> {
+        if dir.cross(&profile.plane.z).norm() > 1e-9 {
+            return Err("a taper needs the extrude to run along the profile normal".into());
+        }
+        if taper.is_nan() || taper.abs() >= PI / 2.0 - 1e-3 {
+            return Err("the taper angle must be between -90° and 90°".into());
+        }
+        let [region] = profile.regions.as_slice() else {
+            return Err("a tapered extrude takes one profile region at a time".into());
+        };
+        if !region.holes.is_empty() {
+            return Err("tapered extrudes of profiles with holes are not supported yet".into());
+        }
+        // A negative distance runs backwards; the angle keeps its meaning.
+        let offset = offset_loop(&region.outer, distance.abs() * taper.tan())?;
+        let mut far = profile.plane;
+        far.origin += dir.into_inner() * distance;
+        let top = KernelProfile {
+            plane: far,
+            regions: vec![Region {
+                outer: offset,
+                holes: Vec::new(),
+            }],
+        };
+        let base = KernelProfile {
+            plane: profile.plane,
+            regions: vec![region.clone()],
+        };
+        let out = self
+            .kernel
+            .loft(&[base, top], self.tol)
+            .map_err(|e| kernel_message(&e))?;
+        Ok(distinct_sides(names::swept(id, out.solid, &out.history)))
     }
 
     pub(super) fn sweep(
@@ -726,6 +823,196 @@ fn thread_warnings(spec: &ThreadSpec) -> Outcome {
     } else {
         Vec::new()
     })
+}
+
+/// A closed chain of lines and arcs offset outwards by `delta` (inwards when negative),
+/// with corners extended or trimmed to meet.
+fn offset_loop(curves: &[ProfileCurve], delta: f64) -> Result<Vec<ProfileCurve>, String> {
+    let collapse = || "the taper closes the profile up".to_string();
+    // Orientation from the polyline area: right of travel is outside for a CCW loop.
+    let area = signed_area(curves);
+    let o = if area > 0.0 { delta } else { -delta };
+    let mut out: Vec<ProfileCurve> = Vec::with_capacity(curves.len());
+    for c in curves {
+        let segment = match c.segment {
+            ProfileSegment::Line { start, end } => {
+                let d = end - start;
+                let n = Vector2::new(d.y, -d.x) / d.norm().max(1e-300);
+                ProfileSegment::Line {
+                    start: start + n * o,
+                    end: end + n * o,
+                }
+            }
+            ProfileSegment::Arc {
+                circle,
+                start_angle,
+                sweep,
+            } => {
+                // Travelling counter-clockwise the centre is on the left.
+                let radius = if sweep > 0.0 {
+                    circle.radius + o
+                } else {
+                    circle.radius - o
+                };
+                if radius <= 1e-9 {
+                    return Err(collapse());
+                }
+                ProfileSegment::Arc {
+                    circle: Circle2 { radius, ..circle },
+                    start_angle,
+                    sweep,
+                }
+            }
+        };
+        out.push(ProfileCurve {
+            segment,
+            source: c.source,
+        });
+    }
+    // Make neighbours meet again where they no longer touch.
+    let n = out.len();
+    for i in 0..n {
+        let j = (i + 1) % n;
+        if i == j {
+            break;
+        }
+        let (e, s) = (out[i].segment.point_at(1.0), out[j].segment.point_at(0.0));
+        if (e - s).norm() <= 1e-9 * (1.0 + e.coords.norm()) {
+            continue;
+        }
+        let corner = curves[j].segment.point_at(0.0);
+        let x = crossings(&out[i].segment, &out[j].segment)
+            .into_iter()
+            .min_by(|a, b| (a - corner).norm().total_cmp(&(b - corner).norm()))
+            .ok_or_else(collapse)?;
+        set_end(&mut out[i].segment, x);
+        set_start(&mut out[j].segment, x);
+    }
+    // An inward taper that is too steep turns sides around instead of closing them.
+    for (a, b) in curves.iter().zip(&out) {
+        let kept = match (a.segment, b.segment) {
+            (ProfileSegment::Line { start, end }, ProfileSegment::Line { start: s2, end: e2 }) => {
+                (e2 - s2).dot(&(end - start)) > 0.0
+            }
+            (ProfileSegment::Arc { sweep, .. }, ProfileSegment::Arc { sweep: sweep2, .. }) => {
+                // A trimmed arc that wrapped round to nearly a full turn has turned over.
+                let full = |x: f64| x.abs() >= TAU - 1e-6;
+                sweep * sweep2 > 0.0 && (full(sweep) || !full(sweep2))
+            }
+            _ => true,
+        };
+        if !kept {
+            return Err(collapse());
+        }
+    }
+    let after = signed_area(&out);
+    if after * area <= 0.0 || after.abs() < 1e-9 * area.abs() {
+        return Err(collapse());
+    }
+    Ok(out)
+}
+
+/// Twice the signed area of a closed loop, from a polyline through each curve.
+fn signed_area(curves: &[ProfileCurve]) -> f64 {
+    let mut area = 0.0;
+    for c in curves {
+        let n = 16;
+        for i in 0..n {
+            let (a, b) = (
+                c.segment.point_at(i as f64 / n as f64),
+                c.segment.point_at((i + 1) as f64 / n as f64),
+            );
+            area += a.coords.perp(&b.coords);
+        }
+    }
+    area
+}
+
+/// Where the carriers (infinite line, full circle) of two segments cross.
+fn crossings(a: &ProfileSegment, b: &ProfileSegment) -> Vec<Point2> {
+    enum Carrier {
+        Line(Point2, Vector2),
+        Circle(Point2, f64),
+    }
+    let carrier = |s: &ProfileSegment| match *s {
+        ProfileSegment::Line { start, end } => Carrier::Line(start, end - start),
+        ProfileSegment::Arc { circle, .. } => Carrier::Circle(circle.center, circle.radius),
+    };
+    let line_circle = |p: Point2, d: Vector2, c: Point2, r: f64| -> Vec<Point2> {
+        let dd = d.norm_squared();
+        let t0 = (c - p).dot(&d) / dd;
+        let foot = p + d * t0;
+        let h2 = r * r - (c - foot).norm_squared();
+        if h2 < 0.0 {
+            return Vec::new();
+        }
+        let h = (h2 / dd).sqrt();
+        vec![foot + d * h, foot - d * h]
+    };
+    match (carrier(a), carrier(b)) {
+        (Carrier::Line(p, d), Carrier::Line(q, e)) => {
+            let den = d.perp(&e);
+            if den.abs() < 1e-12 * d.norm() * e.norm() {
+                return Vec::new();
+            }
+            vec![p + d * ((q - p).perp(&e) / den)]
+        }
+        (Carrier::Line(p, d), Carrier::Circle(c, r))
+        | (Carrier::Circle(c, r), Carrier::Line(p, d)) => line_circle(p, d, c, r),
+        (Carrier::Circle(c1, r1), Carrier::Circle(c2, r2)) => {
+            let v = c2 - c1;
+            let dist = v.norm();
+            if dist < 1e-12 || dist > r1 + r2 || dist < (r1 - r2).abs() {
+                return Vec::new();
+            }
+            let a = (r1 * r1 - r2 * r2 + dist * dist) / (2.0 * dist);
+            let h = (r1 * r1 - a * a).max(0.0).sqrt();
+            let m = c1 + v * (a / dist);
+            let perp = Vector2::new(-v.y, v.x) / dist;
+            vec![m + perp * h, m - perp * h]
+        }
+    }
+}
+
+fn arc_angle(circle: &Circle2, p: Point2) -> f64 {
+    let x = circle.x_axis.into_inner();
+    let y = Vector2::new(-x.y, x.x);
+    let d = p - circle.center;
+    d.dot(&y).atan2(d.dot(&x))
+}
+
+/// Move the end of a segment to `p` (on its carrier).
+fn set_end(s: &mut ProfileSegment, p: Point2) {
+    match s {
+        ProfileSegment::Line { end, .. } => *end = p,
+        ProfileSegment::Arc {
+            circle,
+            start_angle,
+            sweep,
+        } => {
+            let e = arc_angle(circle, p);
+            let d = (e - *start_angle).rem_euclid(TAU);
+            *sweep = if *sweep > 0.0 { d } else { d - TAU };
+        }
+    }
+}
+
+/// Move the start of a segment to `p` (on its carrier), keeping its end.
+fn set_start(s: &mut ProfileSegment, p: Point2) {
+    match s {
+        ProfileSegment::Line { start, .. } => *start = p,
+        ProfileSegment::Arc {
+            circle,
+            start_angle,
+            sweep,
+        } => {
+            let end = *start_angle + *sweep;
+            let a = arc_angle(circle, p);
+            let d = (end - a).rem_euclid(TAU);
+            *start_angle = a;
+            *sweep = if *sweep > 0.0 { d } else { d - TAU };
+        }
+    }
 }
 
 /// A point near the middle of a profile, in model space.

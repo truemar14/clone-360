@@ -1,7 +1,7 @@
 //! Construction planes, axes and points built by [`FeatureCommand`]: turning picks into
 //! references and back.
 
-use c360_model::feature::{AxisDefinition, PlaneDefinition, PointDefinition};
+use c360_model::feature::{AxisDefinition, ExtentTarget, PlaneDefinition, PointDefinition};
 use c360_model::naming::{
     AxisRef, EntityKey, OriginAxis, OriginPlane, PlaneRef, PointRef, TopoRef,
 };
@@ -120,6 +120,28 @@ pub(super) fn point_ref(
     match construction_feature(e).and_then(|f| Some((f, &doc.feature(f)?.feature.kind))) {
         Some((f, FeatureKind::ConstructionPoint(_))) => Ok(PointRef::Construction(f)),
         _ => Err("Select a point".into()),
+    }
+}
+
+/// What an extrude's To Object pick stops at: a plane or face, or a point.
+pub(super) fn extent_target(
+    e: EntityRef,
+    doc: &Document,
+    regen: &Regeneration,
+) -> Result<ExtentTarget, String> {
+    if let Ok(plane) = plane_ref(e, doc, regen) {
+        return Ok(ExtentTarget::Plane(plane));
+    }
+    point_ref(e, doc, regen)
+        .map(ExtentTarget::Point)
+        .map_err(|_| "Extrude to a face, a plane or a point".into())
+}
+
+/// The pick that shows a stored extrude target, while it resolves.
+pub(super) fn extent_entity(t: &ExtentTarget, regen: &Regeneration) -> Option<EntityRef> {
+    match t {
+        ExtentTarget::Plane(p) => plane_entity(p, regen),
+        ExtentTarget::Point(p) => point_entity(p),
     }
 }
 

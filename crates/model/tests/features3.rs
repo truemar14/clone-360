@@ -5,10 +5,10 @@ use std::f64::consts::PI;
 use c360_core_math::Tolerance;
 use c360_kernel::{ModelingKernel, RustKernel};
 use c360_model::feature::{
-    BodyOperation, CircularPatternFeature, ExtrudeExtent, ExtrudeFeature, ExtrudeStart, HoleExtent,
-    HoleFeature, HoleKind, LoftFeature, MirrorFeature, PatternDirection, PatternTarget,
-    PlaneDefinition, RectangularPatternFeature, SketchCurveRef, SweepFeature, SweepOrientation,
-    ThreadFeature, ThreadSpec, ThreadStandard,
+    BodyOperation, CircularPatternFeature, ExtentTarget, ExtrudeExtent, ExtrudeFeature,
+    ExtrudeStart, HoleExtent, HoleFeature, HoleKind, LoftFeature, MirrorFeature, PatternDirection,
+    PatternTarget, PlaneDefinition, RectangularPatternFeature, SketchCurveRef, SweepFeature,
+    SweepOrientation, ThreadFeature, ThreadSpec, ThreadStandard,
 };
 use c360_model::naming::{AxisRef, OriginAxis, OriginPlane, PointRef};
 use c360_model::sketch::{ProfileRef, SketchData};
@@ -716,4 +716,202 @@ fn huge_patterns_are_refused_before_they_are_built() {
         }),
     );
     assert!(regen(&doc).status(grid).is_error());
+}
+
+fn extrude_with(
+    doc: &mut Document,
+    profiles: Vec<ProfileRef>,
+    extent: ExtrudeExtent,
+    flip: bool,
+    taper: Option<&str>,
+    operation: BodyOperation,
+) -> FeatureId {
+    let taper = taper.map(|t| doc.angle(t).unwrap());
+    add(
+        doc,
+        FeatureKind::Extrude(ExtrudeFeature {
+            profiles,
+            start: ExtrudeStart::Profile,
+            extent,
+            flip,
+            taper,
+            operation,
+            targets: Vec::new(),
+        }),
+    )
+}
+
+#[test]
+fn tapered_extrudes_are_frustums() {
+    let mut doc = Document::new();
+    let mut square = SketchData::new(plane(&doc, OriginPlane::XY));
+    square.add_rectangle([0.0, 0.0], [10.0, 10.0]);
+    let square = add(&mut doc, FeatureKind::Sketch(square));
+    let profiles = all_profiles(&doc, square);
+    let distance = doc.length("10").unwrap();
+    let narrow = extrude_with(
+        &mut doc,
+        profiles,
+        ExtrudeExtent::Distance { distance },
+        false,
+        Some("-atan(0.1)"),
+        BodyOperation::NewBody,
+    );
+    let r = regen(&doc);
+    assert_ok(&r, narrow);
+    let exact = 10.0 / 3.0 * (100.0 + 64.0 + 80.0);
+    assert!(close(volume(&r), exact, 1e-6), "{} vs {exact}", volume(&r));
+
+    let mut circle = SketchData::new(plane(&doc, OriginPlane::XY));
+    circle.add_circle([40.0, 0.0], 5.0);
+    let circle = add(&mut doc, FeatureKind::Sketch(circle));
+    let profiles = all_profiles(&doc, circle);
+    let distance = doc.length("10").unwrap();
+    let wide = extrude_with(
+        &mut doc,
+        profiles,
+        ExtrudeExtent::Distance { distance },
+        true,
+        Some("atan(0.1)"),
+        BodyOperation::NewBody,
+    );
+    let r = regen(&doc);
+    assert_ok(&r, wide);
+    let cone = PI * 10.0 / 3.0 * (25.0 + 36.0 + 30.0);
+    assert!(
+        close(volume(&r) - exact, cone, 2e-3),
+        "{}",
+        volume(&r) - exact
+    );
+    let b = r.bodies[1].solid.bounding_box();
+    assert!(close(b.min.z, -10.0, 1e-9), "flipped: {b:?}");
+
+    // A negative distance runs backwards with the taper still narrowing.
+    let mut back = SketchData::new(plane(&doc, OriginPlane::XY));
+    back.add_rectangle([-30.0, 0.0], [-20.0, 10.0]);
+    let back = add(&mut doc, FeatureKind::Sketch(back));
+    let profiles = all_profiles(&doc, back);
+    let distance = doc.length("-10").unwrap();
+    let backwards = extrude_with(
+        &mut doc,
+        profiles,
+        ExtrudeExtent::Distance { distance },
+        false,
+        Some("-atan(0.1)"),
+        BodyOperation::NewBody,
+    );
+    let r = regen(&doc);
+    assert_ok(&r, backwards);
+    let solid = &r.bodies[2].solid;
+    assert!(close(solid.bounding_box().min.z, -10.0, 1e-9));
+    let v = c360_kernel::RustKernel
+        .mass_properties(solid, Tolerance::DEFAULT)
+        .unwrap()
+        .volume;
+    assert!(close(v, exact, 1e-6), "{v} vs {exact}");
+
+    // Too steep inwards: the sides would cross.
+    let mut small = SketchData::new(plane(&doc, OriginPlane::XY));
+    small.add_rectangle([60.0, 0.0], [64.0, 4.0]);
+    let small = add(&mut doc, FeatureKind::Sketch(small));
+    let profiles = all_profiles(&doc, small);
+    let distance = doc.length("30").unwrap();
+    let steep = extrude_with(
+        &mut doc,
+        profiles,
+        ExtrudeExtent::Distance { distance },
+        false,
+        Some("-5 deg"),
+        BodyOperation::NewBody,
+    );
+    let r = regen(&doc);
+    assert!(
+        matches!(r.status(steep), FeatureStatus::Error(m) if m.contains("closes the profile")),
+        "{:?}",
+        r.status(steep)
+    );
+}
+
+#[test]
+fn extrude_to_a_plane_a_face_and_a_point() {
+    let mut doc = Document::new();
+    block(&mut doc);
+    // Down from z = 30 to the block's top face.
+    let high = offset_plane(&mut doc, "30");
+    let mut post = SketchData::new(PlaneRef::Construction(high));
+    post.add_rectangle([18.0, 18.0], [22.0, 22.0]);
+    let post = add(&mut doc, FeatureKind::Sketch(post));
+    let r = regen(&doc);
+    let body = &r.bodies[0];
+    let top = body
+        .solid
+        .faces()
+        .find(|(f, _)| match body.solid.face_surface(*f) {
+            Some(c360_topology::geom::FaceSurface::Plane(p)) => {
+                p.frame.z.z.abs() > 0.99 && (p.frame.origin.z - 10.0).abs() < 1e-9
+            }
+            _ => false,
+        })
+        .map(|(f, _)| f)
+        .unwrap();
+    let face = r.face_ref(body.id, top).unwrap();
+    let profiles = all_profiles(&doc, post);
+    let to_face = extrude_with(
+        &mut doc,
+        profiles.clone(),
+        ExtrudeExtent::ToObject {
+            target: ExtentTarget::Plane(PlaneRef::Face(face)),
+        },
+        false,
+        None,
+        BodyOperation::Join,
+    );
+    let r = regen(&doc);
+    assert_ok(&r, to_face);
+    assert_eq!(r.bodies.len(), 1);
+    assert!(
+        close(volume(&r), 16000.0 + 16.0 * 20.0, 1e-6),
+        "{}",
+        volume(&r)
+    );
+
+    // Up from the same sketch to a plane at z = 45 and to a point at z = 40.
+    let stop = offset_plane(&mut doc, "45");
+    let to_plane = extrude_with(
+        &mut doc,
+        profiles.clone(),
+        ExtrudeExtent::ToObject {
+            target: ExtentTarget::Plane(PlaneRef::Construction(stop)),
+        },
+        false,
+        None,
+        BodyOperation::NewBody,
+    );
+    let mut marks = SketchData::new(plane(&doc, OriginPlane::YZ));
+    let point = marks.add_point(-40.0, 0.0);
+    let marks = add(&mut doc, FeatureKind::Sketch(marks));
+    let to_point = extrude_with(
+        &mut doc,
+        profiles,
+        ExtrudeExtent::ToObject {
+            target: ExtentTarget::Point(PointRef::SketchPoint {
+                sketch: marks,
+                point,
+            }),
+        },
+        false,
+        None,
+        BodyOperation::NewBody,
+    );
+    let r = regen(&doc);
+    assert_ok(&r, to_plane);
+    assert_ok(&r, to_point);
+    let tops: Vec<f64> = r.bodies[1..]
+        .iter()
+        .map(|b| b.solid.bounding_box().max.z)
+        .collect();
+    assert!(
+        close(tops[0], 45.0, 1e-9) && close(tops[1], 40.0, 1e-9),
+        "{tops:?}"
+    );
 }

@@ -72,7 +72,8 @@ pub enum ExtrudeExtent {
         /// Distance against the direction.
         second: ParamId,
     },
-    /// Up to a face, plane or point.
+    /// Up to a face, plane or point. A point or a parallel face or plane is reached on
+    /// whichever side of the profile it lies; other faces along the extrude direction.
     ToObject {
         /// The object to stop at.
         target: ExtentTarget,
