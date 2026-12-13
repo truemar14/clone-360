@@ -18,6 +18,8 @@ use crate::icons;
 pub const FREE: Color32 = Color32::from_rgb(38, 104, 218);
 /// Fixed geometry.
 pub const FIXED: Color32 = Color32::from_rgb(40, 150, 70);
+/// Projected body edges.
+pub const PROJECTED: Color32 = Color32::from_rgb(150, 70, 200);
 /// Construction geometry.
 pub const CONSTRUCTION: Color32 = Color32::from_rgb(226, 124, 36);
 /// Selected geometry.
@@ -64,6 +66,17 @@ pub(super) fn overlay(
                 _ => None,
             })
             .collect();
+        // Projected curves and their points: fixed, drawn in their own colour and without
+        // lock glyphs.
+        let projected: Vec<SketchEntityId> = data
+            .projections
+            .iter()
+            .flat_map(|p| {
+                let mut ids = data.curve(p.curve).map(|c| c.points()).unwrap_or_default();
+                ids.push(p.curve);
+                ids
+            })
+            .collect();
         let highlighted = |id: SketchEntityId| {
             s.selected.contains(&Pick::Entity(id))
                 || s.hover == Some(Pick::Entity(id))
@@ -74,6 +87,8 @@ pub(super) fn overlay(
                 SELECTED
             } else if data.is_construction(id) {
                 CONSTRUCTION
+            } else if projected.contains(&id) {
+                PROJECTED
             } else if fixed.contains(&id) {
                 FIXED
             } else if analysed && shown.geometry.is_fully_constrained(id) {
@@ -143,6 +158,9 @@ pub(super) fn overlay(
         let mut stack: BTreeMap<SketchEntityId, usize> = BTreeMap::new();
         for (i, c) in data.constraints.iter().enumerate() {
             let Some(glyph) = glyph(c) else { continue };
+            if matches!(c, SketchConstraint::Fix(e) if projected.contains(e)) {
+                continue;
+            }
             for e in glyph_entities(&shown, c) {
                 let Some(anchor) = anchor(&shown, view, e) else {
                     continue;

@@ -20,6 +20,7 @@ mod draw;
 mod edit;
 mod modify;
 pub mod plane;
+mod project;
 
 use std::collections::BTreeSet;
 
@@ -129,6 +130,8 @@ pub enum Tool {
     Dimension,
     /// A Modify tool (trim, fillet, offset, …) or a copy tool (mirror, patterns).
     Modify(ModifyTool),
+    /// Project body edges or faces into the sketch.
+    Project,
 }
 
 impl Tool {
@@ -142,6 +145,7 @@ impl Tool {
             "spline" => Self::Spline,
             "sketch_point" => Self::Point,
             "sketch_dimension" => Self::Dimension,
+            "sketch_project" => Self::Project,
             "constraint_coincident" => Self::Constrain(ConstraintTool::Coincident),
             "constraint_collinear" => Self::Constrain(ConstraintTool::Collinear),
             "constraint_concentric" => Self::Constrain(ConstraintTool::Concentric),
@@ -173,6 +177,7 @@ impl Tool {
             Self::Spline => "spline",
             Self::Point => "sketch_point",
             Self::Dimension => "sketch_dimension",
+            Self::Project => "sketch_project",
             Self::Constrain(c) => match c {
                 ConstraintTool::Coincident => "constraint_coincident",
                 ConstraintTool::Collinear => "constraint_collinear",
@@ -508,6 +513,7 @@ impl SketchSession {
                 "Sketch Dimension: select a second entity, or click empty space".into()
             }
             Tool::Modify(m) => self.modify_hint(m),
+            Tool::Project => "Project: click a body edge or face".into(),
         }
     }
 
@@ -705,6 +711,8 @@ impl SketchSession {
                 }
             }
             Tool::Modify(m) => self.modify_click(m, view, p, cx),
+            // Body edges and faces come from the viewport's pick, through `project`.
+            Tool::Project => {}
             _ => {
                 let Some(placed) = self.snap(cx, view, p) else {
                     return;
@@ -860,7 +868,11 @@ impl SketchSession {
                     self.placed.push(placed);
                 }
             }
-            Tool::Select | Tool::Constrain(_) | Tool::Dimension | Tool::Modify(_) => {}
+            Tool::Select
+            | Tool::Constrain(_)
+            | Tool::Dimension
+            | Tool::Modify(_)
+            | Tool::Project => {}
         }
     }
 
@@ -1754,6 +1766,7 @@ mod tests {
             "spline",
             "sketch_point",
             "sketch_dimension",
+            "sketch_project",
             "constraint_coincident",
             "constraint_horizontal_vertical",
             "constraint_symmetric",

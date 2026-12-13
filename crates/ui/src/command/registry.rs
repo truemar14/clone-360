@@ -1769,6 +1769,15 @@ const COMMANDS: &[Builder] = &[
         sketch(&[]),
     ),
     spec(
+        "sketch_project",
+        "Project",
+        i::SELECTION_FOREGROUND,
+        SKETCH,
+        "CREATE",
+        sketch(&[]),
+    )
+    .tip("Projects body edges and faces onto the sketch plane; they follow the model."),
+    spec(
         "sketch_text",
         "Text",
         i::TEXT_T,

@@ -655,6 +655,9 @@ impl Feature {
         match &self.kind {
             FeatureKind::Sketch(s) => {
                 c.plane(&s.plane);
+                for p in &s.projections {
+                    c.topo(&p.edge);
+                }
                 for d in &s.dimensions {
                     let dim = match d.kind {
                         crate::sketch::DimensionKind::Angle(..) => Dimension::ANGLE,

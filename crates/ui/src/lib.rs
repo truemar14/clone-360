@@ -52,7 +52,7 @@ use c360_model::Document;
 pub use viewport::{ViewportPanel, ViewportResponse, WindowPick};
 
 use crate::scene_sync::SceneSync;
-use crate::selection::PickMode;
+use crate::selection::{PickMode, SelectionFilter};
 pub use shell::Shell;
 
 /// Window title and branding.
@@ -361,6 +361,7 @@ impl eframe::App for Clone360App {
                 .is_none_or(|c| c.window_selection());
         let shell = &mut self.shell;
         let panel = &mut self.viewport;
+        let scene = &self.scene;
         let viewport = egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ui, |ui| {
@@ -375,7 +376,24 @@ impl eframe::App for Clone360App {
                         pixels_per_point: ui.ctx().pixels_per_point(),
                         primary_navigates: panel.primary_navigates(),
                     };
-                    shell.sketch_frame(ui, &response.response, response.click.is_some(), &view);
+                    // Create Sketch takes a planar body face; Project, faces and edges.
+                    let body = response
+                        .click
+                        .and_then(|(hit, _)| hit)
+                        .and_then(|h| scene.entity(h.item, SelectionFilter::ALL))
+                        .filter(|e| {
+                            matches!(
+                                e.kind,
+                                selection::EntityKind::Face | selection::EntityKind::Edge
+                            )
+                        });
+                    shell.sketch_frame(
+                        ui,
+                        &response.response,
+                        response.click.is_some(),
+                        &view,
+                        body,
+                    );
                 }
                 response
             });

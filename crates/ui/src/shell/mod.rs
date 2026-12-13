@@ -482,25 +482,25 @@ impl Shell {
         self.message = None;
     }
 
-    /// An origin or construction plane picked in the browser, if any.
+    /// A selected origin or construction plane, or planar body face, if any.
     fn selected_plane(&self) -> Option<c360_model::PlaneRef> {
-        self.selection.selected().iter().find_map(|e| {
-            if e.kind != crate::selection::EntityKind::Construction {
-                return None;
-            }
-            if let Some(crate::design::OriginItem::Plane(plane)) = crate::design::origin_item(e.id)
-            {
-                return Some(c360_model::PlaneRef::Origin {
-                    component: self.document.root_component(),
-                    plane,
-                });
-            }
-            let f = crate::design::node_feature(e.id)?;
-            self.regen
-                .planes
-                .contains_key(&f)
-                .then_some(c360_model::PlaneRef::Construction(f))
-        })
+        use crate::selection::EntityKind as K;
+        self.selection
+            .selected()
+            .iter()
+            .filter(|e| matches!(e.kind, K::Construction | K::Face))
+            .find_map(|e| self.sketch_plane(*e).map(|(plane, _)| plane))
+    }
+
+    /// The plane a sketch on `e` would lie on, with its frame: an origin or construction
+    /// plane, or a planar body face.
+    fn sketch_plane(
+        &self,
+        e: crate::selection::EntityRef,
+    ) -> Option<(c360_model::PlaneRef, c360_core_math::Frame3)> {
+        let plane = command::plane_ref(e, &self.document, &self.regen).ok()?;
+        let frame = crate::inspect::plane_frame(&plane, &self.regen)?;
+        Some((plane, frame))
     }
 
     /// Add a sketch on `plane` and open it.
@@ -590,16 +590,24 @@ impl Shell {
 
     /// One frame of sketch mode in the viewport: pick a plane, or run the active tool
     /// and draw the sketch.
+    ///
+    /// `clicked_body` is the body face or edge under this frame's click, if any: Create
+    /// Sketch accepts a planar face, and Project takes either.
     pub fn sketch_frame(
         &mut self,
         ui: &mut egui::Ui,
         response: &egui::Response,
         clicked: bool,
         view: &View<'_>,
+        clicked_body: Option<crate::selection::EntityRef>,
     ) {
         let ctx = ui.ctx().clone();
+        let face = clicked_body
+            .filter(|e| e.kind == crate::selection::EntityKind::Face)
+            .filter(|_| self.plane_pick.is_some())
+            .and_then(|e| self.sketch_plane(e));
         if let Some(pick) = &mut self.plane_pick {
-            if let Some(plane) = pick.frame(ui, response, clicked, view) {
+            if let Some(plane) = pick.frame(ui, response, clicked, view, face) {
                 self.start_sketch(&ctx, plane);
             } else if let Some(plane) = self.selected_plane() {
                 self.selection.clear();
@@ -611,17 +619,16 @@ impl Shell {
             return;
         };
         let mut message = None;
-        session.frame(
-            ui,
-            response,
-            clicked,
-            view,
-            &mut SketchContext {
-                document: &mut self.document,
-                regen: &self.regen,
-                message: &mut message,
-            },
-        );
+        let mut cx = SketchContext {
+            document: &mut self.document,
+            regen: &self.regen,
+            message: &mut message,
+        };
+        let project = clicked_body.filter(|_| clicked && session.tool == Tool::Project);
+        if let Some(e) = project {
+            session.project(e, &mut cx);
+        }
+        session.frame(ui, response, clicked && project.is_none(), view, &mut cx);
         self.sketch = Some(session);
         self.sync();
         if let Some(m) = message {
@@ -1242,6 +1249,73 @@ pub(crate) mod tests {
         assert!(shell.design.timeline.is_empty());
         shell.run_action(&ctx, Action::Undo);
         assert!(shell.design.root.find(node).is_some());
+    }
+
+    #[test]
+    fn create_sketch_on_a_selected_body_face() {
+        let ctx = egui::Context::default();
+        let mut shell = Shell::new(box_document(), "Box");
+        // The box's top face, at y = 10.
+        let body = &shell.regen.bodies[0];
+        let (face, _) = body
+            .solid
+            .faces()
+            .find(|(f, data)| match body.solid.face_surface(*f) {
+                Some(c360_topology::geom::FaceSurface::Plane(p)) => {
+                    let z = if data.same_sense {
+                        p.frame.z
+                    } else {
+                        -p.frame.z
+                    };
+                    z.y > 0.999
+                }
+                _ => false,
+            })
+            .unwrap();
+        let top = crate::design::topo_ref(EntityKind::Face, body.id, face.index());
+        shell.selection.pick(top, PickMode::Replace);
+        shell.run_id(&ctx, "create_sketch");
+        let session = shell.sketch.clone().expect("sketch mode is open");
+        let c360_model::FeatureKind::Sketch(data) = &shell
+            .document
+            .feature(session.feature)
+            .unwrap()
+            .feature
+            .kind
+        else {
+            panic!("a sketch");
+        };
+        assert!(
+            matches!(data.plane, c360_model::PlaneRef::Face(_)),
+            "{:?}",
+            data.plane
+        );
+        let frame = shell.regen.sketches[&session.feature].frame;
+        assert!((frame.origin.y - 10.0).abs() < 1e-9, "{frame:?}");
+        assert!((frame.z.y - 1.0).abs() < 1e-9, "the outward normal");
+
+        // Project the face's outline into the sketch: four fixed lines and a region.
+        shell.run_id(&ctx, "sketch_project");
+        assert_eq!(shell.sketch.as_ref().unwrap().tool, Tool::Project);
+        shell.with_sketch(&ctx, |s, cx| s.project(top, cx));
+        let sketch = |shell: &Shell| match &shell
+            .document
+            .feature(session.feature)
+            .unwrap()
+            .feature
+            .kind
+        {
+            c360_model::FeatureKind::Sketch(d) => d.clone(),
+            _ => unreachable!(),
+        };
+        assert_eq!(sketch(&shell).projections.len(), 4);
+        assert_eq!(shell.regen.sketches[&session.feature].regions.len(), 1);
+        assert_eq!(shell.sketch_freedom().as_deref(), Some("Fully constrained"));
+        // Projecting it again adds nothing; one undo takes all four away.
+        shell.with_sketch(&ctx, |s, cx| s.project(top, cx));
+        assert_eq!(sketch(&shell).projections.len(), 4);
+        shell.run_action(&ctx, Action::Undo);
+        assert!(sketch(&shell).projections.is_empty());
     }
 
     #[test]

@@ -64,6 +64,11 @@ impl PlanePick {
 
     /// The plane under screen point `p`: the nearest one whose square contains the hit.
     pub fn plane_at(&self, view: &View<'_>, p: Pos2) -> Option<PlaneRef> {
+        self.plane_hit(view, p).map(|(plane, _)| plane)
+    }
+
+    /// Like [`PlanePick::plane_at`], also returning the distance along the ray.
+    fn plane_hit(&self, view: &View<'_>, p: Pos2) -> Option<(PlaneRef, f64)> {
         self.planes()
             .filter_map(|(plane, frame)| {
                 let (at, t) = view.hit_plane(&frame, p)?;
@@ -71,16 +76,18 @@ impl PlanePick {
                     .then_some((plane, t))
             })
             .min_by(|a, b| a.1.total_cmp(&b.1))
-            .map(|(plane, _)| plane)
     }
 
-    /// Draw the planes and return the one clicked this frame, if any.
+    /// Draw the planes and return the one clicked this frame, if any. `face` is the
+    /// planar body face under a click, with its plane: it wins when it is nearer than
+    /// any square under the cursor.
     pub fn frame(
         &mut self,
         ui: &egui::Ui,
         response: &egui::Response,
         clicked: bool,
         view: &View<'_>,
+        face: Option<(PlaneRef, Frame3)>,
     ) -> Option<PlaneRef> {
         let pos = response.hover_pos();
         self.hover = pos.and_then(|p| self.plane_at(view, p));
@@ -100,6 +107,15 @@ impl PlanePick {
             ));
         }
         ui.ctx().request_repaint();
-        clicked.then(|| self.hover.clone()).flatten()
+        if !clicked {
+            return None;
+        }
+        let p = pos?;
+        let square = self.plane_hit(view, p);
+        let face = face.and_then(|(plane, frame)| Some((plane, view.hit_plane(&frame, p)?.1)));
+        match (square, face) {
+            (Some(s), Some(f)) => Some(if f.1 <= s.1 { f.0 } else { s.0 }),
+            (s, f) => s.or(f).map(|(plane, _)| plane),
+        }
     }
 }

@@ -171,7 +171,49 @@ pub struct SketchData {
     /// Driving dimensions.
     #[serde(default)]
     pub dimensions: Vec<SketchDimension>,
+    /// Body edges projected into the sketch. Their curves are fixed and follow the edge
+    /// when the model changes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub projections: Vec<ProjectedEdge>,
     next_entity: u32,
+}
+
+/// Where a body edge lands on a sketch plane, in sketch coordinates (mm).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ProjectedCurve {
+    /// A straight edge.
+    Line {
+        /// Start.
+        start: [f64; 2],
+        /// End.
+        end: [f64; 2],
+    },
+    /// A circular arc, counter-clockwise from `start` to `end` in the sketch.
+    Arc {
+        /// Centre.
+        center: [f64; 2],
+        /// Start.
+        start: [f64; 2],
+        /// End.
+        end: [f64; 2],
+    },
+    /// A full circle.
+    Circle {
+        /// Centre.
+        center: [f64; 2],
+        /// Radius.
+        radius: f64,
+    },
+}
+
+/// A body edge projected onto the sketch plane (Project): regeneration moves the curve's
+/// points, and a circle's radius, to where the edge projects now.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProjectedEdge {
+    /// The edge.
+    pub edge: crate::naming::TopoRef,
+    /// The curve that shows it in the sketch.
+    pub curve: SketchEntityId,
 }
 
 impl SketchData {
@@ -187,6 +229,7 @@ impl SketchData {
             entities: BTreeMap::new(),
             constraints: Vec::new(),
             dimensions: Vec::new(),
+            projections: Vec::new(),
             next_entity: 1,
         }
     }
@@ -209,6 +252,63 @@ impl SketchData {
             curve,
             construction: false,
         })
+    }
+
+    /// Add a projected body edge: a fixed curve that follows `edge`. Returns the curve.
+    pub fn add_projection(
+        &mut self,
+        edge: crate::naming::TopoRef,
+        at: &ProjectedCurve,
+    ) -> SketchEntityId {
+        let curve = match *at {
+            ProjectedCurve::Line { start, end } => self.add_line(start, end),
+            ProjectedCurve::Arc { center, start, end } => self.add_arc(center, start, end),
+            ProjectedCurve::Circle { center, radius } => self.add_circle(center, radius),
+        };
+        let mut fixed = self
+            .curve(curve)
+            .map(SketchCurve::points)
+            .unwrap_or_default();
+        fixed.push(curve);
+        self.constraints
+            .extend(fixed.into_iter().map(SketchConstraint::Fix));
+        self.projections.push(ProjectedEdge { edge, curve });
+        curve
+    }
+
+    /// Move projected curve `curve` to `at`. False when it is a different kind of curve.
+    pub fn move_projection(&mut self, curve: SketchEntityId, at: &ProjectedCurve) -> bool {
+        let Some(SketchEntity::Curve { curve: c, .. }) = self.entities.get_mut(&curve) else {
+            return false;
+        };
+        let moves: Vec<(SketchEntityId, [f64; 2])> = match (c, *at) {
+            (SketchCurve::Line { start, end }, ProjectedCurve::Line { start: a, end: b }) => {
+                vec![(*start, a), (*end, b)]
+            }
+            (
+                SketchCurve::Arc { center, start, end },
+                ProjectedCurve::Arc {
+                    center: c0,
+                    start: a,
+                    end: b,
+                },
+            ) => vec![(*center, c0), (*start, a), (*end, b)],
+            (
+                SketchCurve::Circle { center, radius },
+                ProjectedCurve::Circle {
+                    center: c0,
+                    radius: r,
+                },
+            ) => {
+                *radius = r;
+                vec![(*center, c0)]
+            }
+            _ => return false,
+        };
+        for (p, at) in moves {
+            self.set_point(p, at);
+        }
+        true
     }
 
     /// Add a line between two new points; returns the line id.
@@ -372,6 +472,7 @@ impl SketchData {
         for id in &gone {
             self.entities.remove(id);
         }
+        self.projections.retain(|p| !gone.contains(&p.curve));
         self.constraints
             .retain(|c| c.entities().iter().all(|e| !gone.contains(e)));
         let mut params = Vec::new();
