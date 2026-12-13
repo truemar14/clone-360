@@ -7,8 +7,6 @@
 //! end points. Edges between unchanged faces keep their curve and are re-trimmed. This is
 //! valid as long as the change is small enough not to collapse an edge or face.
 
-#![allow(clippy::clone_on_copy)]
-
 use std::collections::{BTreeSet, HashMap};
 
 use c360_core_math::{Aabb3, Frame3, Point3, Tolerance, Vector3};
@@ -197,7 +195,7 @@ fn seam_curve(
                 oriented(Frame3::new(c, z.cross(&radial), pa - c)?, to.minor_radius)
             }
         }
-        FaceSurface::Plane(_) => None,
+        FaceSurface::Plane(_) | FaceSurface::Nurbs(_) => None,
     }
 }
 

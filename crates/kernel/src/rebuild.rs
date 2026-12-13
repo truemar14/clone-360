@@ -12,7 +12,6 @@
 
 // `FaceSurface` is `Copy` today; the code clones it so that it keeps compiling when a
 // NURBS variant makes it a heap type.
-#![allow(clippy::clone_on_copy)]
 
 use std::collections::HashMap;
 use std::f64::consts::TAU;

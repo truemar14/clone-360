@@ -27,8 +27,6 @@
 //! The result is assembled from exact pieces (see [`crate::rebuild`]); fillet faces are
 //! tangent to their neighbours, which later booleans handle as ordinary edges.
 
-#![allow(clippy::clone_on_copy)]
-
 use std::collections::{BTreeSet, HashMap, VecDeque};
 
 use c360_core_math::{Frame3, Interval, Point2, Point3, Tolerance, Vector2, Vector3};

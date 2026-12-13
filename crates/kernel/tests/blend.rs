@@ -114,6 +114,7 @@ fn kinds(s: &Solid) -> Vec<&'static str> {
             FaceSurface::Cone(_) => "cone",
             FaceSurface::Sphere(_) => "sphere",
             FaceSurface::Torus(_) => "torus",
+            FaceSurface::Nurbs(_) => "nurbs",
         })
         .collect();
     v.sort_unstable();

@@ -745,7 +745,11 @@ impl Regen<'_> {
                 match solid.face_surface(face) {
                     Some(c360_topology::geom::FaceSurface::Plane(p)) => {
                         let frame = p.frame;
-                        let z = if solid.face(face).same_sense { frame.z } else { -frame.z };
+                        let z = if solid.face(face).same_sense {
+                            frame.z
+                        } else {
+                            -frame.z
+                        };
                         // Keep the frame's x so sketches on the face stay put.
                         Frame3::new(frame.origin, z.into_inner(), frame.x.into_inner())
                             .ok_or_else(|| "its face has no usable frame".to_string())

@@ -16,11 +16,13 @@ pub mod dialog;
 pub mod feature;
 pub mod fuzzy;
 pub mod keymap;
+pub mod modify;
 pub mod registry;
 
 pub use dialog::DialogCommand;
 pub use feature::{FeatureCommand, FeatureType};
 pub use keymap::Keymap;
+pub use modify::{ModifyCommand, ModifyType};
 
 use c360_model::Document;
 
@@ -350,11 +352,41 @@ pub trait Command: std::fmt::Debug {
 pub fn instantiate(spec: &'static CommandSpec) -> Result<Box<dyn Command>, Action> {
     match spec.behavior {
         Behavior::Action(action) => Err(action),
-        Behavior::Dialog { .. } => match FeatureType::for_command(spec.id) {
-            Some(kind) => Ok(Box::new(FeatureCommand::new(spec, kind))),
-            None => Ok(Box::new(DialogCommand::new(spec))),
-        },
+        Behavior::Dialog { .. } => {
+            if let Some(kind) = FeatureType::for_command(spec.id) {
+                Ok(Box::new(FeatureCommand::new(spec, kind)))
+            } else if let Some(kind) = ModifyType::for_command(spec.id) {
+                Ok(Box::new(ModifyCommand::new(spec, kind)))
+            } else {
+                Ok(Box::new(DialogCommand::new(spec)))
+            }
+        }
         Behavior::Sketch { .. } => Ok(Box::new(DialogCommand::new(spec))),
+    }
+}
+
+/// The command that edits feature `id`, prefilled from it, if its type can be edited in
+/// a dialog.
+pub fn edit_command(
+    id: c360_model::FeatureId,
+    doc: &c360_model::Document,
+    regen: &c360_model::Regeneration,
+) -> Option<Box<dyn Command>> {
+    use c360_model::FeatureKind as K;
+    let command = match &doc.feature(id)?.feature.kind {
+        K::Extrude(_) => "extrude",
+        K::Revolve(_) => "revolve",
+        K::Fillet(_) => "fillet",
+        K::Chamfer(_) => "chamfer",
+        K::Shell(_) => "shell",
+        K::Draft(_) => "draft",
+        _ => return None,
+    };
+    let spec = registry::find(command)?;
+    if FeatureType::for_command(command).is_some() {
+        FeatureCommand::edit(spec, id, doc, regen).map(|c| Box::new(c) as Box<dyn Command>)
+    } else {
+        ModifyCommand::edit(spec, id, doc).map(|c| Box::new(c) as Box<dyn Command>)
     }
 }
 

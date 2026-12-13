@@ -4,8 +4,6 @@
 //! (or outer) skin with the same topology, then subtracts; draft rotates faces about
 //! their hinge on the neutral plane.
 
-#![allow(clippy::clone_on_copy)]
-
 use std::collections::{HashMap, HashSet};
 
 use c360_core_math::{Frame3, Point3, Tolerance, Vector3};
@@ -20,7 +18,7 @@ use crate::{BooleanOp, DraftSpec, InputRef, KernelError, OpOutput, Origin, Shape
 /// revolution).
 pub(crate) fn offset_surface(s: &FaceSurface, d: f64) -> Option<FaceSurface> {
     let positive = |r: f64| (r > 0.0 && r.is_finite()).then_some(r);
-    Some(match *s {
+    Some(match s.clone() {
         FaceSurface::Plane(p) => FaceSurface::plane(Frame3 {
             origin: p.frame.origin + p.frame.z.into_inner() * d,
             ..p.frame
@@ -45,6 +43,8 @@ pub(crate) fn offset_surface(s: &FaceSurface, d: f64) -> Option<FaceSurface> {
             c.radius += d / c.half_angle.cos();
             FaceSurface::Cone(c)
         }
+        // Offsetting a free-form surface is not supported yet.
+        FaceSurface::Nurbs(_) => return None,
     })
 }
 

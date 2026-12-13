@@ -534,13 +534,7 @@ const COMMANDS: &[Builder] = &[
         "MODIFY",
         feature(
             F::Fillet,
-            &[
-                many("Edges", &[K::Edge, K::Face]),
-                choice("Radius Type", &["Constant", "Chord Length", "Variable"], 0),
-                len("Radius", "2 mm"),
-                toggle("Tangent Chain", true),
-                choice("Corner Type", &["Rolling Ball", "Setback"], 0),
-            ],
+            &[many("Edges", &[K::Edge, K::Face]), len("Radius", "2 mm")],
         ),
     )
     .promoted()
@@ -561,7 +555,8 @@ const COMMANDS: &[Builder] = &[
                     0,
                 ),
                 len("Distance", "1 mm"),
-                toggle("Tangent Chain", true),
+                len("Distance 2", "1 mm"),
+                ang("Angle", "45 deg"),
             ],
         ),
     )
@@ -577,8 +572,8 @@ const COMMANDS: &[Builder] = &[
             F::Shell,
             &[
                 many("Faces/Body", &[K::Face, K::Body]),
-                len("Inside Thickness", "2 mm"),
-                choice("Direction", &["Inside", "Outside", "Both"], 0),
+                len("Thickness", "2 mm"),
+                choice("Direction", &["Inside", "Outside"], 0),
             ],
         ),
     )
@@ -591,14 +586,16 @@ const COMMANDS: &[Builder] = &[
         SOLID,
         "MODIFY",
         feature(
-            F::Other,
+            F::Draft,
             &[
                 one("Pull Direction", PLANE),
                 many("Faces", &[K::Face]),
                 ang("Angle", "1 deg"),
+                toggle("Flip", false),
             ],
         ),
-    ),
+    )
+    .tip("Tilts faces so the part can be pulled from a mold."),
     spec(
         "scale",
         "Scale",
