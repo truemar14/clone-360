@@ -165,6 +165,8 @@ pub struct Shell {
     pending_tool: Option<Tool>,
     about: about::AboutState,
     exchange: exchange::ExchangeState,
+    /// The section view kept after Section Analysis, until removed.
+    section: Option<command::SectionDef>,
 }
 
 impl Default for Shell {
@@ -217,6 +219,7 @@ impl Shell {
             pending_tool: None,
             about: about::AboutState::default(),
             exchange: exchange::ExchangeState::default(),
+            section: None,
         }
     }
 
@@ -225,6 +228,7 @@ impl Shell {
     pub fn replace_document(&mut self, document: Document, name: &str) {
         self.cancel_active();
         self.reset_exchange();
+        self.section = None;
         self.selection.clear();
         self.sketch = None;
         self.plane_pick = None;
@@ -466,34 +470,41 @@ impl Shell {
             self.start_sketch(ctx, plane);
             return;
         }
-        let extent = self
+        // The same size the scene draws planes at, so the squares match.
+        let extent = crate::scene_sync::display_size(&self.regen);
+        let construction = self
             .regen
-            .bodies
+            .planes
             .iter()
-            .map(|b| {
-                let bb = b.solid.bounding_box();
-                [bb.min.x, bb.min.y, bb.min.z, bb.max.x, bb.max.y, bb.max.z]
-                    .into_iter()
-                    .fold(0.0_f64, |m, v| m.max(v.abs()))
-            })
-            .fold(40.0_f64, f64::max);
-        self.plane_pick = Some(PlanePick::new(extent * 1.1));
+            .filter(|(f, _)| self.design.is_visible(crate::design::feature_node(**f)))
+            .map(|(f, p)| (*f, *p))
+            .collect();
+        self.plane_pick = Some(
+            PlanePick::new(extent, self.document.root_component()).with_construction(construction),
+        );
         // A leftover message would hide the "select a plane" prompt.
         self.message = None;
     }
 
-    /// An origin plane picked in the browser, if any.
+    /// An origin or construction plane picked in the browser, if any.
     fn selected_plane(&self) -> Option<c360_model::PlaneRef> {
-        self.selection
-            .selected()
-            .iter()
-            .find_map(|e| match crate::design::origin_item(e.id)? {
-                crate::design::OriginItem::Plane(plane) => Some(c360_model::PlaneRef::Origin {
+        self.selection.selected().iter().find_map(|e| {
+            if e.kind != crate::selection::EntityKind::Construction {
+                return None;
+            }
+            if let Some(crate::design::OriginItem::Plane(plane)) = crate::design::origin_item(e.id)
+            {
+                return Some(c360_model::PlaneRef::Origin {
                     component: self.document.root_component(),
                     plane,
-                }),
-                _ => None,
-            })
+                });
+            }
+            let f = crate::design::node_feature(e.id)?;
+            self.regen
+                .planes
+                .contains_key(&f)
+                .then_some(c360_model::PlaneRef::Construction(f))
+        })
     }
 
     /// Add a sketch on `plane` and open it.
@@ -593,10 +604,6 @@ impl Shell {
         let ctx = ui.ctx().clone();
         if let Some(pick) = &mut self.plane_pick {
             if let Some(plane) = pick.frame(ui, response, clicked, view) {
-                let plane = c360_model::PlaneRef::Origin {
-                    component: self.document.root_component(),
-                    plane,
-                };
                 self.start_sketch(&ctx, plane);
             } else if let Some(plane) = self.selected_plane() {
                 self.selection.clear();
@@ -704,6 +711,9 @@ impl Shell {
         self.sync();
         match result {
             Ok(()) => {
+                if let Some(section) = cmd.section(&self.regen) {
+                    self.section = Some(section);
+                }
                 if let Some(m) = message {
                     self.notify(ctx, m);
                 }
@@ -714,6 +724,27 @@ impl Shell {
                 self.active = Some(cmd);
             }
         }
+    }
+
+    /// The cut to show in the viewport: the running command's, else the kept one.
+    pub fn section_plane(&self) -> Option<c360_render::SectionPlane> {
+        let running = self.active.as_ref().and_then(|c| c.section(&self.regen));
+        running
+            .or_else(|| self.section.clone())?
+            .resolve(&self.regen)
+    }
+
+    /// Whether a Section Analysis is kept on and still cuts: a section on a face that an
+    /// edit removed cuts nothing until the face comes back.
+    pub fn has_section(&self) -> bool {
+        self.section
+            .as_ref()
+            .is_some_and(|s| s.resolve(&self.regen).is_some())
+    }
+
+    /// Remove the kept Section Analysis.
+    pub fn clear_section(&mut self) {
+        self.section = None;
     }
 
     /// Cancel the running command, if any.

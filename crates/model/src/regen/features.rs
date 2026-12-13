@@ -26,7 +26,7 @@ use crate::feature::{
     SweepFeature, SweepOrientation, ThreadFeature, ThreadSpec,
 };
 use crate::ids::{BodyId, ComponentId, FeatureId};
-use crate::naming::{FaceKey, FaceRole, GeneratedRole, PointRef};
+use crate::naming::{FaceKey, FaceRole, GeneratedRole};
 
 /// The tool solids a feature combined with the bodies, kept for patterns and mirrors.
 #[derive(Debug, Clone)]
@@ -302,25 +302,6 @@ impl Regen<'_> {
         let tool = distinct_sides(names::swept(id, out.solid, &out.history));
         warnings.extend(self.combine(id, component, l.operation, &l.targets, vec![tool])?);
         Ok(warnings)
-    }
-
-    /// A point reference in model space.
-    fn point(&self, r: &PointRef) -> Result<Point3, String> {
-        match r {
-            PointRef::Origin(_) => Ok(Point3::origin()),
-            PointRef::SketchPoint { sketch, point } => {
-                let g = self
-                    .out
-                    .sketches
-                    .get(sketch)
-                    .ok_or("the sketch with the point did not compute")?;
-                g.point(*point)
-                    .map(|p| g.to_world(p))
-                    .ok_or_else(|| "a point no longer exists".to_string())
-            }
-            PointRef::Construction(_) => Err("construction points are not supported yet".into()),
-            PointRef::Vertex(_) => Err("holes at body vertices are not supported yet".into()),
-        }
     }
 
     pub(super) fn hole(

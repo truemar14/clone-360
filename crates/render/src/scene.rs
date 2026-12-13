@@ -458,6 +458,29 @@ pub struct Scene {
     pub(crate) curve_sets: BTreeMap<CurveSetId, CurveSetEntry>,
     /// Selected and hovered items.
     pub selection: Selection,
+    /// Instances drawn but skipped by picking.
+    unpickable: BTreeSet<InstanceId>,
+    /// Instances a section plane leaves whole (construction planes, sketch profiles).
+    uncut: BTreeSet<InstanceId>,
+    /// A section plane cutting the bodies (Section Analysis), if any.
+    pub section: Option<SectionPlane>,
+}
+
+/// A plane that cuts the bodies away on one side: what lies on the side `normal` points
+/// to is neither drawn nor picked, and the cut shows the solid's inside.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SectionPlane {
+    /// A point on the plane.
+    pub point: DVec3,
+    /// Unit normal, pointing into the half that is cut away.
+    pub normal: DVec3,
+}
+
+impl SectionPlane {
+    /// Whether `p` lies in the cut-away half.
+    pub fn removes(&self, p: DVec3) -> bool {
+        (p - self.point).dot(self.normal) > 0.0
+    }
 }
 
 impl Scene {
@@ -571,6 +594,8 @@ impl Scene {
     pub fn remove_instance(&mut self, id: InstanceId) {
         self.touch();
         self.instances.remove(&id);
+        self.unpickable.remove(&id);
+        self.uncut.remove(&id);
         let refers = |item: &SceneItem| match *item {
             SceneItem::Body(i)
             | SceneItem::Face { instance: i, .. }
@@ -604,6 +629,41 @@ impl Scene {
         if let Some(entry) = self.curve_sets.get_mut(&id) {
             entry.visible = visible;
         }
+    }
+
+    /// Whether a curve set is shown (`None` if there is no such set).
+    pub fn curves_visible(&self, id: CurveSetId) -> Option<bool> {
+        self.curve_sets.get(&id).map(|entry| entry.visible)
+    }
+
+    /// Let picking find an instance (the default) or skip it while it stays drawn, as
+    /// for a translucent plane in front of the faces a click is meant for.
+    pub fn set_pickable(&mut self, id: InstanceId, pickable: bool) {
+        if pickable {
+            self.unpickable.remove(&id);
+        } else {
+            self.unpickable.insert(id);
+        }
+    }
+
+    /// Let a section plane cut an instance (the default, for bodies) or leave it whole,
+    /// as for construction planes and sketch profiles.
+    pub fn set_sectioned(&mut self, id: InstanceId, sectioned: bool) {
+        if sectioned {
+            self.uncut.remove(&id);
+        } else {
+            self.uncut.insert(id);
+        }
+    }
+
+    /// Whether a section plane cuts an instance.
+    pub fn is_sectioned(&self, id: InstanceId) -> bool {
+        !self.uncut.contains(&id)
+    }
+
+    /// Whether picking considers an instance.
+    pub fn is_pickable(&self, id: InstanceId) -> bool {
+        !self.unpickable.contains(&id)
     }
 
     /// Remove a curve set.

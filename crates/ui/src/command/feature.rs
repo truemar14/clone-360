@@ -1,4 +1,5 @@
-//! Extrude and Revolve: dialogs that build real timeline features, with a live preview.
+//! Extrude, Revolve and construction geometry: dialogs that build real timeline
+//! features, with a live preview.
 //!
 //! The command opens a history group when it starts. While its inputs are valid, the
 //! feature is added to (or, when editing, updated in) the document, so the viewport
@@ -16,6 +17,10 @@ use super::{Command, CommandContext, CommandError, CommandSpec, DialogCommand};
 use crate::design::{self, DesignView, Health, sentence};
 use crate::selection::{EntityKind, EntityRef, PickMode};
 
+mod construct;
+pub use construct::command_for as construction_command;
+pub(crate) use construct::plane_ref;
+
 /// Which feature the command builds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FeatureType {
@@ -23,16 +28,47 @@ pub enum FeatureType {
     Extrude,
     /// Revolve.
     Revolve,
+    /// Offset Plane.
+    OffsetPlane,
+    /// Plane at Angle.
+    PlaneAtAngle,
+    /// Midplane.
+    Midplane,
+    /// Plane Through Three Points.
+    PlaneThreePoints,
+    /// Axis Through Two Points.
+    AxisTwoPoints,
+    /// Axis Through Two Planes.
+    AxisTwoPlanes,
+    /// Point Through Three Planes.
+    PointThreePlanes,
+    /// Point at Edge and Plane.
+    PointAxisPlane,
+    /// Axis Through Cylinder/Cone/Torus.
+    AxisAlong,
 }
 
 impl FeatureType {
     /// The feature type a command id builds, if it is one of these.
     pub fn for_command(id: &str) -> Option<Self> {
-        match id {
-            "extrude" => Some(Self::Extrude),
-            "revolve" => Some(Self::Revolve),
-            _ => None,
-        }
+        Some(match id {
+            "extrude" => Self::Extrude,
+            "revolve" => Self::Revolve,
+            "offset_plane" => Self::OffsetPlane,
+            "plane_at_angle" => Self::PlaneAtAngle,
+            "midplane" => Self::Midplane,
+            "plane_through_three_points" => Self::PlaneThreePoints,
+            "axis_through_two_points" => Self::AxisTwoPoints,
+            "axis_through_two_planes" => Self::AxisTwoPlanes,
+            "point_through_three_planes" => Self::PointThreePlanes,
+            "point_at_edge_and_plane" => Self::PointAxisPlane,
+            "axis_through_cylinder" => Self::AxisAlong,
+            _ => return None,
+        })
+    }
+
+    fn is_construction(self) -> bool {
+        !matches!(self, Self::Extrude | Self::Revolve)
     }
 }
 
@@ -127,7 +163,14 @@ impl FeatureCommand {
         let (kind, profiles) = match &feature.kind {
             FeatureKind::Extrude(e) => (FeatureType::Extrude, &e.profiles),
             FeatureKind::Revolve(r) => (FeatureType::Revolve, &r.profiles),
-            _ => return None,
+            other => {
+                let mut cmd = Self::new(spec, FeatureType::Extrude);
+                cmd.kind = cmd.prefill_construction(other, doc, regen)?;
+                cmd.editing = Some(id);
+                cmd.preview = Some(id);
+                cmd.base = Some(other.clone());
+                return Some(cmd);
+            }
         };
         let mut cmd = Self::new(spec, kind);
         cmd.editing = Some(id);
@@ -217,12 +260,12 @@ impl FeatureCommand {
         self.form.set_text(field, expression);
     }
 
-    fn label(&self) -> &'static str {
-        match (self.kind, self.editing.is_some()) {
-            (FeatureType::Extrude, false) => "Extrude",
-            (FeatureType::Revolve, false) => "Revolve",
-            (FeatureType::Extrude, true) => "Edit Extrude",
-            (FeatureType::Revolve, true) => "Edit Revolve",
+    fn label(&self) -> String {
+        let name = self.form.spec().name;
+        if self.editing.is_some() {
+            format!("Edit {name}")
+        } else {
+            name.to_owned()
         }
     }
 
@@ -281,6 +324,9 @@ impl FeatureCommand {
 
     /// Build the feature definition from the dialog.
     fn build(&mut self, cx: &mut CommandContext<'_>) -> Result<FeatureKind, String> {
+        if self.kind.is_construction() {
+            return self.build_construction(cx);
+        }
         match self.kind {
             FeatureType::Extrude => {
                 let profiles = self.profiles(cx.regen, ex::PROFILE);
@@ -369,6 +415,7 @@ impl FeatureCommand {
                     targets,
                 }))
             }
+            _ => unreachable!("construction features are built above"),
         }
     }
 
@@ -494,7 +541,7 @@ impl Command for FeatureCommand {
     }
 
     fn begin(&mut self, cx: &mut CommandContext<'_>) {
-        cx.document.begin_group(self.label());
+        cx.document.begin_group(&self.label());
         if let Some(id) = self.editing {
             // Roll back to just after the feature, as Fusion does while editing.
             let marker = cx.document.marker();
@@ -511,7 +558,9 @@ impl Command for FeatureCommand {
             }
             self.applied = Some(self.form.inputs_key());
             self.initial = self.applied.clone();
-        } else if let Some(only) = preselected_profile(cx) {
+        } else if !self.kind.is_construction()
+            && let Some(only) = preselected_profile(cx)
+        {
             // One profile in sight (or in the selected sketch): pick it, as Fusion does.
             cx.selection.clear();
             cx.selection.pick(only, PickMode::Add);

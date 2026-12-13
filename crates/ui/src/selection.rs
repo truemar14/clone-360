@@ -191,6 +191,11 @@ impl Selection {
         self.command_filter.unwrap_or(self.user_filter)
     }
 
+    /// The filter of the command that is picking, if one is.
+    pub fn command_filter(&self) -> Option<SelectionFilter> {
+        self.command_filter
+    }
+
     /// The user's own filter (Select ▸ Selection Filters).
     pub fn user_filter_mut(&mut self) -> &mut SelectionFilter {
         &mut self.user_filter

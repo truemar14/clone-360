@@ -588,7 +588,14 @@ impl DesignView {
             let kind = feature_kind(&n.feature.kind);
             let row = match kind {
                 FeatureKind::Sketch => Some((&mut sketches, NodeKind::Sketch)),
-                FeatureKind::Construction => Some((&mut construction, NodeKind::Plane)),
+                FeatureKind::Construction => Some((
+                    &mut construction,
+                    match &n.feature.kind {
+                        c360_model::FeatureKind::ConstructionAxis(_) => NodeKind::Axis,
+                        c360_model::FeatureKind::ConstructionPoint(_) => NodeKind::Point,
+                        _ => NodeKind::Plane,
+                    },
+                )),
                 _ => None,
             };
             let node = row.map(|(folder, node_kind)| {

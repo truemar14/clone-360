@@ -152,6 +152,8 @@ struct FrameUniform {
     grid_major: [f32; 4],
     silhouette: [f32; 4],
     depth: [f32; 4],
+    section: [f32; 4],
+    section_cap: [f32; 4],
 }
 
 /// Per-draw uniforms for lines and the ViewCube, padded to the dynamic-offset alignment.
@@ -177,10 +179,15 @@ struct InstanceRaw {
     flags: [u32; 4],
 }
 
+/// Colour of the cut faces of a section view.
+const SECTION_CAP: [f32; 3] = [0.86, 0.45, 0.33];
+
 const FLAG_SELECTED: u32 = 1;
 const FLAG_HOVERED: u32 = 2;
 const FLAG_HIGHLIGHT: u32 = 4;
 const FLAG_MIRRORED: u32 = 8;
+/// The instance is not cut by the section plane.
+const FLAG_UNCUT: u32 = 16;
 
 #[derive(Debug)]
 struct GpuMesh {
@@ -253,6 +260,8 @@ enum MeshPipe {
     Opaque,
     Transparent,
     Highlight,
+    /// Highlight over a transparent body, pushed back like the body itself.
+    HighlightBehind,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -300,6 +309,7 @@ pub struct ViewportRenderer {
     mesh_opaque: wgpu::RenderPipeline,
     mesh_transparent: wgpu::RenderPipeline,
     mesh_highlight: wgpu::RenderPipeline,
+    mesh_highlight_behind: wgpu::RenderPipeline,
     lines: wgpu::RenderPipeline,
     grid: wgpu::RenderPipeline,
     cube: wgpu::RenderPipeline,
@@ -505,13 +515,28 @@ impl ViewportRenderer {
             depth(true, ge),
             None,
         );
+        // Transparent bodies (construction planes, ghosted bodies) are pushed slightly
+        // away from the eye, so an opaque face lying in the same plane hides them evenly
+        // instead of z-fighting with them in stripes. The depth buffer is reversed, so
+        // "away" is a negative bias.
+        let behind = || {
+            let mut state = depth(false, ge);
+            if let Some(state) = state.as_mut() {
+                state.bias = wgpu::DepthBiasState {
+                    constant: -4,
+                    slope_scale: -2.0,
+                    clamp: 0.0,
+                };
+            }
+            state
+        };
         let mesh_transparent = pipeline(
             "c360 mesh transparent",
             "vs_mesh",
             "fs_mesh",
             &mesh_buffers,
             triangles,
-            depth(false, ge),
+            behind(),
             blend,
         );
         let mesh_highlight = pipeline(
@@ -521,6 +546,15 @@ impl ViewportRenderer {
             &mesh_buffers,
             triangles,
             depth(false, ge),
+            blend,
+        );
+        let mesh_highlight_behind = pipeline(
+            "c360 mesh highlight behind",
+            "vs_mesh",
+            "fs_mesh",
+            &mesh_buffers,
+            triangles,
+            behind(),
             blend,
         );
         const LINE_ATTRS: [wgpu::VertexAttribute; 2] =
@@ -611,6 +645,7 @@ impl ViewportRenderer {
             mesh_opaque,
             mesh_transparent,
             mesh_highlight,
+            mesh_highlight_behind,
             lines,
             grid,
             cube,
@@ -904,6 +939,7 @@ impl ViewportRenderer {
                         MeshPipe::Opaque => &self.mesh_opaque,
                         MeshPipe::Transparent => &self.mesh_transparent,
                         MeshPipe::Highlight => &self.mesh_highlight,
+                        MeshPipe::HighlightBehind => &self.mesh_highlight_behind,
                     });
                     pass.set_vertex_buffer(0, gpu.vertices.slice(..));
                     pass.set_vertex_buffer(1, self.instance_buffer.buffer.slice(..));
@@ -1113,6 +1149,15 @@ impl<'a> FrameBuilder<'a> {
             grid_minor: rgba(grid_color, minor_fade.clamp(0.0, 1.0) as f32),
             grid_major: rgba(major_color, 1.0),
             silhouette: rgba(linear(opts.edge_color), if silhouettes { 0.9 } else { 0.0 }),
+            section: match self.input.scene.section {
+                Some(plane) => {
+                    let n = rot(plane.normal);
+                    let p = self.view.transform_point3(plane.point);
+                    v4(n, -n.dot(p) as f32)
+                }
+                None => [0.0; 4],
+            },
+            section_cap: rgba(linear(SECTION_CAP), 1.0),
             depth: [
                 self.depth.near as f32,
                 self.depth.near as f32,
@@ -1157,6 +1202,7 @@ impl<'a> FrameBuilder<'a> {
             model_view: DMat4,
             style: &'s crate::scene::BodyStyle,
             depth: f64,
+            uncut: u32,
         }
         let mut visible = Vec::new();
         for (id, inst) in scene.instances() {
@@ -1173,6 +1219,11 @@ impl<'a> FrameBuilder<'a> {
                 model_view,
                 style: &inst.style,
                 depth: -model_view.w_axis.z,
+                uncut: if scene.is_sectioned(id) {
+                    0
+                } else {
+                    FLAG_UNCUT
+                },
             });
         }
 
@@ -1188,7 +1239,7 @@ impl<'a> FrameBuilder<'a> {
             };
             rgba(color, v.style.opacity.clamp(0.0, 1.0))
         };
-        let body_flags = |v: &Visible<'_>| state(SceneItem::Body(v.id)).unwrap_or(0);
+        let body_flags = |v: &Visible<'_>| state(SceneItem::Body(v.id)).unwrap_or(0) | v.uncut;
 
         // Opaque bodies: one instanced draw per mesh.
         if shaded {
@@ -1232,6 +1283,11 @@ impl<'a> FrameBuilder<'a> {
             let mesh = &meshes[&v.mesh];
             if draw_edges(v) && mesh.edges.is_some() {
                 let slot = out.body(v.model_view, edge_color, [1.0, 0.0, 0.0, 0.0], target);
+                // Body edges are cut by a section plane, unless their instance is left
+                // whole; curves are not.
+                if v.uncut == 0 {
+                    out.bodies[slot as usize].target[2] = 1.0;
+                }
                 out.lines(
                     slot,
                     LineSource::Edges(v.mesh),
@@ -1306,14 +1362,14 @@ impl<'a> FrameBuilder<'a> {
                     out.instances.push(instance_raw(
                         v.model_view,
                         rgba(color, alpha),
-                        FLAG_HIGHLIGHT,
+                        FLAG_HIGHLIGHT | v.uncut,
                     ));
-                    out.mesh(
-                        MeshPipe::Highlight,
-                        v.mesh,
-                        range_of(range),
-                        start..start + 1,
-                    );
+                    let pipe = if v.style.opacity < 0.999 {
+                        MeshPipe::HighlightBehind
+                    } else {
+                        MeshPipe::Highlight
+                    };
+                    out.mesh(pipe, v.mesh, range_of(range), start..start + 1);
                 }
                 SceneItem::Edge { instance, edge } => {
                     let Some(v) = find(instance) else { continue };
@@ -1326,6 +1382,10 @@ impl<'a> FrameBuilder<'a> {
                         [3.0, 4e-4, 0.0, 0.0],
                         target,
                     );
+                    // A highlighted edge is cut like the edge itself.
+                    if v.uncut == 0 {
+                        out.bodies[slot as usize].target[2] = 1.0;
+                    }
                     out.lines(
                         slot,
                         LineSource::Edges(v.mesh),
@@ -1353,6 +1413,9 @@ impl<'a> FrameBuilder<'a> {
                         [7.0, 1e-3, 0.0, 0.0],
                         target,
                     );
+                    if v.uncut == 0 {
+                        out.bodies[slot as usize].target[2] = 1.0;
+                    }
                     out.lines(slot, LineSource::Overlay, start..start + 1);
                 }
                 SceneItem::Curve { set, curve } => {
@@ -1441,8 +1504,8 @@ mod tests {
 
     #[test]
     fn uniform_layouts_match_the_shader() {
-        // 2 matrices + 16 vec4 in the WGSL `Frame` struct.
-        assert_eq!(std::mem::size_of::<FrameUniform>(), 2 * 64 + 16 * 16);
+        // 2 matrices + 18 vec4 in the WGSL `Frame` struct.
+        assert_eq!(std::mem::size_of::<FrameUniform>(), 2 * 64 + 18 * 16);
         assert_eq!(std::mem::size_of::<InstanceRaw>(), 144);
         assert_eq!(std::mem::size_of::<GpuVertex>(), 20);
     }

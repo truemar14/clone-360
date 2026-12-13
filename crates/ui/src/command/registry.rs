@@ -1023,6 +1023,33 @@ const COMMANDS: &[Builder] = &[
         feature(F::Construction, &[sel("Points", POINT, 2, Some(2))]),
     ),
     spec(
+        "axis_through_two_planes",
+        "Axis Through Two Planes",
+        i::LINE_SEGMENT,
+        SHARED,
+        "CONSTRUCT",
+        feature(F::Construction, &[sel("Planes", PLANE, 2, Some(2))]),
+    )
+    .tip("Creates a construction axis where two planes meet."),
+    spec(
+        "point_through_three_planes",
+        "Point Through Three Planes",
+        i::DOT_OUTLINE,
+        SHARED,
+        "CONSTRUCT",
+        feature(F::Construction, &[sel("Planes", PLANE, 3, Some(3))]),
+    )
+    .tip("Creates a construction point where three planes meet."),
+    spec(
+        "point_at_edge_and_plane",
+        "Point at Edge and Plane",
+        i::DOT_OUTLINE,
+        SHARED,
+        "CONSTRUCT",
+        feature(F::Construction, &[one("Edge", AXIS), one("Plane", PLANE)]),
+    )
+    .tip("Creates a construction point where a line pierces a plane."),
+    spec(
         "point_at_vertex",
         "Point at Vertex",
         i::DOT_OUTLINE,

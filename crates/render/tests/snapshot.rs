@@ -243,3 +243,28 @@ fn mirrored_bodies_are_lit_like_their_originals_and_wire_bodies_render() {
         "mirrored top face shaded differently: {a:?} vs {b:?}"
     );
 }
+
+#[test]
+fn section_plane_shows_the_cut() {
+    let Some((mut renderer, _)) = renderer() else {
+        return;
+    };
+    let (mut scene, camera) = cube_scene();
+    let before = render(&mut renderer, &scene, &camera, &ViewOptions::default());
+    // Cut away the half towards the camera's right (+X); the centre now looks into
+    // the cube through the cut.
+    scene.section = Some(c360_render::SectionPlane {
+        point: c360_render::glam::DVec3::new(0.0, 10.0, 0.0),
+        normal: c360_render::glam::DVec3::X,
+    });
+    let after = render(&mut renderer, &scene, &camera, &ViewOptions::default());
+    let (b, a) = (before.pixel(W / 2, H / 2), after.pixel(W / 2, H / 2));
+    assert!(
+        i32::from(a[0]) > i32::from(a[2]) + 40,
+        "the cut is not drawn as a cap: {a:?} (was {b:?})"
+    );
+    assert!(
+        i32::from(b[0]) < i32::from(b[2]) + 20,
+        "the uncut cube is grey: {b:?}"
+    );
+}

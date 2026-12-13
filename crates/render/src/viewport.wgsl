@@ -39,6 +39,11 @@ struct Frame {
     silhouette: vec4<f32>,
     // x: perspective near plane, y/z: orthographic near/far, w: line depth bias.
     depth: vec4<f32>,
+    // Section plane in view space: normal (xyz, zero when off) and offset (w). Points
+    // with dot(normal, p) + w > 0 are cut away.
+    section: vec4<f32>,
+    // Colour of the cut faces (rgb).
+    section_cap: vec4<f32>,
 };
 
 // Per-draw data for line draws (bound with a dynamic offset).
@@ -48,7 +53,8 @@ struct Body {
     // x: width in logical points, y: extra depth bias, z: 1 = ignore depth (overlay),
     // w: 1 = model_view already maps to clip space (ViewCube).
     params: vec4<f32>,
-    // xy: size in pixels of the viewport this draw renders into.
+    // xy: size in pixels of the viewport this draw renders into; z: 1 = cut by the
+    // section plane.
     draw_size: vec4<f32>,
 };
 
@@ -59,9 +65,31 @@ struct Body {
 // colour on the CPU; the flags are kept for future effects.
 const FLAG_HIGHLIGHT: u32 = 4u;
 const FLAG_MIRRORED: u32 = 8u;
+const FLAG_UNCUT: u32 = 16u;
 
 fn is_ortho() -> bool {
     return frame.viewport.w > 0.5;
+}
+
+fn section_on() -> bool {
+    return dot(frame.section.xyz, frame.section.xyz) > 0.25;
+}
+
+fn cut_away(view_pos: vec3<f32>) -> bool {
+    // A little slack keeps faces lying on the plane whole instead of speckled.
+    let slack = 1e-3 + 1e-4 * length(view_pos);
+    return section_on() && dot(frame.section.xyz, view_pos) + frame.section.w > slack;
+}
+
+// Whether the eye sits in the cut-away half. Only then can the line of sight to a kept
+// fragment have passed through removed material; otherwise a back face in view is the
+// inside of an open surface, not a cut.
+fn eye_in_cut() -> bool {
+    if is_ortho() {
+        // The eye is at +Z infinity in view space.
+        return frame.section.z > 0.0;
+    }
+    return frame.section.w > 0.0;
 }
 
 // ---------------------------------------------------------------------------------------
@@ -149,12 +177,26 @@ fn shade(base: vec3<f32>, n_in: vec3<f32>, view_pos: vec3<f32>, front: bool) -> 
 
 @fragment
 fn fs_mesh(in: MeshOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    let cut = (in.flags & FLAG_UNCUT) == 0u;
+    if cut && cut_away(in.view_pos) {
+        discard;
+    }
     if (in.flags & FLAG_HIGHLIGHT) != 0u {
         // Face highlight overlay: a translucent tint over the shaded face.
         return in.color;
     }
     // Mirrored instances flip the winding, so the rasteriser's notion of front is inverted.
     let outward = front != ((in.flags & FLAG_MIRRORED) != 0u);
+    if cut && section_on() && eye_in_cut() && !outward && in.color.a > 0.999 {
+        // The inside of a cut solid: draw it as the section's cap, lit as if it faced
+        // the viewer, so the cut reads as one flat colour whatever lies behind it.
+        var towards_eye = vec3<f32>(0.0, 0.0, 1.0);
+        if !is_ortho() {
+            towards_eye = normalize(-in.view_pos);
+        }
+        let cap = shade(frame.section_cap.rgb, towards_eye, in.view_pos, true);
+        return vec4<f32>(cap, 1.0);
+    }
     let lit = shade(in.color.rgb, in.normal, in.view_pos, outward);
     return vec4<f32>(lit, in.color.a);
 }
@@ -172,6 +214,7 @@ struct LineOut {
     // Signed distance from the centre line in pixels, and the half width.
     @location(0) across: f32,
     @location(1) @interpolate(flat) half_width: f32,
+    @location(2) view_pos: vec3<f32>,
 };
 
 fn clip_to_near(p: vec3<f32>, q: vec3<f32>) -> vec3<f32> {
@@ -241,11 +284,20 @@ fn vs_line(in: LineIn, @builtin(vertex_index) vertex: u32) -> LineOut {
     out.position = clip;
     out.across = side * extent;
     out.half_width = half_width;
+    // The cut is tested along the drawn segment, which may have been clipped at the near
+    // plane.
+    out.view_pos = select(a, b, at_b);
+    if !direct {
+        out.view_pos = select(clip_to_near(a, b), clip_to_near(b, a), at_b);
+    }
     return out;
 }
 
 @fragment
 fn fs_line(in: LineOut) -> @location(0) vec4<f32> {
+    if body.draw_size.z > 0.5 && cut_away(in.view_pos) {
+        discard;
+    }
     let coverage = clamp(in.half_width + 0.5 - abs(in.across), 0.0, 1.0);
     if coverage <= 0.0 {
         discard;

@@ -4,13 +4,16 @@
 //! measures on its own (area, length, position, volume), two add the minimum distance,
 //! its components and the angle between them. Properties shows mass properties of the
 //! selected bodies (all visible bodies when none is selected) for a chosen material.
-//! Both draw their result into the viewport through [`Command::overlay`].
+//! Both draw their result into the viewport through [`Command::overlay`]. Section
+//! Analysis cuts the view with a plane through [`Command::section`].
 
 use c360_core_math::{Point3, Vector3};
 use c360_kernel::RustKernel;
 use egui::RichText;
 
-use super::{Command, CommandContext, CommandError, CommandSpec, Overlay};
+use super::{
+    Command, CommandContext, CommandError, CommandSpec, DialogCommand, Overlay, SectionDef,
+};
 use crate::design::{self, DesignView};
 use crate::inspect::{self, MassSummary, Measured, MeshCache, Quantity, Relation};
 use crate::selection::{EntityKind as K, EntityRef, SelectionFilter};
@@ -608,6 +611,124 @@ impl Command for PropertiesCommand {
     }
 }
 
+/// Section Analysis: cut the view with a plane (origin, construction or planar face),
+/// offset along its normal, to see inside the bodies. Nothing changes in the design; the
+/// cut stays after OK until removed from the canvas.
+#[derive(Debug)]
+pub struct SectionCommand {
+    form: DialogCommand,
+    /// The pick the plane and error below were worked out from.
+    pick: Option<EntityRef>,
+    /// The plane reference of that pick, if it is a plane.
+    plane: Option<c360_model::PlaneRef>,
+    /// The Distance field in mm, as last evaluated.
+    offset: f64,
+    error: Option<String>,
+}
+
+mod section_field {
+    pub const PLANE: usize = 0;
+    pub const DISTANCE: usize = 1;
+    pub const FLIP: usize = 2;
+}
+
+impl SectionCommand {
+    /// A Section Analysis command for `spec`.
+    pub fn new(spec: &'static CommandSpec) -> Self {
+        Self {
+            form: DialogCommand::new(spec),
+            pick: None,
+            plane: None,
+            offset: 0.0,
+            error: None,
+        }
+    }
+
+    /// The dialog's fields.
+    pub fn form_mut(&mut self) -> &mut DialogCommand {
+        &mut self.form
+    }
+
+    fn refresh(&mut self, cx: &CommandContext<'_>) {
+        if let Some(v) = self.form.value(section_field::DISTANCE, cx.design) {
+            self.offset = v;
+        }
+        let pick = self.form.picked(section_field::PLANE).first().copied();
+        if self.pick == pick {
+            return;
+        }
+        self.pick = pick;
+        self.error = None;
+        self.plane = pick.and_then(
+            |e| match super::feature::plane_ref(e, cx.document, cx.regen) {
+                Ok(r) if inspect::plane_frame(&r, cx.regen).is_some() => Some(r),
+                Ok(_) => {
+                    self.error = Some("The face is not planar".into());
+                    None
+                }
+                Err(m) => {
+                    self.error = Some(m);
+                    None
+                }
+            },
+        );
+    }
+}
+
+impl Command for SectionCommand {
+    fn spec(&self) -> &'static CommandSpec {
+        self.form.spec()
+    }
+
+    fn begin(&mut self, cx: &mut CommandContext<'_>) {
+        self.form.begin(cx);
+        self.refresh(cx);
+    }
+
+    fn update(&mut self, ui: &mut egui::Ui, cx: &mut CommandContext<'_>) {
+        self.form.update(ui, cx);
+        self.refresh(cx);
+        if let Some(e) = &self.error {
+            ui.colored_label(ui.visuals().error_fg_color, e);
+        }
+    }
+
+    fn hint(&self) -> String {
+        self.form.hint()
+    }
+
+    fn validate(&self, design: &DesignView) -> Result<(), CommandError> {
+        self.form.validate_inputs(design)?;
+        match (&self.plane, &self.error) {
+            (_, Some(e)) => Err(CommandError::Unavailable(e.clone())),
+            (None, _) => Err(CommandError::Unavailable("Select a plane".into())),
+            _ => Ok(()),
+        }
+    }
+
+    fn commit(&mut self, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
+        self.form.sync_selection(cx);
+        self.refresh(cx);
+        self.validate(cx.design)?;
+        DialogCommand::release_selection(cx);
+        *cx.message = Some("Section Analysis is on; remove it from the canvas corner".into());
+        Ok(())
+    }
+
+    fn cancel(&mut self, cx: &mut CommandContext<'_>) {
+        DialogCommand::release_selection(cx);
+    }
+
+    fn section(&self, _regen: &c360_model::Regeneration) -> Option<SectionDef> {
+        let plane = self.plane.as_ref()?;
+        Some(SectionDef {
+            plane: plane.clone(),
+            offset: self.offset,
+            flip: self.form.toggle(section_field::FLIP),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -617,6 +738,7 @@ mod tests {
     use crate::shell::Shell;
     use crate::shell::tests::box_document;
     use c360_model::naming::OriginPlane;
+    use c360_render::glam::DVec3;
 
     fn with_cx<T>(shell: &mut Shell, f: impl FnOnce(&mut CommandContext<'_>) -> T) -> T {
         let mut message = None;
@@ -717,6 +839,78 @@ mod tests {
             crate::shell::tests::render_headless(&mut shell, &ctx, 2);
             shell.cancel_active();
         }
+    }
+
+    #[test]
+    fn section_analysis_cuts_at_the_picked_plane() {
+        let mut shell = Shell::new(box_document(), "Box");
+        let ground = EntityRef::new(
+            K::Construction,
+            origin_node(OriginItem::Plane(OriginPlane::XZ)),
+        );
+        let mut cmd = SectionCommand::new(registry::find("section_analysis").unwrap());
+        with_cx(&mut shell, |cx| cmd.begin(cx));
+        assert!(cmd.section(&shell.regen).is_none(), "nothing picked yet");
+        assert!(cmd.validate(&shell.design).is_err());
+
+        cmd.form_mut()
+            .set_picked(section_field::PLANE, vec![ground], None);
+        cmd.form_mut().set_text(section_field::DISTANCE, "5 mm");
+        cmd.form_mut().set_toggle(section_field::FLIP, true);
+        with_cx(&mut shell, |cx| cmd.refresh(cx));
+        cmd.validate(&shell.design).unwrap();
+        let frame = inspect::plane_frame(
+            &c360_model::PlaneRef::Origin {
+                component: shell.document.root_component(),
+                plane: OriginPlane::XZ,
+            },
+            &shell.regen,
+        )
+        .unwrap();
+        let plane = cmd
+            .section(&shell.regen)
+            .unwrap()
+            .resolve(&shell.regen)
+            .unwrap();
+        let z = frame.z.into_inner();
+        let expect = frame.origin + z * 5.0;
+        assert!((plane.point - DVec3::new(expect.x, expect.y, expect.z)).length() < 1e-12);
+        assert!(
+            (plane.normal + DVec3::new(z.x, z.y, z.z)).length() < 1e-12,
+            "flipped"
+        );
+    }
+
+    #[test]
+    fn a_committed_section_stays_until_removed() {
+        let ctx = egui::Context::default();
+        let mut shell = Shell::new(box_document(), "Box");
+        let ground = EntityRef::new(
+            K::Construction,
+            origin_node(OriginItem::Plane(OriginPlane::XZ)),
+        );
+        shell.run_id(&ctx, "section_analysis");
+        assert!(shell.section_plane().is_none());
+        shell.selection.pick(ground, PickMode::Replace);
+        crate::shell::tests::render_headless(&mut shell, &ctx, 2);
+        assert!(
+            shell.section_plane().is_some(),
+            "the running command previews its cut"
+        );
+        shell.commit_active(&ctx);
+        assert!(shell.active_command().is_none());
+        assert!(shell.has_section());
+        assert!(shell.section_plane().is_some());
+        shell.clear_section();
+        assert!(shell.section_plane().is_none());
+
+        // Cancelling leaves no cut behind.
+        shell.run_id(&ctx, "section_analysis");
+        shell.selection.pick(ground, PickMode::Replace);
+        crate::shell::tests::render_headless(&mut shell, &ctx, 2);
+        shell.cancel_active();
+        assert!(!shell.has_section());
+        assert!(shell.section_plane().is_none());
     }
 
     #[test]
