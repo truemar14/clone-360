@@ -701,6 +701,10 @@ impl Command for ModifyCommand {
             self.form.focus(dr::FACES, cx);
         }
         self.sync_preview(cx);
+        if self.editing.is_some() && self.initial.is_none() {
+            // The stored feature could not be read back; any OK applies the dialog.
+            self.initial = Some(String::new());
+        }
     }
 
     fn update(&mut self, ui: &mut egui::Ui, cx: &mut CommandContext<'_>) {
