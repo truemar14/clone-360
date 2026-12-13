@@ -20,6 +20,7 @@ mod app_bar;
 mod browser;
 mod command_dialog;
 mod dialogs;
+mod exchange;
 mod navbar;
 mod palette;
 mod side_panels;
@@ -163,6 +164,7 @@ pub struct Shell {
     /// A sketch tool to start once the plane is picked.
     pending_tool: Option<Tool>,
     about: about::AboutState,
+    exchange: exchange::ExchangeState,
 }
 
 impl Default for Shell {
@@ -214,6 +216,7 @@ impl Shell {
             plane_pick: None,
             pending_tool: None,
             about: about::AboutState::default(),
+            exchange: exchange::ExchangeState::default(),
         }
     }
 
@@ -315,7 +318,7 @@ impl Shell {
         }
         match crate::design::node_body(e.id) {
             Some(body) if e.kind == crate::selection::EntityKind::Body => {
-                self.regen.body(body).is_some()
+                self.regen.body(body).is_some() || self.regen.mesh(body).is_some()
             }
             _ => self.design.root.find(e.id).is_some() || e.id < crate::design::node::FEATURE,
         }
@@ -805,6 +808,9 @@ impl Shell {
             Action::Open => self.request_file(FileRequest::Open),
             Action::Save => self.request_file(FileRequest::Save),
             Action::SaveAs => self.request_file(FileRequest::SaveAs),
+            Action::Export => self.open_export(ctx, false),
+            Action::Print3d => self.open_export(ctx, true),
+            Action::InsertMesh => self.request_insert_mesh(),
             Action::ToggleConstruction => {
                 match self.with_sketch(ctx, |s, cx| s.toggle_construction(cx)) {
                     Some(true) => {}
@@ -1023,6 +1029,7 @@ impl Shell {
             toolbar::selection_filter_window(self, ctx, viewport);
         }
         dialogs::show(self, ctx, viewport);
+        exchange::show(self, ctx, viewport);
         about::show(self, ctx, viewport);
         palette::show(self, ctx, viewport);
         self.typing = ctx.text_edit_focused();
@@ -1116,6 +1123,31 @@ pub(crate) mod tests {
             name: String::new(),
             component: doc.root_component(),
             kind: c360_model::FeatureKind::Sketch(data),
+        })
+        .unwrap();
+        doc
+    }
+
+    /// [`sketch_document`] with its 40 × 20 mm rectangle extruded 10 mm into a body.
+    pub(crate) fn box_document() -> Document {
+        use c360_model::feature::{BodyOperation, ExtrudeExtent, ExtrudeFeature, ExtrudeStart};
+        let mut doc = sketch_document();
+        let sketch = doc.timeline()[0];
+        let regen = c360_model::regenerate(&doc, &RustKernel);
+        let profile = regen.sketches[&sketch].regions[0].reference.clone();
+        let distance = doc.length("10 mm").unwrap();
+        doc.add_feature(c360_model::Feature {
+            name: String::new(),
+            component: doc.root_component(),
+            kind: c360_model::FeatureKind::Extrude(ExtrudeFeature {
+                profiles: vec![profile],
+                start: ExtrudeStart::Profile,
+                extent: ExtrudeExtent::Distance { distance },
+                flip: false,
+                taper: None,
+                operation: BodyOperation::NewBody,
+                targets: Vec::new(),
+            }),
         })
         .unwrap();
         doc

@@ -647,6 +647,7 @@ dependencies = [
  "c360-kernel",
  "c360-sketch",
  "serde",
+ "serde_json",
  "thiserror 2.0.21",
 ]
 

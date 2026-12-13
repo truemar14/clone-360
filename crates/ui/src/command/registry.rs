@@ -1144,18 +1144,9 @@ const COMMANDS: &[Builder] = &[
         i::POLYGON,
         SHARED,
         "INSERT",
-        feature(
-            F::Other,
-            &[
-                choice("File", &["scan.stl", "part.obj"], 0),
-                choice(
-                    "Unit Type",
-                    &["Millimeter", "Centimeter", "Meter", "Inch", "Foot"],
-                    0,
-                ),
-            ],
-        ),
-    ),
+        action(Action::InsertMesh),
+    )
+    .tip("Adds a mesh body from an STL, OBJ or 3MF file."),
     spec(
         "insert_svg",
         "Insert SVG",
@@ -1604,12 +1595,7 @@ const COMMANDS: &[Builder] = &[
         i::PRINTER,
         UTIL,
         "MAKE",
-        inspect(&[
-            many("Bodies", &[K::Body, K::Component]),
-            choice("Refinement", &["Low", "Medium", "High"], 2),
-            choice("Format", &["3MF", "STL (Binary)", "STL (ASCII)"], 0),
-            toggle("Send to 3D Print Utility", false),
-        ]),
+        action(Action::Print3d),
     )
     .promoted()
     .tip("Exports bodies for 3D printing."),
@@ -2055,6 +2041,15 @@ const COMMANDS: &[Builder] = &[
         "FILE",
         action(Action::SaveAs),
     ),
+    spec(
+        "export",
+        "Export",
+        i::EXPORT,
+        &[],
+        "FILE",
+        action(Action::Export),
+    )
+    .tip("Writes bodies to an STL, OBJ or 3MF file."),
     spec(
         "command_palette",
         "Command Search",

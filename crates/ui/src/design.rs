@@ -42,6 +42,8 @@ pub enum NodeKind {
     Folder,
     /// A solid or surface body.
     Body,
+    /// A triangle-mesh body (Insert Mesh).
+    MeshBody,
     /// A sketch.
     Sketch,
     /// A joint.
@@ -61,6 +63,7 @@ impl NodeKind {
             Self::Point => icons::DOT_OUTLINE,
             Self::Folder => icons::FOLDER_SIMPLE,
             Self::Body => icons::CUBE,
+            Self::MeshBody => icons::POLYGON,
             Self::Sketch => icons::PENCIL_SIMPLE,
             Self::Joint => icons::LINK,
         }
@@ -76,7 +79,7 @@ impl NodeKind {
         match self {
             Self::Component => Some(EntityKind::Component),
             Self::Plane | Self::Axis | Self::Point => Some(EntityKind::Construction),
-            Self::Body => Some(EntityKind::Body),
+            Self::Body | Self::MeshBody => Some(EntityKind::Body),
             Self::Sketch => Some(EntityKind::Sketch),
             Self::Joint => Some(EntityKind::Joint),
             Self::DocumentSettings | Self::NamedViews | Self::Origin | Self::Folder => None,
@@ -127,6 +130,7 @@ impl BrowserNode {
             self.kind,
             NodeKind::Component
                 | NodeKind::Body
+                | NodeKind::MeshBody
                 | NodeKind::Sketch
                 | NodeKind::Plane
                 | NodeKind::Axis
@@ -193,6 +197,8 @@ pub enum FeatureKind {
     Primitive,
     /// Construction plane, axis or point.
     Construction,
+    /// Geometry imported from a file (Insert Mesh).
+    Import,
     /// New component.
     Component,
     /// Joint.
@@ -220,6 +226,7 @@ impl FeatureKind {
             Self::Mirror => icons::FLIP_HORIZONTAL,
             Self::Primitive => icons::CUBE,
             Self::Construction => icons::PARALLELOGRAM,
+            Self::Import => icons::POLYGON,
             Self::Component => icons::PACKAGE,
             Self::Joint => icons::LINK,
             Self::Other => icons::DIAMOND,
@@ -479,6 +486,7 @@ pub fn feature_kind(kind: &c360_model::FeatureKind) -> FeatureKind {
         M::ConstructionPlane(_) | M::ConstructionAxis(_) | M::ConstructionPoint(_) => {
             FeatureKind::Construction
         }
+        M::Import(_) => FeatureKind::Import,
     }
 }
 
@@ -539,6 +547,27 @@ impl DesignView {
             bodies
                 .children
                 .push(BrowserNode::new(body_node(body.id), NodeKind::Body, &name));
+        }
+        for body in &regen.meshes {
+            let name = doc
+                .data()
+                .body_names
+                .get(&body.id)
+                .cloned()
+                .or_else(
+                    || match doc.feature(body.id.feature).map(|n| &n.feature.kind) {
+                        Some(c360_model::FeatureKind::Import(i)) => std::path::Path::new(&i.source)
+                            .file_stem()
+                            .map(|s| s.to_string_lossy().into_owned()),
+                        _ => None,
+                    },
+                )
+                .unwrap_or_else(|| "Mesh".to_owned());
+            bodies.children.push(BrowserNode::new(
+                body_node(body.id),
+                NodeKind::MeshBody,
+                &name,
+            ));
         }
         let mut sketches = BrowserNode::new(node::SKETCHES, NodeKind::Folder, "Sketches");
         let mut construction =
