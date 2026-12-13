@@ -1203,6 +1203,15 @@ const COMMANDS: &[Builder] = &[
     )
     .tip("Adds a mesh body from an STL, OBJ or 3MF file."),
     spec(
+        "import_step",
+        "Import STEP",
+        i::DOWNLOAD_SIMPLE,
+        SHARED,
+        "INSERT",
+        action(Action::ImportStep),
+    )
+    .tip("Adds the exact bodies of a STEP (AP203, AP214, AP242) file."),
+    spec(
         "insert_svg",
         "Insert SVG",
         i::FILE_SVG,
@@ -2116,7 +2125,7 @@ const COMMANDS: &[Builder] = &[
         "FILE",
         action(Action::Export),
     )
-    .tip("Writes bodies to an STL, OBJ or 3MF file."),
+    .tip("Writes bodies to a STEP, STL, OBJ or 3MF file."),
     spec(
         "command_palette",
         "Command Search",

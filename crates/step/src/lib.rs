@@ -53,3 +53,22 @@ pub fn write_step_string(brep: &BrepExchange, options: &WriteOptions) -> Result<
     write_step(brep, &mut out, options)?;
     String::from_utf8(out).map_err(|e| StepError::Invalid(e.to_string()))
 }
+
+/// Read STEP text and convert every solid in it to a kernel body (assemblies flattened,
+/// placements applied). Warnings from reading and from converting are merged. Fails if
+/// no solid could be converted.
+pub fn import_bodies(text: &str) -> Result<topo::ImportResult, StepError> {
+    let read = read_step_str(text)?;
+    let mut result = topo::bodies_from_exchange(&read.brep);
+    let mut warnings = read.warnings;
+    warnings.append(&mut result.warnings);
+    result.warnings = warnings;
+    if result.bodies.is_empty() {
+        let why = result
+            .warnings
+            .first()
+            .map_or_else(|| "it holds no solids".to_string(), Clone::clone);
+        return Err(StepError::Invalid(format!("no body could be read: {why}")));
+    }
+    Ok(result)
+}

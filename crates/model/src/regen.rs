@@ -801,6 +801,12 @@ impl Regen<'_> {
                     mesh: mesh.clone(),
                 });
             }
+            crate::import::ImportPayload::Step(step) => {
+                let decoded = step.bodies()?;
+                let solids = decoded.bodies.iter().map(|(_, s)| s.clone()).collect();
+                self.add_bodies(id, component, solids);
+                return Ok(decoded.warnings.clone());
+            }
         }
         Ok(Vec::new())
     }

@@ -152,12 +152,14 @@ pub enum Action {
     Save,
     /// Save the design to a new file.
     SaveAs,
-    /// Write bodies to a mesh file (File › Export).
+    /// Write bodies to a STEP or mesh file (File › Export).
     Export,
     /// Export bodies for 3D printing (the Export dialog set up for 3MF).
     Print3d,
     /// Add a mesh body from a file.
     InsertMesh,
+    /// Add the exact bodies of a STEP file.
+    ImportStep,
     /// Open the Preferences dialog.
     Preferences,
     /// Show the keyboard shortcut reference.

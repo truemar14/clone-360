@@ -109,6 +109,9 @@ fn file_menu(shell: &mut Shell, ui: &mut egui::Ui) {
     if item(ui, icons::FLOPPY_DISK, "Save As…", "save_as") {
         shell.run_action(&ctx, Action::SaveAs);
     }
+    if item(ui, icons::DOWNLOAD_SIMPLE, "Import STEP…", "import_step") {
+        shell.run_action(&ctx, Action::ImportStep);
+    }
     if item(ui, icons::EXPORT, "Export…", "export") {
         shell.run_action(&ctx, Action::Export);
     }

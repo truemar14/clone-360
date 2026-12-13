@@ -679,6 +679,7 @@ impl FeatureKind {
             FeatureKind::ConstructionPoint(_) => "Point",
             FeatureKind::Import(i) => match i.payload {
                 ImportPayload::Mesh(_) => "Mesh",
+                ImportPayload::Step(_) => "STEP",
             },
         }
     }

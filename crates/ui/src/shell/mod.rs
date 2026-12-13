@@ -866,6 +866,7 @@ impl Shell {
             Action::Export => self.open_export(ctx, false),
             Action::Print3d => self.open_export(ctx, true),
             Action::InsertMesh => self.request_insert_mesh(),
+            Action::ImportStep => self.request_import_step(),
             Action::ToggleConstruction => {
                 match self.with_sketch(ctx, |s, cx| s.toggle_construction(cx)) {
                     Some(true) => {}

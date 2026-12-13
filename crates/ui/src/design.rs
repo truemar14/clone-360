@@ -553,6 +553,7 @@ impl DesignView {
                 .body_names
                 .get(&body.id)
                 .cloned()
+                .or_else(|| doc.imported_body_name(body.id))
                 .unwrap_or_else(|| format!("Body{}", i + 1));
             bodies
                 .children
