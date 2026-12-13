@@ -281,8 +281,9 @@ fn tangent_at_end(body: &Solid, e: EdgeId, at_end: bool) -> Vector3 {
     edge.curve.tangent_at(t).normalize()
 }
 
-/// Whether the faces on either side of `e` meet tangentially there.
-fn is_smooth(body: &Solid, e: EdgeId) -> bool {
+/// Whether the faces on either side of edge `e` meet tangentially there (nothing to
+/// fillet or chamfer). Edges with one face count as smooth.
+pub fn is_smooth(body: &Solid, e: EdgeId) -> bool {
     let fs = body.edge_faces(e);
     if fs.len() < 2 {
         return true;

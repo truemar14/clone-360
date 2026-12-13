@@ -33,6 +33,7 @@ mod up_to;
 
 use c360_core_math::{Frame3, Point3, Similarity3, Tolerance, UnitVector3};
 use c360_topology::{EdgeId, FaceId};
+pub use blend::is_smooth as is_smooth_edge;
 pub use c360_topology::{EntityRef, Solid, ValidityIssue};
 
 pub use mass::{MassProperties, mass_properties_of_mesh};

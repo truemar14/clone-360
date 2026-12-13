@@ -13,7 +13,7 @@ use super::names::{self, Named};
 use super::{Outcome, Regen, kernel_message};
 use crate::feature::{ChamferFeature, ChamferKind, DraftFeature, FilletFeature, ShellFeature};
 use crate::ids::{BodyId, FeatureId};
-use crate::naming::{DerivedRole, TopoRef};
+use crate::naming::{DerivedRole, EntityKey, TopoRef};
 
 /// What a reference list resolved to, body by body.
 type ByBody<T> = BTreeMap<BodyId, Vec<T>>;
@@ -54,6 +54,41 @@ impl Regen<'_> {
         Ok(out)
     }
 
+    /// The edges to fillet or chamfer: edge references, plus every sharp edge of each
+    /// referenced face (picking a face rounds its boundary, as in Fusion).
+    fn blend_edges(
+        &self,
+        refs: &[TopoRef],
+        warnings: &mut Vec<String>,
+    ) -> Result<ByBody<EdgeId>, String> {
+        let (faces, edges): (Vec<TopoRef>, Vec<TopoRef>) = refs
+            .iter()
+            .cloned()
+            .partition(|r| matches!(r.key, EntityKey::Face(_)));
+        let mut out = if edges.is_empty() {
+            ByBody::new()
+        } else {
+            self.group(&edges, "edge", |r| self.out.resolve_edge(r), warnings)?
+        };
+        if !faces.is_empty() {
+            let by_face = self.group(&faces, "face", |r| self.out.resolve_face(r), warnings)?;
+            for (body, faces) in by_face {
+                let Some(b) = self.out.body(body) else {
+                    continue;
+                };
+                let list = out.entry(body).or_default();
+                for f in faces {
+                    for e in b.solid.face_edges(f) {
+                        if !list.contains(&e) && !c360_kernel::is_smooth_edge(&b.solid, e) {
+                            list.push(e);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// Run `op` on every body in `groups` and replace the bodies with the results.
     fn modify<T>(
         &mut self,
@@ -87,12 +122,7 @@ impl Regen<'_> {
             return Err("no edges are selected".into());
         }
         let radius = self.value(f.radius)?;
-        let groups = self.group(
-            &f.edges,
-            "edge",
-            |r| self.out.resolve_edge(r),
-            &mut warnings,
-        )?;
+        let groups = self.blend_edges(&f.edges, &mut warnings)?;
         let (kernel, tol) = (self.kernel, self.tol);
         self.modify(
             id,
@@ -119,12 +149,7 @@ impl Regen<'_> {
                 ChamferSpec::DistanceAngle(self.value(*distance)?, self.value(*angle)?)
             }
         };
-        let groups = self.group(
-            &c.edges,
-            "edge",
-            |r| self.out.resolve_edge(r),
-            &mut warnings,
-        )?;
+        let groups = self.blend_edges(&c.edges, &mut warnings)?;
         let (kernel, tol) = (self.kernel, self.tol);
         self.modify(
             id,
