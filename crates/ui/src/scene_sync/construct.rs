@@ -177,6 +177,7 @@ impl SceneSync {
                 .and_then(|m| scene.add_instance(m, Default::default(), style))
             {
                 Ok(instance) => {
+                    scene.set_sectioned(instance, false);
                     self.construction_quads.insert(instance, node);
                     quad_instance = Some(instance);
                 }

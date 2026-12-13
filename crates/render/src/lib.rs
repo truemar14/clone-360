@@ -43,7 +43,7 @@ pub use navigation::{Modifiers, NavAction, NavigationController, PointerButton};
 pub use picking::{PickHit, PickOptions, pick};
 pub use scene::{
     Aabb, BodyStyle, Curve, CurveSet, CurveSetId, Instance, InstanceId, MeshId, Scene, SceneError,
-    SceneItem, Selection,
+    SceneItem, SectionPlane, Selection,
 };
 pub use viewcube::{CubeRegion, VIEW_CUBE_MARGIN, VIEW_CUBE_SIZE, view_cube_hit, view_cube_rect};
 pub use wgpu;

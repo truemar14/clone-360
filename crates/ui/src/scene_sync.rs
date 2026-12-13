@@ -148,6 +148,7 @@ impl SceneSync {
                     .and_then(|m| scene.add_instance(m, Default::default(), style))
                 {
                     Ok(instance) => {
+                        scene.set_sectioned(instance, false);
                         self.profiles.insert(instance, feature);
                     }
                     Err(e) => log::error!("sketch profiles rejected by the renderer: {e}"),

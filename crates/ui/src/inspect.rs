@@ -233,6 +233,39 @@ pub fn measure(
     }
 }
 
+/// The frame of a plane reference in the current regeneration: an origin plane, a
+/// construction plane, or a planar face (normal pointing out of the body).
+pub fn plane_frame(
+    r: &c360_model::PlaneRef,
+    regen: &Regeneration,
+) -> Option<c360_core_math::Frame3> {
+    match r {
+        c360_model::PlaneRef::Origin { plane, .. } => {
+            Some(c360_model::regen::origin_plane_frame(*plane))
+        }
+        c360_model::PlaneRef::Construction(f) => regen.planes.get(f).copied(),
+        c360_model::PlaneRef::Face(t) => {
+            let (body, face, _) = regen.resolve_face(t)?;
+            let solid = &regen.body(body)?.solid;
+            match solid.face_surface(face)? {
+                c360_topology::geom::FaceSurface::Plane(p) => {
+                    let z = if solid.face(face).same_sense {
+                        p.frame.z
+                    } else {
+                        -p.frame.z
+                    };
+                    c360_core_math::Frame3::new(
+                        p.frame.origin,
+                        z.into_inner(),
+                        p.frame.x.into_inner(),
+                    )
+                }
+                _ => None,
+            }
+        }
+    }
+}
+
 fn point_measure(title: &str, p: Point3) -> Measured {
     Measured {
         title: title.to_owned(),

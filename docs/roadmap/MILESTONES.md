@@ -169,7 +169,7 @@ edges, and the parameter table in `model`. STL export in `io`.
       shows volume, surface area, mass (with a chosen material) and center of
       mass, matching hand calculations on the reference blocks to 6
       significant digits.
-- [ ] Section analysis: cut the view with a plane and see the solid interior.
+- [x] Section analysis: cut the view with a plane and see the solid interior.
 - [x] Selection works for faces, edges, vertices, bodies and features, with a
       selection filter and window/crossing selection.
 - [x] Export a body to binary and ASCII STL with a chosen refinement; the STL

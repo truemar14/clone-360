@@ -10,7 +10,7 @@ use glam::{DMat4, DVec2, DVec3, Vec3};
 
 use crate::bvh::Ray;
 use crate::camera::{Camera, Projection};
-use crate::scene::{GpuSegment, Scene, SceneItem};
+use crate::scene::{GpuSegment, Scene, SceneItem, SectionPlane};
 
 /// Picking tolerances and filters.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -124,6 +124,7 @@ pub fn pick(
 ) -> Option<PickHit> {
     let bounds = scene.bounds()?;
     let (mut origin, dir) = camera.ray(cursor, viewport);
+    let eye = origin;
     if camera.projection == Projection::Orthographic {
         // An orthographic eye can sit inside the model; start the ray behind everything.
         origin -= dir * (2.0 * bounds.radius() + (bounds.center() - origin).length());
@@ -135,24 +136,73 @@ pub fn pick(
         viewport,
     };
 
+    // How far past a section plane geometry still counts as kept: the same slack the
+    // shader allows, so what lies in the plane is drawn and picked alike.
+    let slack = |p: DVec3| 1e-3 + 1e-4 * (p - eye).length();
+    // How far `p` lies inside the cut-away half, beyond that slack (> 0: cut away).
+    let excess = |plane: &SectionPlane, p: DVec3| (p - plane.point).dot(plane.normal) - slack(p);
+    // The stretch of the ray that a section plane leaves standing (all of it without one).
+    let (mut t_lo, mut t_hi) = (0.0_f64, f64::INFINITY);
+    if let Some(plane) = scene.section {
+        let s0 = (origin - plane.point).dot(plane.normal);
+        let k = dir.dot(plane.normal);
+        if k.abs() < 1e-12 {
+            if s0 > slack(plane.point) {
+                t_hi = -1.0;
+            }
+        } else {
+            let t_plane = -s0 / k;
+            let pad = slack(origin + dir * t_plane) / k.abs();
+            if k > 0.0 {
+                t_hi = t_plane + pad;
+            } else {
+                t_lo = (t_plane - pad).max(0.0);
+            }
+        }
+    }
+    let cut = |p: DVec3| scene.section.is_some_and(|plane| excess(&plane, p) > 0.0);
+    // The part of segment a–b that a section plane leaves standing.
+    let kept = |a: DVec3, b: DVec3| -> Option<(DVec3, DVec3)> {
+        let Some(plane) = scene.section else {
+            return Some((a, b));
+        };
+        let (ea, eb) = (excess(&plane, a), excess(&plane, b));
+        match (ea > 0.0, eb > 0.0) {
+            (true, true) => None,
+            (false, false) => Some((a, b)),
+            _ => {
+                let m = a.lerp(b, ea / (ea - eb));
+                Some(if ea > 0.0 { (m, b) } else { (a, m) })
+            }
+        }
+    };
+
     // Nearest face along the ray. Needed even when faces are filtered out, because it
     // decides which edges, vertices and curves are hidden.
     let mut face: Option<Candidate> = None;
     for (id, inst) in scene.instances() {
-        if !inst.style.visible || !scene.is_pickable(id) {
+        // A section plane cuts only the instances it applies to.
+        let (t_lo, t_hi) = if scene.is_sectioned(id) {
+            (t_lo, t_hi)
+        } else {
+            (0.0, f64::INFINITY)
+        };
+        if !inst.style.visible || !scene.is_pickable(id) || t_hi < t_lo {
             continue;
         }
         let Some((m, mesh)) = scene.instance_matrix(inst) else {
             continue;
         };
         let inv = m.inverse();
+        let start = origin + dir * t_lo;
         let local = Ray {
-            origin: inv.transform_point3(origin).as_vec3(),
+            origin: inv.transform_point3(start).as_vec3(),
             dir: inv.transform_vector3(dir).as_vec3(),
         };
-        let t_max = face.map_or(f32::INFINITY, |f| f.param as f32);
+        let t_max = (face.map_or(f64::INFINITY, |f| f.param).min(t_hi) - t_lo) as f32;
         if let Some(hit) = mesh.bvh().intersect(local, t_max) {
-            let point = origin + dir * f64::from(hit.t);
+            let param = t_lo + f64::from(hit.t);
+            let point = origin + dir * param;
             let tri = &mesh.indices[3 * hit.triangle as usize..3 * hit.triangle as usize + 3];
             let [a, b, c] = [0, 1, 2].map(|k| Vec3::from(mesh.vertices[tri[k] as usize].position));
             let local_normal = (b - a).cross(c - a).as_dvec3();
@@ -176,7 +226,7 @@ pub fn pick(
                     normal: Some(normal),
                 },
                 rank: 2,
-                param: f64::from(hit.t),
+                param,
             });
         }
     }
@@ -196,28 +246,35 @@ pub fn pick(
             best = Some(c);
         }
     };
-    let segments =
-        |offer: &mut dyn FnMut(Candidate), m: &DMat4, segs: &[GpuSegment], item: SceneItem| {
-            for s in segs {
-                let a = m.transform_point3(Vec3::from(s.a).as_dvec3());
-                let b = m.transform_point3(Vec3::from(s.b).as_dvec3());
-                let p = ray.closest_on_segment(a, b);
-                let px = ray.pixel_distance(p);
-                if px <= options.edge_tolerance && ray.param(p) > 0.0 && !occluded(p) {
-                    offer(Candidate {
-                        hit: PickHit {
-                            item,
-                            point: p,
-                            depth: ray.depth(p),
-                            pixel_distance: px,
-                            normal: None,
-                        },
-                        rank: 1,
-                        param: ray.param(p),
-                    });
-                }
+    let segments = |offer: &mut dyn FnMut(Candidate),
+                    m: &DMat4,
+                    segs: &[GpuSegment],
+                    item: SceneItem,
+                    sectioned: bool| {
+        for s in segs {
+            let a = m.transform_point3(Vec3::from(s.a).as_dvec3());
+            let b = m.transform_point3(Vec3::from(s.b).as_dvec3());
+            // Only the part of a cut edge that is drawn can be picked.
+            let Some((a, b)) = (if sectioned { kept(a, b) } else { Some((a, b)) }) else {
+                continue;
+            };
+            let p = ray.closest_on_segment(a, b);
+            let px = ray.pixel_distance(p);
+            if px <= options.edge_tolerance && ray.param(p) > 0.0 && !occluded(p) {
+                offer(Candidate {
+                    hit: PickHit {
+                        item,
+                        point: p,
+                        depth: ray.depth(p),
+                        pixel_distance: px,
+                        normal: None,
+                    },
+                    rank: 1,
+                    param: ray.param(p),
+                });
             }
-        };
+        }
+    };
 
     for (id, inst) in scene.instances() {
         if !inst.style.visible || !scene.is_pickable(id) || !(options.edges || options.vertices) {
@@ -243,14 +300,25 @@ pub fn pick(
                     instance: id,
                     edge: range.id,
                 };
-                segments(&mut offer, &m, mesh.edges.segments_of(*range), item);
+                let sectioned = scene.is_sectioned(id);
+                segments(
+                    &mut offer,
+                    &m,
+                    mesh.edges.segments_of(*range),
+                    item,
+                    sectioned,
+                );
             }
         }
         if options.vertices {
             for &(vertex, p) in &mesh.points {
                 let p = m.transform_point3(p.as_dvec3());
                 let px = ray.pixel_distance(p);
-                if px <= options.vertex_tolerance && ray.param(p) > 0.0 && !occluded(p) {
+                if px <= options.vertex_tolerance
+                    && ray.param(p) > 0.0
+                    && !occluded(p)
+                    && !(scene.is_sectioned(id) && cut(p))
+                {
                     offer(Candidate {
                         hit: PickHit {
                             item: SceneItem::Vertex {
@@ -286,6 +354,7 @@ pub fn pick(
                     &m,
                     entry.geometry.lines.segments_of(*range),
                     item,
+                    false,
                 );
             }
         }
@@ -353,6 +422,78 @@ mod tests {
         assert!(pick(&scene, &cam, VP / 2.0, VP, &PickOptions::default()).is_none());
         scene.set_pickable(id, true);
         assert!(pick(&scene, &cam, VP / 2.0, VP, &PickOptions::default()).is_some());
+    }
+
+    #[test]
+    fn a_section_plane_lets_picks_through_the_cut() {
+        for projection in [Projection::Perspective, Projection::Orthographic] {
+            let (mut scene, id) = scene_with_box();
+            let cam = front_camera(projection);
+            // Cut away the front half (towards the camera at +Z).
+            scene.section = Some(SectionPlane {
+                point: DVec3::ZERO,
+                normal: DVec3::Z,
+            });
+            let hit = pick(&scene, &cam, VP / 2.0, VP, &PickOptions::default()).unwrap();
+            // The ray passes the cut and meets the inside of the back face (-Z, face 4).
+            assert_eq!(
+                hit.item,
+                SceneItem::Face {
+                    instance: id,
+                    face: 4
+                },
+                "{projection:?}"
+            );
+            assert!((hit.point.z + 10.0).abs() < 1e-4);
+            // Cut away the back half instead: the front face is picked as usual.
+            scene.section = Some(SectionPlane {
+                point: DVec3::ZERO,
+                normal: -DVec3::Z,
+            });
+            let hit = pick(&scene, &cam, VP / 2.0, VP, &PickOptions::default()).unwrap();
+            assert!((hit.point.z - 10.0).abs() < 1e-4);
+            // Cut away everything.
+            scene.section = Some(SectionPlane {
+                point: DVec3::new(0.0, 0.0, -20.0),
+                normal: DVec3::Z,
+            });
+            assert!(pick(&scene, &cam, VP / 2.0, VP, &PickOptions::default()).is_none());
+
+            // A face lying in the plane is kept, as the shader draws it.
+            scene.section = Some(SectionPlane {
+                point: DVec3::new(0.0, 0.0, 10.0),
+                normal: DVec3::Z,
+            });
+            let hit = pick(&scene, &cam, VP / 2.0, VP, &PickOptions::default()).unwrap();
+            assert!((hit.point.z - 10.0).abs() < 1e-4, "{projection:?}");
+
+            // An edge crossing the plane is picked only on its kept side.
+            scene.section = Some(SectionPlane {
+                point: DVec3::ZERO,
+                normal: DVec3::X,
+            });
+            let near_edge = |x: f64| {
+                let p = cam
+                    .world_to_screen(DVec3::new(x, 10.0, 10.0), VP)
+                    .unwrap()
+                    .truncate();
+                pick(
+                    &scene,
+                    &cam,
+                    p + DVec2::new(0.0, 3.0),
+                    VP,
+                    &PickOptions::default(),
+                )
+            };
+            let kept = near_edge(-5.0).unwrap();
+            assert!(matches!(kept.item, SceneItem::Edge { .. }), "{kept:?}");
+            assert!(kept.point.x < 0.0);
+            let cut = near_edge(5.0);
+            assert!(
+                !cut.is_some_and(|h| matches!(h.item, SceneItem::Edge { .. })),
+                "{cut:?}"
+            );
+        }
     }
 
     #[test]

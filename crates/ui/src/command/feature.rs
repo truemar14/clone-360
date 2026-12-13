@@ -19,6 +19,7 @@ use crate::selection::{EntityKind, EntityRef, PickMode};
 
 mod construct;
 pub use construct::command_for as construction_command;
+pub(crate) use construct::plane_ref;
 
 /// Which feature the command builds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
