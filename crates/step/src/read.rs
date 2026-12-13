@@ -90,6 +90,12 @@ struct Reader<'a> {
     edges: HashMap<u64, EdgeId>,
     faces: HashMap<u64, FaceId>,
     shells: HashMap<(u64, bool), ShellId>,
+    /// Every face and shell read for each STEP id, in any units: the caches above are
+    /// cleared when units change, but colours are matched after everything is read.
+    styled_faces: HashMap<u64, Vec<FaceId>>,
+    styled_shells: HashMap<u64, Vec<ShellId>>,
+    /// Straight poly-loop edges by their (smaller, larger) vertex pair.
+    poly_edges: HashMap<(VertexId, VertexId), EdgeId>,
     solids: HashMap<u64, SolidId>,
     products: HashMap<u64, ProductId>,
     /// Representation id → the product definition it describes.
@@ -113,6 +119,9 @@ impl<'a> Reader<'a> {
             edges: HashMap::new(),
             faces: HashMap::new(),
             shells: HashMap::new(),
+            styled_faces: HashMap::new(),
+            styled_shells: HashMap::new(),
+            poly_edges: HashMap::new(),
             solids: HashMap::new(),
             products: HashMap::new(),
             rep_owner: HashMap::new(),
@@ -497,12 +506,33 @@ impl<'a> Reader<'a> {
         }
         // Older files place components with MAPPED_ITEMs inside the parent representation.
         let mapped: Vec<u64> = ex.ids_of("MAPPED_ITEM").collect();
+        // Which representation lists each mapped item (built once: files can be large).
+        let mut item_owner: HashMap<u64, u64> = HashMap::new();
+        if !mapped.is_empty() {
+            let wanted: std::collections::HashSet<u64> = mapped.iter().copied().collect();
+            for &rep in &ex.order {
+                let Some(Instance::Simple(r)) = ex.get(rep) else {
+                    continue;
+                };
+                if !r.name.contains("REPRESENTATION") {
+                    continue;
+                }
+                for item in r
+                    .params
+                    .get(1)
+                    .and_then(Param::as_list)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Param::as_ref_id)
+                {
+                    if wanted.contains(&item) {
+                        item_owner.entry(item).or_insert(rep);
+                    }
+                }
+            }
+        }
         for id in mapped {
-            let owner_rep = ex.order.iter().copied().find(|&rep| {
-                matches!(ex.get(rep), Some(Instance::Simple(r))
-                    if r.params.get(1).and_then(Param::as_list)
-                        .is_some_and(|l| l.contains(&Param::Ref(id))))
-            });
+            let owner_rep = item_owner.get(&id).copied();
             let r = self.simple(id)?;
             let (Some(map), Some(target)) = (
                 r.params.get(1).and_then(Param::as_ref_id),
@@ -525,8 +555,11 @@ impl<'a> Reader<'a> {
                 Some(&pd) => self.products[&pd],
                 None => {
                     let solids = self.rep_solids(child_rep)?;
-                    let name = self.simple(child_rep)?.params[0]
-                        .as_str()
+                    let name = self
+                        .simple(child_rep)?
+                        .params
+                        .first()
+                        .and_then(Param::as_str)
                         .unwrap_or_default()
                         .to_string();
                     self.out.add_product(Product {
@@ -537,16 +570,24 @@ impl<'a> Reader<'a> {
                     })
                 }
             };
+            // The mapping origin is in the mapped representation's units, the target in
+            // the owner's.
+            self.enter_rep(child_rep)?;
+            let t_origin = self.transform_item(origin)?;
             if let Some(rep) = owner_rep {
                 self.enter_rep(rep)?;
             }
-            let t_origin = self.transform_item(origin)?;
             let t_target = self.transform_item(target)?;
             self.out.occurrences.push(Occurrence {
                 parent: self.products[&parent_pd],
                 child,
                 placement: t_target * t_origin.inverse(),
-                name: r.params[0].as_str().unwrap_or_default().to_string(),
+                name: r
+                    .params
+                    .first()
+                    .and_then(Param::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
             });
         }
         Ok(())
@@ -583,7 +624,15 @@ impl<'a> Reader<'a> {
             ) else {
                 return Err(invalid("incomplete ITEM_DEFINED_TRANSFORMATION"));
             };
-            let (ta, tb) = (self.transform_item(a)?, self.transform_item(b)?);
+            // Each item is in the units of its own representation (rep_1, rep_2).
+            if let Some(r) = rep1 {
+                self.enter_rep(r)?;
+            }
+            let ta = self.transform_item(a)?;
+            if let Some(r) = rep2 {
+                self.enter_rep(r)?;
+            }
+            let tb = self.transform_item(b)?;
             tb * ta.inverse()
         } else {
             self.transform_item(op)?
@@ -689,15 +738,14 @@ impl<'a> Reader<'a> {
             };
             if let Some(&s) = self.solids.get(&item) {
                 self.out.solids[s.index()].color = Some(color);
-            } else if let Some(&f) = self.faces.get(&item) {
-                self.out.faces[f.index()].color = Some(color);
-            } else if let Some(s) = self
-                .shells
-                .get(&(item, true))
-                .and_then(|sh| shell_owner.get(sh))
-                .copied()
-            {
-                self.out.solids[s.index()].color = Some(color);
+            } else if let Some(faces) = self.styled_faces.get(&item) {
+                for f in faces {
+                    self.out.faces[f.index()].color = Some(color);
+                }
+            } else if let Some(shells) = self.styled_shells.get(&item) {
+                for s in shells.iter().filter_map(|sh| shell_owner.get(sh)) {
+                    self.out.solids[s.index()].color = Some(color);
+                }
             }
         }
     }
@@ -783,7 +831,12 @@ impl<'a> Reader<'a> {
                 .ok_or_else(|| invalid(format!("#{id}: degenerate placement")));
         }
         if let Some(r) = inst.record("AXIS2_PLACEMENT_2D") {
-            let origin = self.point(r.params[1].as_ref_id().unwrap_or(0))?;
+            let origin = self.point(
+                r.params
+                    .get(1)
+                    .and_then(Param::as_ref_id)
+                    .ok_or_else(|| invalid(format!("#{id}: placement without location")))?,
+            )?;
             let x = self.opt_direction(r.params.get(2))?;
             return Frame::new(origin, Vector3::z(), x)
                 .ok_or_else(|| invalid(format!("#{id}: degenerate placement")));
@@ -1271,21 +1324,11 @@ impl<'a> Reader<'a> {
 
     /// The straight edge between two poly-loop vertices, shared by both faces using it.
     fn poly_edge(&mut self, a: VertexId, b: VertexId) -> OrientedEdge {
-        if let Some(i) = self
-            .out
-            .edges
-            .iter()
-            .position(|e| (e.start == b && e.end == a) || (e.start == a && e.end == b))
-            .filter(|&i| {
-                matches!(
-                    self.out.curves[self.out.edges[i].curve.index()],
-                    Curve::Line { .. }
-                )
-            })
-        {
+        let key = if a.0 <= b.0 { (a, b) } else { (b, a) };
+        if let Some(&e) = self.poly_edges.get(&key) {
             return OrientedEdge {
-                edge: EdgeId(i as u32),
-                forward: self.out.edges[i].start == a,
+                edge: e,
+                forward: self.out.edges[e.index()].start == a,
             };
         }
         let (pa, pb) = (self.out.vertices[a.index()], self.out.vertices[b.index()]);
@@ -1300,6 +1343,7 @@ impl<'a> Reader<'a> {
             curve,
             same_sense: true,
         });
+        self.poly_edges.insert(key, edge);
         OrientedEdge {
             edge,
             forward: true,
@@ -1364,6 +1408,7 @@ impl<'a> Reader<'a> {
             color: None,
         });
         self.faces.insert(id, f);
+        self.styled_faces.entry(id).or_default().push(f);
         Ok(f)
     }
 
@@ -1433,6 +1478,7 @@ impl<'a> Reader<'a> {
         }
         let s = self.out.add_shell(Shell { faces, closed });
         self.shells.insert((id, !reversed), s);
+        self.styled_shells.entry(id).or_default().push(s);
         Ok(s)
     }
 

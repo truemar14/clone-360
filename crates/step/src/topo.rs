@@ -78,18 +78,28 @@ pub fn exchange_from_bodies(
             };
             let mut ex = Exporter::new(body.solid, &mut out);
             let mut shells = Vec::new();
+            let mut all_closed = true;
             for &sh in &lump.shells {
-                shells.push(ex.shell(sh)?);
+                let closed = shell_is_closed(body.solid, sh);
+                all_closed &= closed;
+                shells.push(ex.shell(sh, closed)?);
             }
             let Some((&outer, voids)) = shells.split_first() else {
                 continue;
             };
-            solids.push(out.add_solid(Solid {
-                name,
-                kind: SolidKind::Manifold {
+            // Only closed shells bound a volume; surface bodies and open shells are written
+            // as a shell-based surface model.
+            let kind = if all_closed {
+                SolidKind::Manifold {
                     outer,
                     voids: voids.to_vec(),
-                },
+                }
+            } else {
+                SolidKind::Surfaces { shells }
+            };
+            solids.push(out.add_solid(Solid {
+                name,
+                kind,
                 color: body.color,
             }));
         }
@@ -104,6 +114,23 @@ pub fn exchange_from_bodies(
         solids,
     });
     Ok(out)
+}
+
+/// Whether every edge of the shell is used exactly twice by the shell's own faces.
+fn shell_is_closed(s: &TopoSolid, sh: c360_topology::ShellId) -> bool {
+    let mut uses: HashMap<c360_topology::EdgeId, usize> = HashMap::new();
+    let faces = &s.shell(sh).faces;
+    if faces.is_empty() {
+        return false;
+    }
+    for &f in faces {
+        for &l in &s.face(f).loops {
+            for c in s.loop_coedges(l) {
+                *uses.entry(s.coedge(c).edge).or_default() += 1;
+            }
+        }
+    }
+    uses.values().all(|&n| n == 2)
 }
 
 struct Exporter<'a> {
@@ -176,15 +203,12 @@ impl<'a> Exporter<'a> {
         Ok(x)
     }
 
-    fn shell(&mut self, sh: c360_topology::ShellId) -> Result<ShellId, StepError> {
+    fn shell(&mut self, sh: c360_topology::ShellId, closed: bool) -> Result<ShellId, StepError> {
         let mut faces = Vec::new();
         for &f in &self.s.shell(sh).faces {
             faces.push((self.face(f)?, true));
         }
-        Ok(self.out.add_shell(Shell {
-            faces,
-            closed: true,
-        }))
+        Ok(self.out.add_shell(Shell { faces, closed }))
     }
 
     fn face(&mut self, f: c360_topology::FaceId) -> Result<FaceId, StepError> {

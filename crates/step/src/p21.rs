@@ -495,15 +495,21 @@ fn decode_string(raw: &[u8]) -> String {
             flush(&mut plain, &mut out);
             let width = if rest[2] == b'2' { 4 } else { 8 };
             let mut j = 4;
+            let mut units: Vec<u16> = Vec::new();
             while j + width <= rest.len() && !rest[j..].starts_with(b"\\X0\\") {
                 let mut v = 0u32;
                 for &c in &rest[j..j + width] {
                     v = v * 16 + hex_val(c).unwrap_or(0);
                 }
-                // UCS-2 surrogate pairs are rare in STEP; decode lone code units.
-                out.push(char::from_u32(v).unwrap_or('\u{fffd}'));
+                if width == 4 {
+                    // \X2\ is UTF-16 in practice: keep code units so surrogate pairs join.
+                    units.push(v as u16);
+                } else {
+                    out.push(char::from_u32(v).unwrap_or('\u{fffd}'));
+                }
                 j += width;
             }
+            out.extend(char::decode_utf16(units).map(|c| c.unwrap_or('\u{fffd}')));
             i += (j + 4).min(rest.len());
         } else if rest.starts_with(b"\\S\\") && rest.len() >= 4 {
             flush(&mut plain, &mut out);
@@ -992,6 +998,12 @@ mod tests {
         assert_eq!(decode_string("plain ü".as_bytes()), "plain ü");
         assert_eq!(encode_string("it's ä\\"), r"'it''s \X2\00E4\X0\\\'");
         assert_eq!(decode_string(br"it's \X2\00E4\X0\\\"), "it's ä\\");
+        // Characters outside the BMP survive a round trip as a UTF-16 surrogate pair.
+        let encoded = encode_string("gear ⚙ 𝔾");
+        assert_eq!(
+            decode_string(&encoded.as_bytes()[1..encoded.len() - 1]),
+            "gear ⚙ 𝔾"
+        );
     }
 
     #[test]

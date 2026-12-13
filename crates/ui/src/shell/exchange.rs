@@ -134,7 +134,8 @@ impl Shell {
                 self.body_name(b)
             })
             .and_then(|(doc, skipped)| {
-                export::write(&path, &doc, settings).map(|()| (doc.brep.solids.len(), skipped))
+                export::write(&path, &doc, settings)
+                    .map(|()| (bodies.len().saturating_sub(skipped.len()), skipped))
             });
             let text = match result {
                 Ok((n, skipped)) => {
@@ -243,12 +244,12 @@ impl Shell {
         );
         if !step.warnings.is_empty() {
             text += &format!(
-                "; {} {} skipped, see the log",
+                "; {} {}, see the log",
                 step.warnings.len(),
                 if step.warnings.len() == 1 {
-                    "item"
+                    "warning"
                 } else {
-                    "items"
+                    "warnings"
                 }
             );
         }

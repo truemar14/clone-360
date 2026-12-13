@@ -480,3 +480,46 @@ fn filleted_and_lofted_kernel_bodies_round_trip() {
         }
     }
 }
+
+/// Damaged files must give errors or warnings, never a panic: every entity in turn loses
+/// its parameters, and the reader and converter run on what is left.
+#[test]
+fn damaged_files_do_not_panic() {
+    for name in ["freecad_revolve_270.step", "freecad_extrude_spline.step"] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/data/step")
+            .join(name);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        for (i, line) in lines.iter().enumerate() {
+            let Some(open) = line.find('(') else {
+                continue;
+            };
+            if !line.starts_with('#') || !line.trim_end().ends_with(");") {
+                continue;
+            }
+            let mut damaged = lines.clone();
+            let blank = format!("{}();", &line[..open]);
+            damaged[i] = &blank;
+            let damaged = damaged.join("\n");
+            let _ = c360_step::import_bodies(&damaged);
+        }
+    }
+}
+
+/// A mapped item whose representation has no parameters, and a 2D placement without a
+/// location, are reported as errors.
+#[test]
+fn malformed_mapped_items_and_placements_are_errors() {
+    let text = "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION((''),'2;1');\n\
+        FILE_NAME('','',(''),(''),'','','');\nFILE_SCHEMA(('AUTOMOTIVE_DESIGN'));\nENDSEC;\nDATA;\n\
+        #1=SHAPE_REPRESENTATION();\n\
+        #2=AXIS2_PLACEMENT_3D('',#3,$,$);\n\
+        #3=CARTESIAN_POINT('',(0.,0.,0.));\n\
+        #4=REPRESENTATION_MAP(#2,#1);\n\
+        #5=MAPPED_ITEM('',#4,#2);\n\
+        #6=SHAPE_REPRESENTATION('',(#5),#7);\n\
+        #7=AXIS2_PLACEMENT_2D('');\n\
+        ENDSEC;\nEND-ISO-10303-21;\n";
+    assert!(c360_step::import_bodies(text).is_err());
+}
