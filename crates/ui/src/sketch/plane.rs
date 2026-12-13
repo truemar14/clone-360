@@ -1,9 +1,10 @@
 //! Picking the plane for Create Sketch: the origin planes are drawn over the viewport and
 //! the one under the cursor is highlighted, as in Fusion 360.
 
-use c360_core_math::Point3;
-use c360_model::naming::OriginPlane;
+use c360_core_math::{Frame3, Point3};
+use c360_model::naming::{OriginPlane, PlaneRef};
 use c360_model::regen::origin_plane_frame;
+use c360_model::{ComponentId, FeatureId};
 use egui::{Color32, Pos2, Shape, Stroke};
 
 use super::View;
@@ -14,29 +15,58 @@ const HOVER: Color32 = Color32::from_rgba_unmultiplied_const(255, 180, 40, 110);
 const EDGE: Color32 = Color32::from_rgb(200, 140, 30);
 
 /// Create Sketch waiting for a plane.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct PlanePick {
     /// Half the side of the drawn planes, in mm.
     pub half_size: f64,
-    hover: Option<OriginPlane>,
+    /// The component whose origin planes are offered.
+    root: ComponentId,
+    /// Construction planes offered besides the origin planes.
+    construction: Vec<(FeatureId, Frame3)>,
+    hover: Option<PlaneRef>,
 }
 
 impl PlanePick {
     /// A pick with planes sized to show around a model of radius `extent` (mm).
-    pub fn new(extent: f64) -> Self {
+    pub fn new(extent: f64, root: ComponentId) -> Self {
         Self {
             half_size: extent.max(10.0),
+            root,
+            construction: Vec::new(),
             hover: None,
         }
     }
 
-    /// The origin plane under screen point `p`: the nearest one whose square contains the
-    /// hit.
-    pub fn plane_at(&self, view: &View<'_>, p: Pos2) -> Option<OriginPlane> {
+    /// Also offer these construction planes.
+    pub fn with_construction(mut self, planes: Vec<(FeatureId, Frame3)>) -> Self {
+        self.construction = planes;
+        self
+    }
+
+    fn planes(&self) -> impl Iterator<Item = (PlaneRef, Frame3)> + '_ {
         PLANES
             .into_iter()
-            .filter_map(|plane| {
-                let (at, t) = view.hit_plane(&origin_plane_frame(plane), p)?;
+            .map(|plane| {
+                (
+                    PlaneRef::Origin {
+                        component: self.root,
+                        plane,
+                    },
+                    origin_plane_frame(plane),
+                )
+            })
+            .chain(
+                self.construction
+                    .iter()
+                    .map(|(f, frame)| (PlaneRef::Construction(*f), *frame)),
+            )
+    }
+
+    /// The plane under screen point `p`: the nearest one whose square contains the hit.
+    pub fn plane_at(&self, view: &View<'_>, p: Pos2) -> Option<PlaneRef> {
+        self.planes()
+            .filter_map(|(plane, frame)| {
+                let (at, t) = view.hit_plane(&frame, p)?;
                 (t > 0.0 && at.x.abs() <= self.half_size && at.y.abs() <= self.half_size)
                     .then_some((plane, t))
             })
@@ -51,19 +81,18 @@ impl PlanePick {
         response: &egui::Response,
         clicked: bool,
         view: &View<'_>,
-    ) -> Option<OriginPlane> {
+    ) -> Option<PlaneRef> {
         let pos = response.hover_pos();
         self.hover = pos.and_then(|p| self.plane_at(view, p));
         let painter = ui.painter_at(view.rect);
         let h = self.half_size;
-        for plane in PLANES {
-            let frame = origin_plane_frame(plane);
+        for (plane, frame) in self.planes() {
             let corners: Option<Vec<Pos2>> = [(-h, -h), (h, -h), (h, h), (-h, h)]
                 .into_iter()
                 .map(|(x, y)| view.screen(frame.to_world(&Point3::new(x, y, 0.0))))
                 .collect();
             let Some(corners) = corners else { continue };
-            let on = self.hover == Some(plane);
+            let on = self.hover.as_ref() == Some(&plane);
             painter.add(Shape::convex_polygon(
                 corners.clone(),
                 if on { HOVER } else { FILL },
@@ -71,6 +100,6 @@ impl PlanePick {
             ));
         }
         ui.ctx().request_repaint();
-        clicked.then_some(self.hover).flatten()
+        clicked.then(|| self.hover.clone()).flatten()
     }
 }

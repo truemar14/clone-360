@@ -405,7 +405,7 @@ pub fn edit_command(
         K::Chamfer(_) => "chamfer",
         K::Shell(_) => "shell",
         K::Draft(_) => "draft",
-        _ => return None,
+        other => feature::construction_command(other)?,
     };
     let spec = registry::find(command)?;
     if FeatureType::for_command(command).is_some() {

@@ -220,8 +220,14 @@ pub fn measure(
                 });
             }
             let feature = design::node_feature(entity.id)?;
-            let f = regen.planes.get(&feature)?;
-            Some(plane_measure(title, f.origin, f.z))
+            if let Some(f) = regen.planes.get(&feature) {
+                return Some(plane_measure(title, f.origin, f.z));
+            }
+            if let Some(a) = regen.axes.get(&feature) {
+                return Some(line_measure(title, a.origin, a.direction));
+            }
+            let p = regen.points.get(&feature)?;
+            Some(point_measure(&title, *p))
         }
         _ => None,
     }
