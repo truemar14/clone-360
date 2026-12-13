@@ -14,6 +14,8 @@ use std::f64::consts::TAU;
 
 mod construct;
 pub use construct::{line_plane_intersection, plane_intersection};
+mod project;
+pub use project::project_edge;
 
 use c360_core_math::nalgebra::{Isometry3, UnitQuaternion};
 use c360_core_math::{Aabb3, Frame3, Point2, Point3, Similarity3, Tolerance, Vector3};
@@ -810,8 +812,11 @@ impl Regen<'_> {
             .iter()
             .map(|d| self.doc.parameter_value(d.param).ok())
             .collect();
+        let mut warnings = Vec::new();
+        let projected = self.update_projections(data, &frame, &mut warnings);
+        let data = projected.as_ref().unwrap_or(data);
         let geometry = solve_sketch(id, data, frame, &values);
-        let mut warnings = geometry.problems.clone();
+        warnings.extend(geometry.problems.iter().cloned());
         match geometry.report.status {
             SolveStatus::Solved => {}
             SolveStatus::OverConstrained => {

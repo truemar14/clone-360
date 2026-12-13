@@ -23,6 +23,7 @@ pub mod registry;
 
 pub use create::{CreateCommand, CreateType};
 pub use dialog::DialogCommand;
+pub(crate) use feature::plane_ref;
 pub use feature::{FeatureCommand, FeatureType};
 pub use keymap::Keymap;
 pub use modify::{ModifyCommand, ModifyType};

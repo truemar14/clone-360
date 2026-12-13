@@ -145,7 +145,7 @@ edges, and the parameter table in `model`. STL export in `io`.
       vertex), and through all; taper angle works.
 - [x] Revolve a profile about a sketch line or origin axis, full and partial
       angle.
-- [ ] Start a sketch on a planar face of a body; project edges into it with
+- [x] Start a sketch on a planar face of a body; project edges into it with
       Project; the projected lines update when the body changes.
 - [ ] Construction geometry: offset plane, plane at angle, midplane, plane
       through three points, tangent plane, axis through two points, axis
