@@ -516,3 +516,204 @@ fn tapped_holes_and_threads_check_their_size() {
     assert!(r.status(unified).is_error(), "wrong family");
     assert!(r.status(bare).is_error(), "no face");
 }
+
+#[test]
+fn closed_sweep_starts_where_the_profile_sits() {
+    let mut doc = Document::new();
+    // A rounded 40 × 40 square path on the XY plane, corner radius 10.
+    let mut path = SketchData::new(plane(&doc, OriginPlane::XY));
+    let curves = vec![
+        path.add_line([10.0, 0.0], [30.0, 0.0]),
+        path.add_arc([30.0, 10.0], [30.0, 0.0], [40.0, 10.0]),
+        path.add_line([40.0, 10.0], [40.0, 30.0]),
+        path.add_arc([30.0, 30.0], [40.0, 30.0], [30.0, 40.0]),
+        path.add_line([30.0, 40.0], [10.0, 40.0]),
+        path.add_arc([10.0, 30.0], [10.0, 40.0], [0.0, 30.0]),
+        path.add_line([0.0, 30.0], [0.0, 10.0]),
+        path.add_arc([10.0, 10.0], [0.0, 10.0], [10.0, 0.0]),
+    ];
+    let path = add(&mut doc, FeatureKind::Sketch(path));
+    // A unit circle across the middle of the bottom side, at x = 20.
+    let distance = doc.length("20").unwrap();
+    let base = plane(&doc, OriginPlane::YZ);
+    let cut = add(
+        &mut doc,
+        FeatureKind::ConstructionPlane(PlaneDefinition::Offset {
+            plane: base,
+            distance,
+        }),
+    );
+    let mut profile = SketchData::new(PlaneRef::Construction(cut));
+    profile.add_circle([0.0, 0.0], 1.0);
+    let profile = add(&mut doc, FeatureKind::Sketch(profile));
+    let profiles = all_profiles(&doc, profile);
+    let ring = add(
+        &mut doc,
+        FeatureKind::Sweep(SweepFeature {
+            profiles,
+            path: curves
+                .into_iter()
+                .map(|curve| SketchCurveRef {
+                    sketch: path,
+                    curve,
+                })
+                .collect(),
+            orientation: SweepOrientation::Perpendicular,
+            operation: BodyOperation::NewBody,
+            targets: Vec::new(),
+        }),
+    );
+    let r = regen(&doc);
+    assert_ok(&r, ring);
+    let exact = PI * (80.0 + 20.0 * PI);
+    assert!(close(volume(&r), exact, 1e-3), "{} vs {exact}", volume(&r));
+    // Every face has its own name.
+    let names: std::collections::BTreeSet<_> = r.bodies[0].faces.values().collect();
+    assert_eq!(names.len(), r.bodies[0].faces.len());
+}
+
+#[test]
+fn copies_of_a_pattern_keep_every_operation_and_failed_features_are_not_copied() {
+    let mut doc = Document::new();
+    block(&mut doc);
+    let top = offset_plane(&mut doc, "10");
+    // A hole and a boss, patterned together; then the pattern mirrored.
+    let mut points = SketchData::new(PlaneRef::Construction(top));
+    let a = points.add_point(5.0, 5.0);
+    let points = add(&mut doc, FeatureKind::Sketch(points));
+    let through = hole(
+        &mut doc,
+        PlaneRef::Construction(top),
+        vec![PointRef::SketchPoint {
+            sketch: points,
+            point: a,
+        }],
+        HoleKind::Simple,
+        HoleExtent::ThroughAll,
+    );
+    let mut boss = SketchData::new(PlaneRef::Construction(top));
+    boss.add_rectangle([0.0, 30.0], [4.0, 34.0]);
+    let boss_sketch = add(&mut doc, FeatureKind::Sketch(boss));
+    let profiles = all_profiles(&doc, boss_sketch);
+    let distance = doc.length("4").unwrap();
+    let boss = add(
+        &mut doc,
+        FeatureKind::Extrude(ExtrudeFeature {
+            profiles,
+            start: ExtrudeStart::Profile,
+            extent: ExtrudeExtent::Distance { distance },
+            flip: false,
+            taper: None,
+            operation: BodyOperation::Join,
+            targets: Vec::new(),
+        }),
+    );
+    let (count, spacing) = (doc.count("2").unwrap(), doc.length("10").unwrap());
+    let x = axis(&doc, OriginAxis::X);
+    let pattern = add(
+        &mut doc,
+        FeatureKind::RectangularPattern(RectangularPatternFeature {
+            target: PatternTarget::Features(vec![through, boss]),
+            first: PatternDirection {
+                axis: x,
+                count,
+                spacing,
+                symmetric: false,
+            },
+            second: None,
+        }),
+    );
+    let mid = {
+        let d = doc.length("20").unwrap();
+        let base = plane(&doc, OriginPlane::YZ);
+        add(
+            &mut doc,
+            FeatureKind::ConstructionPlane(PlaneDefinition::Offset {
+                plane: base,
+                distance: d,
+            }),
+        )
+    };
+    let mirrored = add(
+        &mut doc,
+        FeatureKind::Mirror(MirrorFeature {
+            target: PatternTarget::Features(vec![pattern]),
+            plane: PlaneRef::Construction(mid),
+        }),
+    );
+    let r = regen(&doc);
+    assert_ok(&r, pattern);
+    assert_ok(&r, mirrored);
+    // The originals, the pattern's copies and the mirror of those copies: three holes
+    // cut and three bosses joined.
+    let hole_v = PI * 9.0 * 10.0;
+    let boss_v = 16.0 * 4.0;
+    let exact = 16000.0 + 3.0 * (boss_v - hole_v);
+    assert!(close(volume(&r), exact, 1e-3), "{} vs {exact}", volume(&r));
+
+    // A cut that misses everything fails, and a pattern of it has nothing to copy.
+    let mut far = SketchData::new(PlaneRef::Construction(top));
+    far.add_rectangle([100.0, 100.0], [110.0, 110.0]);
+    let far = add(&mut doc, FeatureKind::Sketch(far));
+    let profiles = all_profiles(&doc, far);
+    let distance = doc.length("5").unwrap();
+    let miss = add(
+        &mut doc,
+        FeatureKind::Extrude(ExtrudeFeature {
+            profiles,
+            start: ExtrudeStart::Profile,
+            extent: ExtrudeExtent::Distance { distance },
+            flip: true,
+            taper: None,
+            operation: BodyOperation::Cut,
+            targets: Vec::new(),
+        }),
+    );
+    let (count, spacing) = (doc.count("2").unwrap(), doc.length("-100").unwrap());
+    let x = axis(&doc, OriginAxis::X);
+    let copy = add(
+        &mut doc,
+        FeatureKind::RectangularPattern(RectangularPatternFeature {
+            target: PatternTarget::Features(vec![miss]),
+            first: PatternDirection {
+                axis: x,
+                count,
+                spacing,
+                symmetric: false,
+            },
+            second: None,
+        }),
+    );
+    let r = regen(&doc);
+    assert!(r.status(miss).is_error());
+    assert!(r.status(copy).is_error(), "{:?}", r.status(copy));
+}
+
+#[test]
+fn huge_patterns_are_refused_before_they_are_built() {
+    let mut doc = Document::new();
+    let pad = block(&mut doc);
+    let body = regen(&doc).bodies[0].id;
+    assert_eq!(body.feature, pad);
+    let (count, spacing) = (doc.count("2000").unwrap(), doc.length("50").unwrap());
+    let (x, y) = (axis(&doc, OriginAxis::X), axis(&doc, OriginAxis::Y));
+    let grid = add(
+        &mut doc,
+        FeatureKind::RectangularPattern(RectangularPatternFeature {
+            target: PatternTarget::Bodies(vec![body]),
+            first: PatternDirection {
+                axis: x,
+                count,
+                spacing,
+                symmetric: true,
+            },
+            second: Some(PatternDirection {
+                axis: y,
+                count,
+                spacing,
+                symmetric: true,
+            }),
+        }),
+    );
+    assert!(regen(&doc).status(grid).is_error());
+}

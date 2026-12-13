@@ -728,8 +728,9 @@ struct Regen<'a> {
     doc: &'a Document,
     kernel: &'a dyn ModelingKernel,
     tol: Tolerance,
-    /// The tools of each feature, for patterns and mirrors.
-    recorded: BTreeMap<FeatureId, features::Recorded>,
+    /// The tools of each feature, grouped by how they were combined, for patterns and
+    /// mirrors.
+    recorded: BTreeMap<FeatureId, Vec<features::Recorded>>,
     out: Regeneration,
 }
 
@@ -1027,7 +1028,21 @@ impl Regen<'_> {
         targets: &[BodyId],
         tools: Vec<Named>,
     ) -> Outcome {
-        self.record(id, op, targets, &tools);
+        // Patterns and mirrors copy these tools, but only if the feature worked.
+        let kept = tools.clone();
+        let warnings = self.apply_tools(id, component, op, targets, tools)?;
+        self.record(id, op, targets, &kept);
+        Ok(warnings)
+    }
+
+    fn apply_tools(
+        &mut self,
+        id: FeatureId,
+        component: ComponentId,
+        op: BodyOperation,
+        targets: &[BodyId],
+        tools: Vec<Named>,
+    ) -> Outcome {
         let mut warnings = Vec::new();
         if op == BodyOperation::NewBody {
             let merged = self.merge(id, tools);

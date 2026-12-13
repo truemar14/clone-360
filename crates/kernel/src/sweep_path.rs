@@ -186,7 +186,7 @@ pub(crate) fn sweep(
     }
     if closed {
         return Err(KernelError::Unsupported(
-            "closed sweep paths through splines",
+            "closed sweep paths need lines and arcs only, with the profile kept perpendicular",
         ));
     }
     skinned_sweep(profile, path, orientation, tol)

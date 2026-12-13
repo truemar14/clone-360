@@ -419,7 +419,7 @@ fn flat_plane(s: &NurbsSurface, tol: f64) -> Option<Frame3> {
         let (nu, nv) = s.counts();
         let a = pts[(nu - 1) * nv] - o;
         let b = pts[nv - 1] - o;
-        b.cross(&a).try_normalize(1e-12)?
+        a.cross(&b).try_normalize(1e-12)?
     };
     let centroid = Point3::from(pts.iter().map(|p| p.coords).sum::<Vector3>() / pts.len() as f64);
     if pts.iter().all(|p| (p - centroid).dot(&n).abs() <= tol) {

@@ -411,11 +411,12 @@ pub enum PatternTarget {
 pub struct PatternDirection {
     /// Direction of travel.
     pub axis: AxisRef,
-    /// Number of instances including the original.
+    /// Number of instances including the original (on each side when symmetric).
     pub count: ParamId,
     /// Distance between neighbouring instances.
     pub spacing: ParamId,
-    /// Spread instances to both sides of the original.
+    /// Copy to both sides of the original: `count` instances each way, sharing the
+    /// original (`2 × count − 1` in all).
     #[serde(default)]
     pub symmetric: bool,
 }
@@ -439,11 +440,13 @@ pub struct CircularPatternFeature {
     pub target: PatternTarget,
     /// Axis of rotation.
     pub axis: AxisRef,
-    /// Number of instances including the original.
+    /// Number of instances including the original (on each side when symmetric).
     pub count: ParamId,
-    /// Total angle spanned.
+    /// Total angle spanned (on each side when symmetric); a full turn spaces the
+    /// instances evenly around it.
     pub angle: ParamId,
-    /// Spread instances to both sides of the original.
+    /// Copy to both sides of the original: `count` instances over `angle` each way,
+    /// sharing the original (ignored for a full turn).
     #[serde(default)]
     pub symmetric: bool,
 }

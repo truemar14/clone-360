@@ -77,6 +77,72 @@ impl PathPiece {
         }
     }
 
+    /// The point of the piece nearest `p`, with its distance, and the piece split there
+    /// when that point is not an end.
+    fn nearest(&self, p: Point3) -> (f64, Option<(PathPiece, PathPiece)>) {
+        const END: f64 = 1e-6;
+        match self {
+            &Self::Line(a, b) => {
+                let d = b - a;
+                let t = ((p - a).dot(&d) / d.norm_squared().max(1e-300)).clamp(0.0, 1.0);
+                let q = a + d * t;
+                let split =
+                    (t > END && t < 1.0 - END).then_some((Self::Line(a, q), Self::Line(q, b)));
+                ((p - q).norm(), split)
+            }
+            &Self::Arc {
+                circle,
+                start,
+                sweep,
+            } => {
+                let local = circle.frame.to_local(&p);
+                let angle = local.y.atan2(local.x);
+                let along = if sweep >= 0.0 {
+                    (angle - start).rem_euclid(TAU)
+                } else {
+                    (start - angle).rem_euclid(TAU)
+                };
+                let span = sweep.abs();
+                let t = if along <= span {
+                    along / span
+                } else if along - span < TAU - along {
+                    1.0
+                } else {
+                    0.0
+                };
+                let q = circle.point_at(start + sweep * t);
+                let split = (t > END && t < 1.0 - END).then_some((
+                    Self::Arc {
+                        circle,
+                        start,
+                        sweep: sweep * t,
+                    },
+                    Self::Arc {
+                        circle,
+                        start: start + sweep * t,
+                        sweep: sweep * (1.0 - t),
+                    },
+                ));
+                ((p - q).norm(), split)
+            }
+            Self::Samples(points) => {
+                let (k, d) = points
+                    .iter()
+                    .enumerate()
+                    .map(|(i, q)| (i, (p - q).norm()))
+                    .min_by(|a, b| a.1.total_cmp(&b.1))
+                    .expect("samples are never empty");
+                let split = (k > 0 && k + 1 < points.len()).then(|| {
+                    (
+                        Self::Samples(points[..=k].to_vec()),
+                        Self::Samples(points[k..].to_vec()),
+                    )
+                });
+                (d, split)
+            }
+        }
+    }
+
     fn segment(&self, reversed: bool) -> Result<PathSegment, String> {
         Ok(match self {
             Self::Line(a, b) => {
@@ -123,18 +189,17 @@ impl Regen<'_> {
         targets: &[BodyId],
         solids: &[Named],
     ) {
-        match self.recorded.get_mut(&id) {
-            Some(r) if r.op == op && r.targets == targets => r.solids.extend_from_slice(solids),
-            _ => {
-                self.recorded.insert(
-                    id,
-                    Recorded {
-                        op,
-                        targets: targets.to_vec(),
-                        solids: solids.to_vec(),
-                    },
-                );
-            }
+        let groups = self.recorded.entry(id).or_default();
+        match groups
+            .iter_mut()
+            .find(|r| r.op == op && r.targets == targets)
+        {
+            Some(r) => r.solids.extend_from_slice(solids),
+            None => groups.push(Recorded {
+                op,
+                targets: targets.to_vec(),
+                solids: solids.to_vec(),
+            }),
         }
     }
 
@@ -157,7 +222,7 @@ impl Regen<'_> {
                 .kernel
                 .sweep(&profile, &path, orientation, self.tol)
                 .map_err(|e| kernel_message(&e))?;
-            tools.push(names::swept(id, out.solid, &out.history));
+            tools.push(distinct_sides(names::swept(id, out.solid, &out.history)));
         }
         warnings.extend(self.combine(id, component, s.operation, &s.targets, tools)?);
         Ok(warnings)
@@ -234,7 +299,7 @@ impl Regen<'_> {
             .kernel
             .loft(&sections, self.tol)
             .map_err(|e| kernel_message(&e))?;
-        let tool = names::swept(id, out.solid, &out.history);
+        let tool = distinct_sides(names::swept(id, out.solid, &out.history));
         warnings.extend(self.combine(id, component, l.operation, &l.targets, vec![tool])?);
         Ok(warnings)
     }
@@ -412,6 +477,9 @@ impl Regen<'_> {
             Some(d) => self.offsets(d)?,
             None => vec![Vector3::zeros()],
         };
+        if first.len() * second.len() > MAX_INSTANCES + 1 {
+            return Err(format!("it would make more than {MAX_INSTANCES} copies"));
+        }
         let mut placements = Vec::new();
         for a in &first {
             for b in &second {
@@ -565,6 +633,9 @@ impl Regen<'_> {
                 if ids.is_empty() {
                     return Err("no body is selected".into());
                 }
+                if ids.len() * placements.len() > MAX_INSTANCES {
+                    return Err(format!("it would make more than {MAX_INSTANCES} copies"));
+                }
                 let mut copies = Vec::new();
                 for body in ids {
                     let named = self
@@ -590,26 +661,28 @@ impl Regen<'_> {
                         .doc
                         .feature(*f)
                         .map_or_else(|| "a feature".to_string(), |n| n.feature.name.clone());
-                    let r = self
+                    let recorded = self
                         .recorded
                         .get(f)
                         .ok_or_else(|| format!("{name} made no geometry to copy"))?
                         .clone();
-                    if r.op == BodyOperation::Intersect {
-                        return Err(format!("{name} is an intersect, which cannot be copied"));
-                    }
-                    let mut copies = Vec::new();
-                    for (i, p) in placements.iter().enumerate() {
-                        for s in &r.solids {
-                            copies.push(self.place(id, s, p, i as u32 + 1)?);
+                    for r in recorded {
+                        if r.op == BodyOperation::Intersect {
+                            return Err(format!("{name} is an intersect, which cannot be copied"));
                         }
-                    }
-                    match groups
-                        .iter_mut()
-                        .find(|(op, targets, _)| *op == r.op && *targets == r.targets)
-                    {
-                        Some(g) => g.2.extend(copies),
-                        None => groups.push((r.op, r.targets, copies)),
+                        let mut copies = Vec::new();
+                        for (i, p) in placements.iter().enumerate() {
+                            for s in &r.solids {
+                                copies.push(self.place(id, s, p, i as u32 + 1)?);
+                            }
+                        }
+                        match groups
+                            .iter_mut()
+                            .find(|(op, targets, _)| *op == r.op && *targets == r.targets)
+                        {
+                            Some(g) => g.2.extend(copies),
+                            None => groups.push((r.op, r.targets, copies)),
+                        }
                     }
                 }
                 let mut warnings = Vec::new();
@@ -623,6 +696,22 @@ impl Regen<'_> {
             }
         }
     }
+}
+
+/// Number the side faces that share a name (one profile curve swept into several faces:
+/// a circle lofted as quarters, a sweep with one face per path segment) in face order.
+fn distinct_sides(mut named: Named) -> Named {
+    let mut seen: std::collections::BTreeMap<(FeatureId, u32), u32> =
+        std::collections::BTreeMap::new();
+    for key in named.names.values_mut() {
+        let feature = key.feature;
+        if let FaceRole::Generated(GeneratedRole::Side { curve, segment }) = &mut key.role {
+            let n = seen.entry((feature, curve.0)).or_insert(0);
+            *segment = *n;
+            *n += 1;
+        }
+    }
+    named
 }
 
 /// Name the faces of hole `instance` after their place in the drill profile.
@@ -707,7 +796,18 @@ fn chain(pieces: &[PathPiece], near: Point3) -> Result<SweepPath, String> {
         return Err("the path branches or is not one connected chain".into());
     }
     if candidates.is_empty() {
-        // Closed: start anywhere.
+        // Closed: start where the path passes nearest the profile, splitting a piece there
+        // if need be, since the profile is carried rigidly from the start point.
+        let nearest = pieces
+            .iter()
+            .enumerate()
+            .map(|(i, piece)| (i, piece.nearest(near)))
+            .min_by(|a, b| a.1.0.total_cmp(&b.1.0));
+        if let Some((i, (_, Some((first, second))))) = nearest {
+            let mut split = pieces.to_vec();
+            split.splice(i..=i, [first, second]);
+            return chain(&split, near);
+        }
         candidates = (0..pieces.len())
             .flat_map(|i| [(i, false), (i, true)])
             .collect();
