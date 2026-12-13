@@ -215,6 +215,9 @@ fn half_space(surface: &FaceSurface, bbox: &Aabb3) -> Result<Solid, KernelError>
             major_radius: t.major_radius,
             minor_radius: t.minor_radius,
         },
+        FaceSurface::Nurbs(_) => {
+            return Err(KernelError::Unsupported("extruding up to a NURBS face"));
+        }
     };
     Ok(primitives::build(&primitive, &tol)?.solid)
 }

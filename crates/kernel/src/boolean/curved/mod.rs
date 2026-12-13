@@ -692,7 +692,7 @@ fn pass(
                     continue;
                 }
                 let mut cell = Kept {
-                    surface: f.surface,
+                    surface: f.surface.clone(),
                     same_sense: f.same_sense,
                     cycles: r.cycles,
                     center: f.center,

@@ -149,6 +149,7 @@ fn profile(s: &FaceSurface, o: &Point3, z: &Vector3, tol: f64) -> Option<Profile
             c: Vector2::new(t.major_radius, h(&f.origin)),
             r: t.minor_radius,
         }),
+        FaceSurface::Nurbs(_) => None,
     }
 }
 

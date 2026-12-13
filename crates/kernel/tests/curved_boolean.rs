@@ -89,6 +89,7 @@ fn kinds(s: &Solid) -> Vec<&'static str> {
             FaceSurface::Cylinder(_) => "cylinder",
             FaceSurface::Cone(_) => "cone",
             FaceSurface::Sphere(_) => "sphere",
+            FaceSurface::Nurbs(_) => "nurbs",
             FaceSurface::Torus(_) => "torus",
         })
         .collect();

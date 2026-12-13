@@ -329,7 +329,7 @@ impl Solid {
     /// method) for faces without geometry.
     pub fn face_surface(&self, f: FaceId) -> Option<FaceSurface> {
         let face = &self.faces[f];
-        if let Some(s) = face.surface {
+        if let Some(s) = face.surface.clone() {
             return Some(s);
         }
         let outer = *face.loops.first()?;
@@ -360,7 +360,7 @@ impl Solid {
             b = b.union(&e.curve.bounding_box(e.t_start, e.t_end));
         }
         for (_, face) in self.faces.iter() {
-            let Some(surface) = face.surface.filter(|s| !s.is_planar()) else {
+            let Some(surface) = face.surface.clone().filter(|s| !s.is_planar()) else {
                 continue;
             };
             // Affine p-curves are bounded by their end points, splines by their hulls.
@@ -554,7 +554,9 @@ impl Solid {
         }
         for (_, f) in self.faces.iter_mut() {
             f.tolerance *= s;
-            let Some(surface) = f.surface else { continue };
+            let Some(surface) = f.surface.clone() else {
+                continue;
+            };
             f.surface = Some(surface.transformed(t));
             let (su, sv) = surface.param_scale(s);
             if (su, sv) == (1.0, 1.0) {
