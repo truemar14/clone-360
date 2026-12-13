@@ -12,6 +12,7 @@
 //! in their spec, which say so on OK and change nothing. Extrude and Revolve are
 //! [`FeatureCommand`]s: the same dialog, building a real feature with a live preview.
 
+pub mod create;
 pub mod dialog;
 pub mod feature;
 pub mod fuzzy;
@@ -20,6 +21,7 @@ pub mod keymap;
 pub mod modify;
 pub mod registry;
 
+pub use create::{CreateCommand, CreateType};
 pub use dialog::DialogCommand;
 pub use feature::{FeatureCommand, FeatureType};
 pub use keymap::Keymap;
@@ -381,10 +383,15 @@ pub fn instantiate(spec: &'static CommandSpec) -> Result<Box<dyn Command>, Actio
             ("properties" | "center_of_mass", None) => {
                 Ok(Box::new(inspect::PropertiesCommand::new(spec)))
             }
-            (id, None) => match ModifyType::for_command(id) {
-                Some(kind) => Ok(Box::new(ModifyCommand::new(spec, kind))),
-                None => Ok(Box::new(DialogCommand::new(spec))),
-            },
+            (id, None) => {
+                if let Some(kind) = ModifyType::for_command(id) {
+                    Ok(Box::new(ModifyCommand::new(spec, kind)))
+                } else if let Some(kind) = CreateType::for_command(id) {
+                    Ok(Box::new(CreateCommand::new(spec, kind)))
+                } else {
+                    Ok(Box::new(DialogCommand::new(spec)))
+                }
+            }
         },
         Behavior::Sketch { .. } => Ok(Box::new(DialogCommand::new(spec))),
     }
@@ -398,7 +405,12 @@ pub fn edit_command(
     regen: &c360_model::Regeneration,
 ) -> Option<Box<dyn Command>> {
     use c360_model::FeatureKind as K;
-    let command = match &doc.feature(id)?.feature.kind {
+    let kind = &doc.feature(id)?.feature.kind;
+    if let Some(command) = CreateType::command_for(kind) {
+        let spec = registry::find(command)?;
+        return CreateCommand::edit(spec, id, doc, regen).map(|c| Box::new(c) as Box<dyn Command>);
+    }
+    let command = match kind {
         K::Extrude(_) => "extrude",
         K::Revolve(_) => "revolve",
         K::Fillet(_) => "fillet",

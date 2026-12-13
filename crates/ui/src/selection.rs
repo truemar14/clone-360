@@ -30,11 +30,13 @@ pub enum EntityKind {
     Construction,
     /// A joint between components.
     Joint,
+    /// A timeline feature (picked in the timeline).
+    Feature,
 }
 
 impl EntityKind {
     /// Every kind, in filter-menu order.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Component,
         Self::Body,
         Self::Face,
@@ -45,6 +47,7 @@ impl EntityKind {
         Self::SketchProfile,
         Self::Construction,
         Self::Joint,
+        Self::Feature,
     ];
 
     /// Singular and plural display names.
@@ -60,6 +63,7 @@ impl EntityKind {
             Self::SketchProfile => ("profile", "profiles"),
             Self::Construction => ("construction", "construction"),
             Self::Joint => ("joint", "joints"),
+            Self::Feature => ("feature", "features"),
         }
     }
 

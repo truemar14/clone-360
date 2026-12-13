@@ -8,7 +8,7 @@ use super::Shell;
 use super::widgets::icon_button;
 use crate::design::Health;
 use crate::icons;
-use crate::selection::PickMode;
+use crate::selection::{EntityKind, EntityRef, PickMode};
 use crate::theme::Palette;
 
 /// Seconds between steps while playing.
@@ -386,13 +386,16 @@ fn apply(shell: &mut Shell, ctx: &egui::Context, actions: Vec<TimelineAction>) {
                     .iter()
                     .find(|f| f.id == id)
                     .and_then(|f| f.node);
-                if let Some(entity) = node
+                // The feature's browser row if it has one (sketches, planes), else the
+                // feature itself, which patterns and mirrors take.
+                let entity = node
                     .and_then(|n| shell.design.root.find(n))
                     .and_then(|n| n.entity())
-                {
-                    let mode = PickMode::from_modifiers(ctx.input(|i| i.modifiers));
-                    shell.selection.pick(entity, mode);
-                }
+                    .unwrap_or_else(|| {
+                        EntityRef::new(EntityKind::Feature, crate::design::feature_node(id))
+                    });
+                let mode = PickMode::from_modifiers(ctx.input(|i| i.modifiers));
+                shell.selection.pick(entity, mode);
             }
             TimelineAction::Edit(id) => shell.edit_feature(ctx, id),
             TimelineAction::ToggleSuppress(id) => {
