@@ -793,6 +793,16 @@ impl Shell {
                 self.delete_selection(ctx);
             }
             Action::SelectionFilters => self.filter_menu_open = true,
+            Action::Select => {
+                self.cancel_active();
+                if let Some(s) = &mut self.sketch {
+                    s.set_tool(Tool::Select);
+                }
+                self.notify(
+                    ctx,
+                    "Click to select; drag left to right to select what is inside the window, right to left to select what it touches",
+                );
+            }
             Action::FitView => self.request_view(ViewRequest::FitAll),
             Action::ComputeAll => {
                 self.regen = c360_model::regenerate(&self.document, &self.kernel);

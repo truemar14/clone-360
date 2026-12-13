@@ -165,12 +165,12 @@ edges, and the parameter table in `model`. STL export in `io`.
       updates.
 - [ ] Combine bodies with Join, Cut and Intersect, with and without keeping
       the tool body.
-- [ ] Measure distance, angle and area between selected entities; Properties
+- [x] Measure distance, angle and area between selected entities; Properties
       shows volume, surface area, mass (with a chosen material) and center of
       mass, matching hand calculations on the reference blocks to 6
       significant digits.
 - [ ] Section analysis: cut the view with a plane and see the solid interior.
-- [ ] Selection works for faces, edges, vertices, bodies and features, with a
+- [x] Selection works for faces, edges, vertices, bodies and features, with a
       selection filter and window/crossing selection.
 - [x] Export a body to binary and ASCII STL with a chosen refinement; the STL
       opens as watertight in PrusaSlicer or a mesh checker. (File › Export and

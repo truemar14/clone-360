@@ -35,6 +35,7 @@ pub mod diagnostics;
 pub mod export;
 pub mod file;
 pub mod icons;
+pub mod inspect;
 pub mod prefs;
 pub mod scene_sync;
 pub mod selection;
@@ -48,7 +49,7 @@ mod viewport;
 use std::path::PathBuf;
 
 use c360_model::Document;
-pub use viewport::{ViewportPanel, ViewportResponse};
+pub use viewport::{ViewportPanel, ViewportResponse, WindowPick};
 
 use crate::scene_sync::SceneSync;
 use crate::selection::PickMode;
@@ -261,6 +262,40 @@ impl Clone360App {
     }
 }
 
+/// Draw the running command's overlay (Measure's distance, a centre of mass) over the
+/// viewport.
+fn draw_command_overlay(ui: &egui::Ui, shell: &Shell, panel: &ViewportPanel, rect: egui::Rect) {
+    let Some(cmd) = shell.active_command() else {
+        return;
+    };
+    let overlay = cmd.overlay();
+    if overlay.is_empty() {
+        return;
+    }
+    let view = sketch::View {
+        camera: panel.camera(),
+        rect,
+        pixels_per_point: ui.ctx().pixels_per_point(),
+        primary_navigates: false,
+    };
+    let painter = ui.painter_at(rect);
+    let color = egui::Color32::from_rgb(230, 120, 20);
+    for item in overlay {
+        match item {
+            command::Overlay::Line(a, b) => {
+                if let (Some(a), Some(b)) = (view.screen(a), view.screen(b)) {
+                    painter.line_segment([a, b], egui::Stroke::new(2.0, color));
+                }
+            }
+            command::Overlay::Point(p) => {
+                if let Some(p) = view.screen(p) {
+                    painter.circle(p, 4.0, color, egui::Stroke::new(1.5, egui::Color32::WHITE));
+                }
+            }
+        }
+    }
+}
+
 /// Note which GPU and window system eframe picked, for About and crash reports.
 fn record_graphics(cc: &eframe::CreationContext<'_>, render_state: &egui_wgpu::RenderState) {
     use egui_wgpu::wgpu::rwh::HasDisplayHandle as _;
@@ -287,12 +322,15 @@ impl eframe::App for Clone360App {
         {
             ui.ctx().request_repaint();
         }
+        // Sketch mode uses left drags for its own tools.
+        self.viewport.window_select = !self.shell.sketch_owns_viewport();
         let shell = &mut self.shell;
         let panel = &mut self.viewport;
         let viewport = egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ui, |ui| {
                 let response = panel.show(ui);
+                draw_command_overlay(ui, shell, panel, response.response.rect);
                 // Sketch mode draws over the viewport and takes its clicks.
                 if shell.sketch_owns_viewport() {
                     let view = sketch::View {
@@ -310,6 +348,21 @@ impl eframe::App for Clone360App {
             && !self.shell.sketch_owns_viewport()
         {
             self.handle_click(hit, toggle);
+        }
+        if let Some(window) = response.window
+            && !self.shell.sketch_owns_viewport()
+        {
+            let filter = self.shell.selection.filter();
+            let picked =
+                self.scene
+                    .window_select(&window, self.viewport.camera(), response.size, filter);
+            let selection = &mut self.shell.selection;
+            if !window.add {
+                selection.clear();
+            }
+            for e in picked {
+                selection.pick(e, PickMode::Add);
+            }
         }
         self.scene.sync_selection(
             &mut self.viewport.scene_mut(),

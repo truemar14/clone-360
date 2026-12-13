@@ -25,6 +25,8 @@ pub struct SceneSync {
     bodies: BTreeMap<InstanceId, BodyId>,
     /// Mesh bodies; any pick on one selects the whole body.
     meshes: BTreeMap<InstanceId, BodyId>,
+    /// What each body and mesh body instance draws, for window selection.
+    geometry: BTreeMap<InstanceId, MeshData>,
     sketches: BTreeMap<CurveSetId, FeatureId>,
     /// Shaded, pickable closed regions of each visible sketch; face ids are region indices.
     profiles: BTreeMap<InstanceId, FeatureId>,
@@ -56,6 +58,7 @@ impl SceneSync {
             }
         }
         self.meshes.clear();
+        self.geometry.clear();
         for &set in self.sketches.keys() {
             scene.remove_curves(set);
         }
@@ -86,6 +89,7 @@ impl SceneSync {
             {
                 Ok(instance) => {
                     self.bodies.insert(instance, body.id);
+                    self.geometry.insert(instance, mesh);
                 }
                 Err(e) => log::error!("body {} rejected by the renderer: {e}", body.id),
             }
@@ -101,6 +105,7 @@ impl SceneSync {
             {
                 Ok(instance) => {
                     self.meshes.insert(instance, body.id);
+                    self.geometry.insert(instance, mesh);
                 }
                 Err(e) => log::error!("mesh body {} rejected by the renderer: {e}", body.id),
             }
@@ -208,6 +213,91 @@ impl SceneSync {
             return Some(EntityRef::new(EntityKind::Body, body_node(body)));
         }
         Some(topo_ref(kind, body, index))
+    }
+
+    /// What a window selection picks: entities the filter allows whose points all lie in
+    /// the rectangle (or, for a crossing selection, any of whose points do). Faces, edges
+    /// and vertices are chosen when the filter allows them, otherwise whole bodies.
+    pub fn window_select(
+        &self,
+        window: &crate::viewport::WindowPick,
+        camera: &c360_render::Camera,
+        viewport: c360_render::glam::DVec2,
+        filter: SelectionFilter,
+    ) -> Vec<EntityRef> {
+        use c360_render::glam::DVec3;
+        let inside = |p: &c360_core_math::Point3| {
+            camera
+                .world_to_screen(DVec3::new(p.x, p.y, p.z), viewport)
+                .is_some_and(|s| {
+                    s.x >= window.min.x
+                        && s.x <= window.max.x
+                        && s.y >= window.min.y
+                        && s.y <= window.max.y
+                })
+        };
+        let hit = |points: &mut dyn Iterator<Item = &c360_core_math::Point3>| {
+            let mut any = false;
+            let mut all = true;
+            for p in points {
+                if inside(p) {
+                    any = true;
+                } else {
+                    all = false;
+                }
+            }
+            if window.crossing { any } else { any && all }
+        };
+        let topo = filter.allows(EntityKind::Face)
+            || filter.allows(EntityKind::Edge)
+            || filter.allows(EntityKind::Vertex);
+        let mut out = Vec::new();
+        for (instance, mesh) in &self.geometry {
+            if let Some(&body) = self.meshes.get(instance) {
+                if filter.allows(EntityKind::Body) && hit(&mut mesh.positions.iter()) {
+                    out.push(EntityRef::new(EntityKind::Body, body_node(body)));
+                }
+                continue;
+            }
+            let Some(&body) = self.bodies.get(instance) else {
+                continue;
+            };
+            if !topo {
+                if filter.allows(EntityKind::Body) && hit(&mut mesh.positions.iter()) {
+                    out.push(EntityRef::new(EntityKind::Body, body_node(body)));
+                }
+                continue;
+            }
+            if filter.allows(EntityKind::Face) {
+                let mut faces: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+                for (t, &face) in mesh.face_ids.iter().enumerate() {
+                    faces
+                        .entry(face)
+                        .or_default()
+                        .extend_from_slice(&mesh.indices[3 * t..3 * t + 3]);
+                }
+                for (face, corners) in faces {
+                    if hit(&mut corners.iter().map(|&i| &mesh.positions[i as usize])) {
+                        out.push(topo_ref(EntityKind::Face, body, face));
+                    }
+                }
+            }
+            if filter.allows(EntityKind::Edge) {
+                for edge in &mesh.edges {
+                    if hit(&mut edge.points.iter()) {
+                        out.push(topo_ref(EntityKind::Edge, body, edge.id));
+                    }
+                }
+            }
+            if filter.allows(EntityKind::Vertex) {
+                for v in &mesh.vertices {
+                    if inside(&v.position) {
+                        out.push(topo_ref(EntityKind::Vertex, body, v.id));
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// The scene item highlighting an entity, if it is drawn.
@@ -372,4 +462,63 @@ fn profile_mesh(geometry: &c360_model::SketchGeometry) -> Option<MeshData> {
 
 fn curve_id(id: SketchEntityId) -> u32 {
     id.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shell::tests::box_document;
+    use crate::viewport::WindowPick;
+    use c360_render::glam::DVec2;
+
+    #[test]
+    fn window_selection_picks_what_lies_inside() {
+        let shell = Shell::new(box_document(), "Box");
+        let mut scene = Scene::new();
+        let mut sync = SceneSync::default();
+        assert!(sync.update(&mut scene, &shell));
+        let size = DVec2::new(800.0, 600.0);
+        let mut camera = c360_render::Camera::new();
+        camera.fit(scene.bounds().unwrap(), size);
+        let all = WindowPick {
+            min: DVec2::ZERO,
+            max: size,
+            crossing: false,
+            add: false,
+        };
+        let picked = sync.window_select(&all, &camera, size, SelectionFilter::ALL);
+        let count = |k| picked.iter().filter(|e| e.kind == k).count();
+        assert_eq!(
+            (
+                count(EntityKind::Face),
+                count(EntityKind::Edge),
+                count(EntityKind::Vertex)
+            ),
+            (6, 12, 8)
+        );
+        let bodies = SelectionFilter::of(&[EntityKind::Body]);
+        assert_eq!(sync.window_select(&all, &camera, size, bodies).len(), 1);
+
+        // A small window in the middle holds no whole face, but a crossing one touches.
+        let middle = WindowPick {
+            min: size * 0.45,
+            max: size * 0.55,
+            crossing: false,
+            add: false,
+        };
+        assert!(
+            sync.window_select(&middle, &camera, size, bodies)
+                .is_empty()
+        );
+        let crossing = WindowPick {
+            min: DVec2::ZERO,
+            max: size * 0.5,
+            crossing: true,
+            add: false,
+        };
+        assert_eq!(
+            sync.window_select(&crossing, &camera, size, bodies).len(),
+            1
+        );
+    }
 }

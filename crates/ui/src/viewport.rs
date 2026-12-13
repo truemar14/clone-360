@@ -36,11 +36,30 @@ pub struct ViewportResponse {
     /// A primary click outside the ViewCube: what was under it (if anything) and whether
     /// Ctrl or Shift was held. The caller decides what the click selects.
     pub click: Option<(Option<PickHit>, bool)>,
+    /// A finished window selection: a left drag across empty canvas in Select mode.
+    pub window: Option<WindowPick>,
     /// Cursor position in physical pixels from the viewport's top-left, if over it.
     pub cursor: Option<DVec2>,
     /// Viewport size in physical pixels.
     pub size: DVec2,
 }
+
+/// A rectangle dragged in the viewport to select what lies inside it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WindowPick {
+    /// One corner, in physical pixels from the viewport's top-left.
+    pub min: DVec2,
+    /// The opposite corner.
+    pub max: DVec2,
+    /// Dragged right to left: select what the rectangle touches, not only what lies fully
+    /// inside it (Fusion's crossing selection).
+    pub crossing: bool,
+    /// Ctrl or Shift was held: add to the selection instead of replacing it.
+    pub add: bool,
+}
+
+/// Smallest drag, in points, that counts as a window selection rather than a click.
+const WINDOW_MIN_DRAG: f32 = 4.0;
 
 /// The viewport panel. See the [module docs](self).
 #[derive(Debug)]
@@ -64,6 +83,11 @@ pub struct ViewportPanel {
     applied_settings: Option<ViewSettings>,
     /// The item most recently added to the selection by a click (Look At prefers it).
     last_selected: Option<SceneItem>,
+    /// Whether a left drag over empty canvas draws a selection window. The app turns it
+    /// off while sketch mode owns the canvas.
+    pub window_select: bool,
+    /// Where the current window-selection drag started, in points.
+    window_start: Option<egui::Pos2>,
 }
 
 /// Inputs of the last hover pick.
@@ -105,6 +129,8 @@ impl ViewportPanel {
             primary_drag: None,
             applied_settings: None,
             last_selected: None,
+            window_select: true,
+            window_start: None,
         }
     }
 
@@ -313,6 +339,14 @@ impl ViewportPanel {
                 self.navigation
                     .drag_start_action(NavAction::Orbit, start, None);
                 self.cube_drag = true;
+            } else if button == PointerButton::Primary
+                && self.primary_drag.is_none()
+                && self.window_select
+            {
+                // From where the button went down, not where the drag was recognised.
+                self.window_start = ui
+                    .input(|i| i.pointer.press_origin())
+                    .or(response.interact_pointer_pos());
             } else {
                 // The navigation bar's mode turns a left drag into navigation.
                 let action = match (button, self.primary_drag) {
@@ -344,6 +378,33 @@ impl ViewportPanel {
             {
                 self.navigation.drag_end();
                 self.cube_drag = false;
+            }
+        }
+
+        let mut window = None;
+        let mut window_rect = None;
+        if let Some(start) = self.window_start {
+            let end = response.interact_pointer_pos().or(response.hover_pos());
+            let dragging = response.dragged_by(egui::PointerButton::Primary);
+            if let Some(end) = end {
+                let r = egui::Rect::from_two_pos(start, end);
+                let crossing = end.x < start.x;
+                if dragging {
+                    window_rect = Some((r, crossing));
+                    ui.ctx().request_repaint();
+                } else {
+                    if r.width().max(r.height()) >= WINDOW_MIN_DRAG {
+                        window = Some(WindowPick {
+                            min: to_px(r.min),
+                            max: to_px(r.max),
+                            crossing,
+                            add: mods.ctrl || mods.shift,
+                        });
+                    }
+                    self.window_start = None;
+                }
+            } else if !dragging {
+                self.window_start = None;
             }
         }
 
@@ -426,10 +487,44 @@ impl ViewportPanel {
             },
         ));
 
+        // The selection window goes on top of the 3D view, so after its paint callback.
+        if let Some((r, crossing)) = window_rect {
+            let painter = ui.painter_at(rect);
+            if crossing {
+                let green = egui::Color32::from_rgb(40, 160, 60);
+                painter.rect_filled(r, 0.0, green.gamma_multiply(0.12));
+                let stroke = egui::Stroke::new(1.0, green);
+                let c = [
+                    r.left_top(),
+                    r.right_top(),
+                    r.right_bottom(),
+                    r.left_bottom(),
+                ];
+                for i in 0..4 {
+                    painter.extend(egui::Shape::dashed_line(
+                        &[c[i], c[(i + 1) % 4]],
+                        stroke,
+                        6.0,
+                        4.0,
+                    ));
+                }
+            } else {
+                let accent = egui::Color32::from_rgb(0, 120, 215);
+                painter.rect_filled(r, 0.0, accent.gamma_multiply(0.12));
+                painter.rect_stroke(
+                    r,
+                    0.0,
+                    egui::Stroke::new(1.0, accent),
+                    egui::StrokeKind::Inside,
+                );
+            }
+        }
+
         ViewportResponse {
             response,
             hovered: self.hovered,
             click,
+            window,
             cursor,
             size: viewport,
         }
