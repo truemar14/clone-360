@@ -50,6 +50,25 @@ fn fill(feature: FeatureId, solid: &Solid, names: &mut FaceNames) {
     }
 }
 
+/// Names of solids read from a file (Import STEP): faces numbered in order across all
+/// of them, so every face of the feature has its own name.
+pub(crate) fn imported(feature: FeatureId, solids: Vec<Solid>) -> Vec<Named> {
+    let mut n = 0;
+    solids
+        .into_iter()
+        .map(|solid| {
+            let names = solid
+                .faces()
+                .map(|(f, _)| {
+                    n += 1;
+                    (f, other(feature, n))
+                })
+                .collect();
+            Named { solid, names }
+        })
+        .collect()
+}
+
 /// Names of a solid an extrude or revolve made.
 pub(crate) fn swept(feature: FeatureId, solid: Solid, history: &ShapeHistory) -> Named {
     let mut names = FaceNames::new();

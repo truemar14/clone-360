@@ -804,7 +804,7 @@ impl Regen<'_> {
             crate::import::ImportPayload::Step(step) => {
                 let decoded = step.bodies()?;
                 let solids = decoded.bodies.iter().map(|(_, s)| s.clone()).collect();
-                self.add_bodies(id, component, solids);
+                self.add_bodies(id, component, names::imported(id, solids));
                 return Ok(decoded.warnings.clone());
             }
         }

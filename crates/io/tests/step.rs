@@ -430,3 +430,53 @@ fn freecad_files_import_and_round_trip() {
         assert!(close(v2, v, 1e-9), "{file}: {v2} after a round trip vs {v}");
     }
 }
+
+/// Bodies made by the kernel's own fillet and loft (blend and NURBS faces) come back
+/// from STEP with the same faces and volume.
+#[test]
+fn filleted_and_lofted_kernel_bodies_round_trip() {
+    use c360_core_math::{Frame3, Point2, Tolerance};
+    use c360_kernel::{FilletRadius, Profile};
+
+    let k = RustKernel;
+    let tol = Tolerance::DEFAULT;
+    let block = k
+        .primitive(
+            &Primitive::Box {
+                frame: Frame3::world(),
+                size: Vector3::new(20.0, 15.0, 10.0),
+            },
+            tol,
+        )
+        .unwrap()
+        .solid;
+    let edges: Vec<_> = block.edges().map(|(e, _)| e).take(4).collect();
+    let rounded = k
+        .fillet(&block, &edges, &FilletRadius::Constant(2.0), tol)
+        .unwrap()
+        .solid;
+    let bottom = Profile::circle(Frame3::world(), Point2::origin(), 5.0);
+    let top = Profile::polygon(
+        Frame3::from_normal(Point3::new(0.0, 0.0, 10.0), Vector3::z()).unwrap(),
+        &[
+            Point2::new(-4.0, -4.0),
+            Point2::new(4.0, -4.0),
+            Point2::new(4.0, 4.0),
+            Point2::new(-4.0, 4.0),
+        ],
+    );
+    let lofted = k.loft(&[bottom, top], tol).unwrap().solid;
+    for (name, solid) in [("rounded", &rounded), ("lofted", &lofted)] {
+        let v0 = k.mass_properties(solid, tol).unwrap().volume;
+        let doc = document_from_bodies(name, &[(name, solid)]).unwrap();
+        for schema in [StepSchema::Ap214, StepSchema::Ap242] {
+            let back = through_step(&doc, schema);
+            let r = bodies_from_document(&back);
+            assert!(r.warnings.is_empty(), "{name}: {:?}", r.warnings);
+            assert_eq!(r.bodies.len(), 1, "{name}");
+            assert_eq!(r.bodies[0].solid.face_count(), solid.face_count(), "{name}");
+            let v = volume(&back);
+            assert!(close(v, v0, 1e-6), "{name} {schema:?}: {v} vs {v0}");
+        }
+    }
+}
