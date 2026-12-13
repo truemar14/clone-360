@@ -363,20 +363,17 @@ const COMMANDS: &[Builder] = &[
         SOLID,
         "CREATE",
         feature(
-            F::Other,
+            F::Thread,
             &[
                 many("Faces", &[K::Face]),
                 toggle("Modeled", false),
-                choice(
-                    "Thread Type",
-                    &["ISO Metric profile", "ANSI Unified Screw Threads"],
-                    0,
-                ),
-                choice("Size", &["M6x1", "M8x1.25", "M10x1.5", "M12x1.75"], 0),
+                choice("Size", THREAD_SIZES, 6),
                 toggle("Full Length", true),
+                len("Length", "10 mm"),
             ],
         ),
-    ),
+    )
+    .tip("Records an ISO metric or Unified thread on cylindrical faces."),
     spec(
         "box",
         "Box",
@@ -531,7 +528,7 @@ const COMMANDS: &[Builder] = &[
             F::Mirror,
             &[
                 many("Objects", PATTERN_OBJECTS),
-                one("Mirror Plane", &[K::Construction]),
+                one("Mirror Plane", &[K::Construction, K::Face]),
             ],
         ),
     )

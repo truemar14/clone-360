@@ -282,7 +282,7 @@ impl CreateCommand {
             }
             FeatureKind::Mirror(m) => {
                 cmd.show_target(mi::OBJECTS, &m.target);
-                let plane = plane_entity(&m.plane);
+                let plane = plane_entity(&m.plane, regen);
                 let hidden = plane.is_none();
                 cmd.form.set_picked(
                     mi::PLANE,
@@ -599,9 +599,8 @@ impl CreateCommand {
             CreateType::Mirror => {
                 let target = self.target(mi::OBJECTS)?;
                 let plane = match self.form.picked(mi::PLANE).first() {
-                    Some(e) => {
-                        plane_ref(*e, cx.document).ok_or("The mirror plane must be a plane")?
-                    }
+                    Some(e) => plane_ref(*e, cx.document, cx.regen)
+                        .ok_or("The mirror plane must be a plane or a flat face")?,
                     None => match &self.base {
                         Some(FeatureKind::Mirror(m)) if self.form.keeps_existing(mi::PLANE) => {
                             m.plane.clone()
@@ -826,8 +825,14 @@ fn point_entity(p: &PointRef) -> Option<EntityRef> {
     }
 }
 
-/// The plane a pick names: an origin plane or a construction plane.
-fn plane_ref(e: EntityRef, doc: &Document) -> Option<PlaneRef> {
+/// The plane a pick names: an origin or construction plane, or a body face.
+fn plane_ref(e: EntityRef, doc: &Document, regen: &Regeneration) -> Option<PlaneRef> {
+    if e.kind == EntityKind::Face {
+        let (body, face) = design::topo_of(e)?;
+        return regen
+            .face_ref(body, c360_topology::FaceId::new(face))
+            .map(PlaneRef::Face);
+    }
     if e.kind != EntityKind::Construction {
         return None;
     }
@@ -846,7 +851,7 @@ fn plane_ref(e: EntityRef, doc: &Document) -> Option<PlaneRef> {
 }
 
 /// The pick that shows a stored plane, if it can be shown.
-fn plane_entity(plane: &PlaneRef) -> Option<EntityRef> {
+fn plane_entity(plane: &PlaneRef, regen: &Regeneration) -> Option<EntityRef> {
     match plane {
         PlaneRef::Origin { plane, .. } => Some(EntityRef::new(
             EntityKind::Construction,
@@ -856,7 +861,12 @@ fn plane_entity(plane: &PlaneRef) -> Option<EntityRef> {
             EntityKind::Construction,
             design::feature_node(*f),
         )),
-        PlaneRef::Face(_) => None,
+        PlaneRef::Face(t) => match regen.resolve_face(t) {
+            Some((body, face, false)) => {
+                Some(design::topo_ref(EntityKind::Face, body, face.index()))
+            }
+            _ => None,
+        },
     }
 }
 
@@ -1281,5 +1291,37 @@ mod tests {
         let spec = registry::find("loft").unwrap();
         let edit = CreateCommand::edit(spec, id, &shell.document, &shell.regen).unwrap();
         assert_eq!(edit.form.picked(lo::PROFILES).len(), 2);
+    }
+
+    #[test]
+    fn mirror_about_a_body_face() {
+        use c360_topology::geom::FaceSurface;
+        let mut shell = Shell::new(box_document(), "Test");
+        let body = &shell.regen.bodies[0];
+        let right = body
+            .solid
+            .faces()
+            .find(|(f, face)| match body.solid.face_surface(*f) {
+                Some(FaceSurface::Plane(p)) => {
+                    let z = p.frame.z.into_inner();
+                    let z = if face.same_sense { z } else { -z };
+                    z.x > 0.5
+                }
+                _ => false,
+            })
+            .map(|(f, _)| design::topo_ref(EntityKind::Face, body.id, f.index()))
+            .unwrap();
+        let body = EntityRef::new(EntityKind::Body, design::body_node(body.id));
+        let mut cmd = start(&mut shell, "mirror");
+        pick(&mut shell, &mut cmd, mi::OBJECTS, &[body]);
+        pick(&mut shell, &mut cmd, mi::PLANE, &[right]);
+        assert!(cmd.error.is_none(), "{:?}", cmd.error);
+        with_cx(&mut shell, |cx| cmd.commit(cx)).unwrap();
+        let b = shell.regen.bodies[1].solid.bounding_box();
+        assert!((b.max.x - 80.0).abs() < 1e-9, "{b:?}");
+        let id = *shell.document.timeline().last().unwrap();
+        let spec = registry::find("mirror").unwrap();
+        let edit = CreateCommand::edit(spec, id, &shell.document, &shell.regen).unwrap();
+        assert_eq!(edit.form.picked(mi::PLANE), [right], "the face shows again");
     }
 }

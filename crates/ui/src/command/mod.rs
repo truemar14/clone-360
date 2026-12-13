@@ -417,6 +417,7 @@ pub fn edit_command(
         K::Chamfer(_) => "chamfer",
         K::Shell(_) => "shell",
         K::Draft(_) => "draft",
+        K::Thread(_) => "thread",
         _ => return None,
     };
     let spec = registry::find(command)?;
