@@ -20,13 +20,16 @@
 
 mod blend;
 mod boolean;
+mod loft;
 mod mass;
+mod mirror;
 mod primitives;
 mod profile;
 mod rebuild;
 mod rust_kernel;
 mod shell;
 mod sweep;
+mod sweep_path;
 mod tessellate;
 mod tweak;
 mod up_to;
@@ -39,6 +42,7 @@ pub use c360_topology::{EntityRef, Solid, ValidityIssue};
 pub use mass::{MassProperties, mass_properties_of_mesh};
 pub use profile::{Profile, ProfileCurve, ProfileSegment, Region};
 pub use rust_kernel::RustKernel;
+pub use sweep_path::{PathSegment, SweepOrientation, SweepPath};
 pub use tessellate::{BodyMesh, EdgePolyline, FaceMesh, TessellationParams, tessellate};
 
 /// Errors a modeling operation can return.
@@ -371,6 +375,27 @@ pub trait ModelingKernel: std::fmt::Debug + Send + Sync {
     /// Combine a target with tool solids.
     fn boolean(&self, op: BooleanOp, target: &Solid, tools: &[Solid], tol: Tolerance) -> OpResult;
 
+    /// Sweep a planar profile along a smooth path. The profile keeps its position
+    /// relative to the path's start point; with [`SweepOrientation::Perpendicular`] it
+    /// turns with the path.
+    fn sweep(
+        &self,
+        profile: &Profile,
+        path: &SweepPath,
+        orientation: SweepOrientation,
+        tol: Tolerance,
+    ) -> OpResult {
+        let _ = (profile, path, orientation, tol);
+        Err(KernelError::Unsupported("sweep"))
+    }
+
+    /// Skin a solid through two or more planar sections, in order. Each section is one
+    /// region without holes; loops may have different numbers of curves.
+    fn loft(&self, sections: &[Profile], tol: Tolerance) -> OpResult {
+        let _ = (sections, tol);
+        Err(KernelError::Unsupported("loft"))
+    }
+
     /// Round edges.
     fn fillet(
         &self,
@@ -411,6 +436,13 @@ pub trait ModelingKernel: std::fmt::Debug + Send + Sync {
     fn draft(&self, body: &Solid, faces: &[FaceId], spec: &DraftSpec, tol: Tolerance) -> OpResult {
         let _ = (body, faces, spec, tol);
         Err(KernelError::Unsupported("draft"))
+    }
+
+    /// Reflect a solid in the plane through `plane.origin` normal to `plane.z`. The
+    /// history maps every input entity to its reflection.
+    fn mirror(&self, body: &Solid, plane: &Frame3, tol: Tolerance) -> OpResult {
+        let _ = (body, plane, tol);
+        Err(KernelError::Unsupported("mirror"))
     }
 
     /// Move (and uniformly scale) a solid. Entity ids are preserved.
