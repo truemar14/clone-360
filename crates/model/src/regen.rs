@@ -25,6 +25,11 @@ use c360_sketch::{
     SolveRequest, SolveStatus, Solver,
 };
 
+mod modify;
+pub mod names;
+
+use names::{FaceNames, Named};
+
 use crate::document::Document;
 use crate::feature::{
     BodyOperation, ExtrudeExtent, ExtrudeFeature, ExtrudeStart, FeatureKind, PlaneDefinition,
@@ -76,6 +81,8 @@ pub struct Body {
     pub component: ComponentId,
     /// The B-rep, in model space.
     pub solid: Solid,
+    /// The persistent name of every face (see [`names`]).
+    pub faces: FaceNames,
 }
 
 /// A triangle-mesh body (from Insert Mesh). Mesh bodies are shown, measured and
@@ -235,6 +242,13 @@ pub struct Regeneration {
     pub planes: BTreeMap<FeatureId, Frame3>,
     /// The outcome of every timeline feature.
     pub status: BTreeMap<FeatureId, FeatureStatus>,
+}
+
+impl Body {
+    fn set(&mut self, named: Named) {
+        self.solid = named.solid;
+        self.faces = named.names;
+    }
 }
 
 impl Regeneration {
@@ -682,6 +696,10 @@ pub fn regenerate(doc: &Document, kernel: &dyn ModelingKernel) -> Regeneration {
                 FeatureKind::Revolve(r) => regen.revolve(id, component, r),
                 FeatureKind::ConstructionPlane(def) => regen.construction_plane(id, def),
                 FeatureKind::Import(import) => regen.import(id, component, import),
+                FeatureKind::Fillet(f) => regen.fillet(id, f),
+                FeatureKind::Chamfer(c) => regen.chamfer(id, c),
+                FeatureKind::Shell(s) => regen.shell(id, s),
+                FeatureKind::Draft(d) => regen.draft(id, d),
                 other => Err(format!("{} is not supported yet", other.type_name())),
             };
             match result {
@@ -718,7 +736,27 @@ impl Regen<'_> {
                 .get(f)
                 .copied()
                 .ok_or_else(|| "its construction plane failed".to_string()),
-            PlaneRef::Face(_) => Err("planes on body faces are not supported yet".into()),
+            PlaneRef::Face(r) => {
+                let (body, face, _) = self
+                    .out
+                    .resolve_face(r)
+                    .ok_or("its face no longer exists")?;
+                let solid = &self.out.body(body).ok_or("its body is gone")?.solid;
+                match solid.face_surface(face) {
+                    Some(c360_topology::geom::FaceSurface::Plane(p)) => {
+                        let frame = p.frame;
+                        let z = if solid.face(face).same_sense {
+                            frame.z
+                        } else {
+                            -frame.z
+                        };
+                        // Keep the frame's x so sketches on the face stay put.
+                        Frame3::new(frame.origin, z.into_inner(), frame.x.into_inner())
+                            .ok_or_else(|| "its face has no usable frame".to_string())
+                    }
+                    _ => Err("its face is not planar".into()),
+                }
+            }
         }
     }
 
@@ -884,7 +922,7 @@ impl Regen<'_> {
                 .kernel
                 .extrude(&profile, &extent, self.tol)
                 .map_err(|e| kernel_message(&e))?;
-            tools.push(out.solid);
+            tools.push(names::swept(id, out.solid, &out.history));
         }
         warnings.extend(self.combine(id, component, e.operation, &e.targets, tools)?);
         Ok(warnings)
@@ -945,24 +983,25 @@ impl Regen<'_> {
         let (profiles, mut warnings) = self.profiles(&r.profiles)?;
         let mut tools = Vec::new();
         for profile in profiles {
-            let mut solid = self
+            let out = self
                 .kernel
                 .revolve(&profile, &axis, angle.clamp(-TAU, TAU), self.tol)
-                .map_err(|e| kernel_message(&e))?
-                .solid;
+                .map_err(|e| kernel_message(&e))?;
+            let mut named = names::swept(id, out.solid, &out.history);
             if back != 0.0 {
                 let rotation = UnitQuaternion::from_axis_angle(&axis.direction, -back);
                 let xf = Similarity3::from_isometry(
                     Isometry3::rotation_wrt_point(rotation, axis.origin),
                     1.0,
                 );
-                solid = self
+                // Transforms keep entity ids, so the names stay valid.
+                named.solid = self
                     .kernel
-                    .transform(&solid, &xf)
+                    .transform(&named.solid, &xf)
                     .map_err(|e| kernel_message(&e))?
                     .solid;
             }
-            tools.push(solid);
+            tools.push(named);
         }
         warnings.extend(self.combine(id, component, r.operation, &r.targets, tools)?);
         Ok(warnings)
@@ -975,16 +1014,17 @@ impl Regen<'_> {
         component: ComponentId,
         op: BodyOperation,
         targets: &[BodyId],
-        tools: Vec<Solid>,
+        tools: Vec<Named>,
     ) -> Outcome {
         let mut warnings = Vec::new();
         if op == BodyOperation::NewBody {
-            self.add_bodies(id, component, self.merge(tools));
+            let merged = self.merge(id, tools);
+            self.add_bodies(id, component, merged);
             return Ok(warnings);
         }
         let tool_box = tools
             .iter()
-            .fold(Aabb3::EMPTY, |acc, s| acc.union(&s.bounding_box()))
+            .fold(Aabb3::EMPTY, |acc, s| acc.union(&s.solid.bounding_box()))
             .expanded(self.tol.linear);
         let hit: Vec<usize> = self
             .out
@@ -1011,24 +1051,28 @@ impl Regen<'_> {
             BodyOperation::Join => {
                 let Some((&first, rest)) = hit.split_first() else {
                     warnings.push("it touches no body, so it made a new one".into());
-                    self.add_bodies(id, component, self.merge(tools));
+                    let merged = self.merge(id, tools);
+                    self.add_bodies(id, component, merged);
                     return Ok(warnings);
                 };
-                let mut others: Vec<Solid> = rest
-                    .iter()
-                    .map(|&i| self.out.bodies[i].solid.clone())
-                    .collect();
+                let mut others: Vec<Named> =
+                    rest.iter().map(|&i| self.out.bodies[i].named()).collect();
                 others.extend(tools);
+                let solids: Vec<Solid> = others.iter().map(|n| n.solid.clone()).collect();
                 let joined = self
                     .kernel
                     .boolean(
                         BooleanOp::Union,
                         &self.out.bodies[first].solid,
-                        &others,
+                        &solids,
                         self.tol,
                     )
                     .map_err(|e| kernel_message(&e))?;
-                self.out.bodies[first].solid = joined.solid;
+                let target = self.out.bodies[first].named();
+                let mut inputs = vec![&target];
+                inputs.extend(others.iter());
+                let named = names::carried(id, joined.solid, &joined.history, &inputs, None, None);
+                self.out.bodies[first].set(named);
                 for &i in rest.iter().rev() {
                     self.out.bodies.remove(i);
                 }
@@ -1047,24 +1091,28 @@ impl Regen<'_> {
                 // Work out every result before changing any body, so a feature that
                 // fails part-way contributes nothing.
                 let mut results = Vec::with_capacity(hit.len());
+                let solids: Vec<Solid> = tools.iter().map(|n| n.solid.clone()).collect();
                 for &i in &hit {
-                    let body = &self.out.bodies[i].solid;
+                    let body = self.out.bodies[i].named();
                     let result = if op == BodyOperation::Cut {
-                        self.kernel
-                            .boolean(BooleanOp::Subtract, body, &tools, self.tol)
-                            .map_err(|e| kernel_message(&e))?
-                            .solid
+                        let out = self
+                            .kernel
+                            .boolean(BooleanOp::Subtract, &body.solid, &solids, self.tol)
+                            .map_err(|e| kernel_message(&e))?;
+                        let mut inputs = vec![&body];
+                        inputs.extend(tools.iter());
+                        names::carried(id, out.solid, &out.history, &inputs, None, None)
                     } else {
-                        self.intersect(body, &tools)?
+                        self.intersect(id, &body, &tools)?
                     };
                     results.push((i, result));
                 }
                 let mut emptied = Vec::new();
-                for (i, solid) in results {
-                    if solid.is_empty() {
+                for (i, named) in results {
+                    if named.solid.is_empty() {
                         emptied.push(i);
                     } else {
-                        self.out.bodies[i].solid = solid;
+                        self.out.bodies[i].set(named);
                     }
                 }
                 for &i in emptied.iter().rev() {
@@ -1081,55 +1129,68 @@ impl Regen<'_> {
     /// The part of `body` inside any of `tools`: body ∩ (t1 ∪ t2 ∪ …). The kernel folds
     /// a tool list as body ∩ t1 ∩ t2, so each tool is intersected on its own and the
     /// pieces are joined.
-    fn intersect(&self, body: &Solid, tools: &[Solid]) -> Result<Solid, String> {
-        let body_box = body.bounding_box().expanded(self.tol.linear);
+    fn intersect(&self, id: FeatureId, body: &Named, tools: &[Named]) -> Result<Named, String> {
+        let body_box = body.solid.bounding_box().expanded(self.tol.linear);
         let mut pieces = Vec::new();
         for tool in tools {
-            if !tool.bounding_box().intersects(&body_box) {
+            if !tool.solid.bounding_box().intersects(&body_box) {
                 continue;
             }
-            let piece = self
+            let out = self
                 .kernel
                 .boolean(
                     BooleanOp::Intersect,
-                    body,
-                    std::slice::from_ref(tool),
+                    &body.solid,
+                    std::slice::from_ref(&tool.solid),
                     self.tol,
                 )
-                .map_err(|e| kernel_message(&e))?
-                .solid;
-            if !piece.is_empty() {
+                .map_err(|e| kernel_message(&e))?;
+            let piece = names::carried(id, out.solid, &out.history, &[body, tool], None, None);
+            if !piece.solid.is_empty() {
                 pieces.push(piece);
             }
         }
         let mut pieces = pieces.into_iter();
         let Some(first) = pieces.next() else {
-            return Ok(Solid::default());
+            return Ok(Named::default());
         };
-        let rest: Vec<Solid> = pieces.collect();
+        let rest: Vec<Named> = pieces.collect();
         if rest.is_empty() {
             return Ok(first);
         }
-        Ok(self
+        let solids: Vec<Solid> = rest.iter().map(|n| n.solid.clone()).collect();
+        let out = self
             .kernel
-            .boolean(BooleanOp::Union, &first, &rest, self.tol)
-            .map_err(|e| kernel_message(&e))?
-            .solid)
+            .boolean(BooleanOp::Union, &first.solid, &solids, self.tol)
+            .map_err(|e| kernel_message(&e))?;
+        let mut inputs = vec![&first];
+        inputs.extend(rest.iter());
+        Ok(names::carried(
+            id,
+            out.solid,
+            &out.history,
+            &inputs,
+            None,
+            None,
+        ))
     }
 
     /// Union touching or overlapping solids so one feature makes as few bodies as
     /// possible; solids the kernel cannot union stay separate.
-    fn merge(&self, solids: Vec<Solid>) -> Vec<Solid> {
-        let mut merged: Vec<Solid> = Vec::new();
+    fn merge(&self, id: FeatureId, solids: Vec<Named>) -> Vec<Named> {
+        let mut merged: Vec<Named> = Vec::new();
         'next: for s in solids {
-            let b = s.bounding_box().expanded(self.tol.linear);
+            let b = s.solid.bounding_box().expanded(self.tol.linear);
             for m in &mut merged {
-                if m.bounding_box().intersects(&b)
-                    && let Ok(out) =
-                        self.kernel
-                            .boolean(BooleanOp::Union, m, std::slice::from_ref(&s), self.tol)
+                if m.solid.bounding_box().intersects(&b)
+                    && let Ok(out) = self.kernel.boolean(
+                        BooleanOp::Union,
+                        &m.solid,
+                        std::slice::from_ref(&s.solid),
+                        self.tol,
+                    )
                 {
-                    *m = out.solid;
+                    *m = names::carried(id, out.solid, &out.history, &[m, &s], None, None);
                     continue 'next;
                 }
             }
@@ -1138,15 +1199,16 @@ impl Regen<'_> {
         merged
     }
 
-    fn add_bodies(&mut self, feature: FeatureId, component: ComponentId, solids: Vec<Solid>) {
-        for (index, solid) in solids.into_iter().enumerate() {
+    fn add_bodies(&mut self, feature: FeatureId, component: ComponentId, solids: Vec<Named>) {
+        for (index, named) in solids.into_iter().enumerate() {
             self.out.bodies.push(Body {
                 id: BodyId {
                     feature,
                     index: index as u32,
                 },
                 component,
-                solid,
+                solid: named.solid,
+                faces: named.names,
             });
         }
     }

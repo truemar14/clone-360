@@ -2,16 +2,16 @@
 
 use c360_core_math::{Similarity3, Tolerance};
 use c360_topology::geom::SamplingTolerance;
-use c360_topology::{EntityRef, Solid, ValidityIssue};
+use c360_topology::{EdgeId, EntityRef, FaceId, Solid, ValidityIssue};
 
 use crate::boolean;
 use crate::mass::{MeshIntegrals, mean_vertex};
 use crate::primitives::{self, Built};
 use crate::tessellate::tessellate_with;
 use crate::{
-    Axis, BodyMesh, BooleanOp, Capabilities, Extent, InputRef, KernelError, MassProperties,
-    ModelingKernel, OpOutput, OpResult, Primitive, Profile, ShapeHistory, TessellationParams,
-    sweep, tessellate,
+    Axis, BodyMesh, BooleanOp, Capabilities, ChamferSpec, DraftSpec, Extent, FilletRadius,
+    InputRef, KernelError, MassProperties, ModelingKernel, OpOutput, OpResult, Primitive, Profile,
+    ShapeHistory, TessellationParams, blend, shell, sweep, tessellate,
 };
 
 /// Clone 360's own B-rep kernel (ADR 0001).
@@ -48,7 +48,9 @@ impl ModelingKernel for RustKernel {
             revolve: true,
             planar_booleans: true,
             curved_booleans: true,
-            ..Capabilities::default()
+            blends: true,
+            shell: true,
+            draft: true,
         }
     }
 
@@ -76,6 +78,56 @@ impl ModelingKernel for RustKernel {
         )?;
         done.warnings = warnings;
         Ok(done)
+    }
+
+    fn fillet(
+        &self,
+        body: &Solid,
+        edges: &[EdgeId],
+        radius: &FilletRadius,
+        tol: Tolerance,
+    ) -> OpResult {
+        let FilletRadius::Constant(r) = *radius;
+        blend::blend(body, edges, &blend::BlendSpec::Fillet(r), &tol)
+    }
+
+    fn chamfer(
+        &self,
+        body: &Solid,
+        edges: &[EdgeId],
+        spec: &ChamferSpec,
+        tol: Tolerance,
+    ) -> OpResult {
+        let spec = match *spec {
+            ChamferSpec::EqualDistance(d) => blend::BlendSpec::Chamfer(d, d),
+            ChamferSpec::TwoDistances(a, b) => blend::BlendSpec::Chamfer(a, b),
+            ChamferSpec::DistanceAngle(d, angle) => blend::BlendSpec::ChamferAngle(d, angle),
+        };
+        blend::blend(body, edges, &spec, &tol)
+    }
+
+    fn shell(
+        &self,
+        body: &Solid,
+        open_faces: &[FaceId],
+        thickness: f64,
+        tol: Tolerance,
+    ) -> OpResult {
+        let out = shell::shell(body, open_faces, thickness, &tol)?;
+        let warnings = out.warnings;
+        let mut done = Self::finish(
+            Built {
+                solid: out.solid,
+                history: out.history,
+            },
+            &tol,
+        )?;
+        done.warnings = warnings;
+        Ok(done)
+    }
+
+    fn draft(&self, body: &Solid, faces: &[FaceId], spec: &DraftSpec, tol: Tolerance) -> OpResult {
+        shell::draft(body, faces, spec, &tol)
     }
 
     fn transform(&self, body: &Solid, xf: &Similarity3) -> OpResult {

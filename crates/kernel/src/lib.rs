@@ -18,15 +18,20 @@
 //!   which inputs, so `model` can maintain persistent names across recomputes.
 //! - Tolerances come from `c360_core_math::Tolerance` and are passed explicitly.
 
+mod blend;
 mod boolean;
 mod mass;
 mod primitives;
 mod profile;
+mod rebuild;
 mod rust_kernel;
+mod shell;
 mod sweep;
 mod tessellate;
+mod tweak;
 mod up_to;
 
+pub use blend::is_smooth as is_smooth_edge;
 use c360_core_math::{Frame3, Point3, Similarity3, Tolerance, UnitVector3};
 use c360_topology::{EdgeId, FaceId};
 pub use c360_topology::{EntityRef, Solid, ValidityIssue};
@@ -304,6 +309,21 @@ pub enum ChamferSpec {
     EqualDistance(f64),
     /// Different setbacks on the two faces.
     TwoDistances(f64, f64),
+    /// A setback on the first face and the bevel's angle to that face (radians).
+    DistanceAngle(f64, f64),
+}
+
+/// How to draft faces.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DraftSpec {
+    /// The direction the part is pulled out of the mold. Drafted faces lean so that the
+    /// part narrows along it.
+    pub pull: UnitVector3,
+    /// A point on the neutral plane (perpendicular to `pull`), where faces keep their
+    /// size.
+    pub neutral: Point3,
+    /// Draft angle in radians, `|angle| < π/2`; negative leans faces the other way.
+    pub angle: f64,
 }
 
 /// Which operations a kernel implements, so test harnesses can skip the rest.
@@ -323,6 +343,8 @@ pub struct Capabilities {
     pub blends: bool,
     /// [`ModelingKernel::shell`].
     pub shell: bool,
+    /// [`ModelingKernel::draft`].
+    pub draft: bool,
 }
 
 /// The swappable boundary between modeling features and the algorithms that build solids.
@@ -383,6 +405,12 @@ pub trait ModelingKernel: std::fmt::Debug + Send + Sync {
     ) -> OpResult {
         let _ = (body, open_faces, thickness, tol);
         Err(KernelError::Unsupported("shell"))
+    }
+
+    /// Tilt planar (and cylindrical, along the pull direction) faces for molding.
+    fn draft(&self, body: &Solid, faces: &[FaceId], spec: &DraftSpec, tol: Tolerance) -> OpResult {
+        let _ = (body, faces, spec, tol);
+        Err(KernelError::Unsupported("draft"))
     }
 
     /// Move (and uniformly scale) a solid. Entity ids are preserved.

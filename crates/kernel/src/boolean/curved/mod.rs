@@ -35,10 +35,10 @@
 //! Faces on one periodic surface whose union would wrap all the way around without a
 //! seam stay separate faces.
 
-mod build;
-mod face;
-mod graph;
-mod ssi;
+pub(crate) mod build;
+pub(crate) mod face;
+pub(crate) mod graph;
+pub(crate) mod ssi;
 
 use std::collections::HashMap;
 

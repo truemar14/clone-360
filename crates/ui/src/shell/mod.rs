@@ -873,15 +873,8 @@ impl Shell {
         // End the running command first: its preview may be the very feature, or change it.
         self.cancel_active();
         self.finish_sketch();
-        let spec = match self.document.feature(id).map(|n| &n.feature.kind) {
-            Some(c360_model::FeatureKind::Extrude(_)) => command::registry::find("extrude"),
-            Some(c360_model::FeatureKind::Revolve(_)) => command::registry::find("revolve"),
-            _ => None,
-        };
-        if let Some(cmd) = spec
-            .and_then(|spec| command::FeatureCommand::edit(spec, id, &self.document, &self.regen))
-        {
-            self.start(ctx, Box::new(cmd));
+        if let Some(cmd) = command::edit_command(id, &self.document, &self.regen) {
+            self.start(ctx, cmd);
             return;
         }
         let name = self

@@ -185,6 +185,8 @@ pub enum FeatureKind {
     Chamfer,
     /// Shell.
     Shell,
+    /// Draft.
+    Draft,
     /// Combine.
     Combine,
     /// Move/copy.
@@ -220,6 +222,7 @@ impl FeatureKind {
             Self::Fillet => icons::SQUARE_HALF,
             Self::Chamfer => icons::TRIANGLE,
             Self::Shell => icons::SELECTION_FOREGROUND,
+            Self::Draft => icons::TRIANGLE,
             Self::Combine => icons::UNITE,
             Self::Move => icons::ARROWS_OUT_CARDINAL,
             Self::Pattern => icons::DOTS_NINE,
@@ -478,6 +481,7 @@ pub fn feature_kind(kind: &c360_model::FeatureKind) -> FeatureKind {
         M::Fillet(_) => FeatureKind::Fillet,
         M::Chamfer(_) => FeatureKind::Chamfer,
         M::Shell(_) => FeatureKind::Shell,
+        M::Draft(_) => FeatureKind::Draft,
         M::Hole(_) => FeatureKind::Hole,
         M::RectangularPattern(_) | M::CircularPattern(_) => FeatureKind::Pattern,
         M::Mirror(_) => FeatureKind::Mirror,
