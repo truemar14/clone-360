@@ -462,34 +462,41 @@ impl Shell {
             self.start_sketch(ctx, plane);
             return;
         }
-        let extent = self
+        // The same size the scene draws planes at, so the squares match.
+        let extent = crate::scene_sync::display_size(&self.regen);
+        let construction = self
             .regen
-            .bodies
+            .planes
             .iter()
-            .map(|b| {
-                let bb = b.solid.bounding_box();
-                [bb.min.x, bb.min.y, bb.min.z, bb.max.x, bb.max.y, bb.max.z]
-                    .into_iter()
-                    .fold(0.0_f64, |m, v| m.max(v.abs()))
-            })
-            .fold(40.0_f64, f64::max);
-        self.plane_pick = Some(PlanePick::new(extent * 1.1));
+            .filter(|(f, _)| self.design.is_visible(crate::design::feature_node(**f)))
+            .map(|(f, p)| (*f, *p))
+            .collect();
+        self.plane_pick = Some(
+            PlanePick::new(extent, self.document.root_component()).with_construction(construction),
+        );
         // A leftover message would hide the "select a plane" prompt.
         self.message = None;
     }
 
-    /// An origin plane picked in the browser, if any.
+    /// An origin or construction plane picked in the browser, if any.
     fn selected_plane(&self) -> Option<c360_model::PlaneRef> {
-        self.selection
-            .selected()
-            .iter()
-            .find_map(|e| match crate::design::origin_item(e.id)? {
-                crate::design::OriginItem::Plane(plane) => Some(c360_model::PlaneRef::Origin {
+        self.selection.selected().iter().find_map(|e| {
+            if e.kind != crate::selection::EntityKind::Construction {
+                return None;
+            }
+            if let Some(crate::design::OriginItem::Plane(plane)) = crate::design::origin_item(e.id)
+            {
+                return Some(c360_model::PlaneRef::Origin {
                     component: self.document.root_component(),
                     plane,
-                }),
-                _ => None,
-            })
+                });
+            }
+            let f = crate::design::node_feature(e.id)?;
+            self.regen
+                .planes
+                .contains_key(&f)
+                .then_some(c360_model::PlaneRef::Construction(f))
+        })
     }
 
     /// Add a sketch on `plane` and open it.
@@ -589,10 +596,6 @@ impl Shell {
         let ctx = ui.ctx().clone();
         if let Some(pick) = &mut self.plane_pick {
             if let Some(plane) = pick.frame(ui, response, clicked, view) {
-                let plane = c360_model::PlaneRef::Origin {
-                    component: self.document.root_component(),
-                    plane,
-                };
                 self.start_sketch(&ctx, plane);
             } else if let Some(plane) = self.selected_plane() {
                 self.selection.clear();

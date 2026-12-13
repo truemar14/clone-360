@@ -139,7 +139,7 @@ pub fn pick(
     // decides which edges, vertices and curves are hidden.
     let mut face: Option<Candidate> = None;
     for (id, inst) in scene.instances() {
-        if !inst.style.visible {
+        if !inst.style.visible || !scene.is_pickable(id) {
             continue;
         }
         let Some((m, mesh)) = scene.instance_matrix(inst) else {
@@ -220,7 +220,7 @@ pub fn pick(
         };
 
     for (id, inst) in scene.instances() {
-        if !inst.style.visible || !(options.edges || options.vertices) {
+        if !inst.style.visible || !scene.is_pickable(id) || !(options.edges || options.vertices) {
             continue;
         }
         let Some((m, mesh)) = scene.instance_matrix(inst) else {
@@ -343,6 +343,16 @@ mod tests {
             assert!((hit.depth - 90.0).abs() < 1e-3);
             assert!((hit.normal.unwrap() - DVec3::Z).length() < 1e-6);
         }
+    }
+
+    #[test]
+    fn unpickable_instances_are_skipped() {
+        let (mut scene, id) = scene_with_box();
+        let cam = front_camera(Projection::Perspective);
+        scene.set_pickable(id, false);
+        assert!(pick(&scene, &cam, VP / 2.0, VP, &PickOptions::default()).is_none());
+        scene.set_pickable(id, true);
+        assert!(pick(&scene, &cam, VP / 2.0, VP, &PickOptions::default()).is_some());
     }
 
     #[test]

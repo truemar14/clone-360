@@ -11,7 +11,10 @@ use c360_kernel::{ModelingKernel, TessellationParams};
 use c360_model::{BodyId, FeatureId, SketchEntityId};
 use c360_render::{BodyStyle, Curve, CurveSet, CurveSetId, InstanceId, MeshData, Scene, SceneItem};
 
-use crate::design::{self, body_node, feature_node, topo_of, topo_ref};
+mod construct;
+pub use construct::{CONSTRUCTION_COLOR, ORIGIN_COLOR, display_size};
+
+use crate::design::{self, NodeId, body_node, feature_node, topo_of, topo_ref};
 use crate::selection::{EntityKind, EntityRef, SelectionFilter};
 use crate::shell::Shell;
 
@@ -30,6 +33,12 @@ pub struct SceneSync {
     sketches: BTreeMap<CurveSetId, FeatureId>,
     /// Shaded, pickable closed regions of each visible sketch; face ids are region indices.
     profiles: BTreeMap<InstanceId, FeatureId>,
+    /// Translucent squares of origin and construction planes.
+    construction_quads: BTreeMap<InstanceId, NodeId>,
+    /// Outlines of planes, axes and point crosses, one set each.
+    construction_curves: BTreeMap<CurveSetId, NodeId>,
+    /// The origin's point, axes and planes.
+    origin: Vec<construct::OriginEntry>,
 }
 
 /// Construction curves of sketches outside sketch mode.
@@ -69,6 +78,17 @@ impl SceneSync {
             }
         }
         self.profiles.clear();
+        for &instance in self.construction_quads.keys() {
+            if let Some(mesh) = scene.instance(instance).map(|i| i.mesh) {
+                scene.remove_mesh(mesh);
+            }
+        }
+        self.construction_quads.clear();
+        for &set in self.construction_curves.keys() {
+            scene.remove_curves(set);
+        }
+        self.construction_curves.clear();
+        self.origin.clear();
 
         let kernel = shell.kernel();
         for body in &shell.regen.bodies {
@@ -157,6 +177,7 @@ impl SceneSync {
                 }
             }
         }
+        self.add_construction(scene, shell);
         true
     }
 
@@ -177,6 +198,18 @@ impl SceneSync {
     /// The entity a viewport pick stands for, given what the selection filter allows. A
     /// face or edge pick becomes its body when only bodies may be picked.
     pub fn entity(&self, item: SceneItem, filter: SelectionFilter) -> Option<EntityRef> {
+        let construction = match item {
+            SceneItem::Face { instance, .. } | SceneItem::Body(instance) => {
+                self.construction_quads.get(&instance).copied()
+            }
+            SceneItem::Curve { set, .. } => self.construction_curves.get(&set).copied(),
+            _ => None,
+        };
+        if let Some(node) = construction {
+            return filter
+                .allows(EntityKind::Construction)
+                .then(|| EntityRef::new(EntityKind::Construction, node));
+        }
         let mesh_instance = match item {
             SceneItem::Body(i)
             | SceneItem::Face { instance: i, .. }
@@ -369,6 +402,19 @@ impl SceneSync {
                     face: region as u32,
                 })
             }
+            EntityKind::Construction => {
+                if let Some((&instance, _)) = self
+                    .construction_quads
+                    .iter()
+                    .find(|(_, n)| **n == entity.id)
+                {
+                    return Some(SceneItem::Face { instance, face: 0 });
+                }
+                self.construction_curves
+                    .iter()
+                    .find(|(_, n)| **n == entity.id)
+                    .map(|(&set, _)| SceneItem::Curve { set, curve: 0 })
+            }
             EntityKind::SketchEntity => {
                 let (sketch, entity) = design::sketch_entity_of(entity)?;
                 let set = self
@@ -399,6 +445,7 @@ impl SceneSync {
                 i.style.visible = profiles;
             }
         }
+        self.sync_construction_visibility(scene, shell);
         let selected: std::collections::BTreeSet<SceneItem> = shell
             .selection
             .selected()
@@ -619,6 +666,63 @@ mod tests {
             "{picked:?}"
         );
         assert!(!picked.iter().any(|e| e.kind == EntityKind::Vertex));
+    }
+
+    #[test]
+    fn construction_planes_are_drawn_and_picked() {
+        let mut doc = box_document();
+        let d = doc.length("15 mm").unwrap();
+        let plane = doc
+            .add_feature(c360_model::Feature {
+                name: String::new(),
+                component: doc.root_component(),
+                kind: c360_model::FeatureKind::ConstructionPlane(
+                    c360_model::feature::PlaneDefinition::Offset {
+                        plane: c360_model::PlaneRef::Origin {
+                            component: doc.root_component(),
+                            plane: c360_model::naming::OriginPlane::XZ,
+                        },
+                        distance: d,
+                    },
+                ),
+            })
+            .unwrap();
+        let shell = Shell::new(doc, "Box");
+        let mut scene = Scene::new();
+        let mut sync = SceneSync::default();
+        sync.update(&mut scene, &shell);
+        // The origin's three planes and the construction plane.
+        assert_eq!(sync.construction_quads.len(), 4);
+        let (&instance, _) = sync
+            .construction_quads
+            .iter()
+            .find(|(_, n)| **n == feature_node(plane))
+            .unwrap();
+        let picked = sync
+            .entity(SceneItem::Face { instance, face: 0 }, SelectionFilter::ALL)
+            .unwrap();
+        assert_eq!(
+            picked,
+            EntityRef::new(EntityKind::Construction, feature_node(plane))
+        );
+        assert_eq!(
+            sync.item(picked),
+            Some(SceneItem::Face { instance, face: 0 })
+        );
+        let faces = SelectionFilter::of(&[EntityKind::Face]);
+        assert_eq!(
+            sync.entity(SceneItem::Face { instance, face: 0 }, faces),
+            None
+        );
+        let (&set, _) = sync
+            .construction_curves
+            .iter()
+            .find(|(_, n)| **n == feature_node(plane))
+            .unwrap();
+        assert_eq!(
+            sync.entity(SceneItem::Curve { set, curve: 0 }, SelectionFilter::ALL),
+            Some(picked)
+        );
     }
 
     #[test]

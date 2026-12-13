@@ -12,6 +12,9 @@
 use std::collections::BTreeMap;
 use std::f64::consts::TAU;
 
+mod construct;
+pub use construct::{line_plane_intersection, plane_intersection};
+
 use c360_core_math::nalgebra::{Isometry3, UnitQuaternion};
 use c360_core_math::{Aabb3, Frame3, Point2, Point3, Similarity3, Tolerance, Vector3};
 use c360_geometry::Circle2;
@@ -32,8 +35,8 @@ use names::{FaceNames, Named};
 
 use crate::document::Document;
 use crate::feature::{
-    BodyOperation, ExtrudeExtent, ExtrudeFeature, ExtrudeStart, FeatureKind, PlaneDefinition,
-    RevolveExtent, RevolveFeature,
+    BodyOperation, ExtrudeExtent, ExtrudeFeature, ExtrudeStart, FeatureKind, RevolveExtent,
+    RevolveFeature,
 };
 use crate::ids::{BodyId, ComponentId, FeatureId, SketchEntityId};
 use crate::naming::{AxisRef, OriginAxis, OriginPlane, PlaneRef};
@@ -240,6 +243,10 @@ pub struct Regeneration {
     pub sketches: BTreeMap<FeatureId, SketchGeometry>,
     /// Construction planes by feature.
     pub planes: BTreeMap<FeatureId, Frame3>,
+    /// Construction axes by feature.
+    pub axes: BTreeMap<FeatureId, Axis>,
+    /// Construction points by feature.
+    pub points: BTreeMap<FeatureId, Point3>,
     /// The outcome of every timeline feature.
     pub status: BTreeMap<FeatureId, FeatureStatus>,
 }
@@ -695,6 +702,8 @@ pub fn regenerate(doc: &Document, kernel: &dyn ModelingKernel) -> Regeneration {
                 FeatureKind::Extrude(e) => regen.extrude(id, component, e),
                 FeatureKind::Revolve(r) => regen.revolve(id, component, r),
                 FeatureKind::ConstructionPlane(def) => regen.construction_plane(id, def),
+                FeatureKind::ConstructionAxis(def) => regen.construction_axis(id, def),
+                FeatureKind::ConstructionPoint(def) => regen.construction_point(id, def),
                 FeatureKind::Import(import) => regen.import(id, component, import),
                 FeatureKind::Fillet(f) => regen.fillet(id, f),
                 FeatureKind::Chamfer(c) => regen.chamfer(id, c),
@@ -758,19 +767,6 @@ impl Regen<'_> {
                 }
             }
         }
-    }
-
-    fn construction_plane(&mut self, id: FeatureId, def: &PlaneDefinition) -> Outcome {
-        let frame = match def {
-            PlaneDefinition::Offset { plane, distance } => {
-                let mut frame = self.plane(plane)?;
-                frame.origin += frame.z.into_inner() * self.value(*distance)?;
-                frame
-            }
-            _ => return Err("this kind of construction plane is not supported yet".into()),
-        };
-        self.out.planes.insert(id, frame);
-        Ok(Vec::new())
     }
 
     fn import(
@@ -930,7 +926,14 @@ impl Regen<'_> {
 
     fn axis(&self, r: &AxisRef) -> Result<Axis, String> {
         let (origin, direction) = match r {
-            AxisRef::Origin { axis, .. } => (Point3::origin(), origin_axis_direction(*axis)),
+            AxisRef::Origin { axis, .. } => {
+                let a = construct::origin_axis(*axis);
+                (a.origin, a.direction.into_inner())
+            }
+            AxisRef::Construction(f) => {
+                let a = self.construction_axis_of(*f)?;
+                (a.origin, a.direction.into_inner())
+            }
             AxisRef::SketchLine { sketch, line } => {
                 let g = self
                     .out
@@ -955,7 +958,10 @@ impl Regen<'_> {
                 let (a, b) = (g.to_world(a), g.to_world(b));
                 (a, b - a)
             }
-            _ => return Err("this kind of axis is not supported yet".into()),
+            AxisRef::Entity(r) => {
+                let a = self.entity_axis(r)?;
+                (a.origin, a.direction.into_inner())
+            }
         };
         let direction = c360_core_math::UnitVector3::try_new(direction, 1e-12)
             .ok_or("the axis has no length")?;

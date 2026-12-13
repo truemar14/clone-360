@@ -458,6 +458,8 @@ pub struct Scene {
     pub(crate) curve_sets: BTreeMap<CurveSetId, CurveSetEntry>,
     /// Selected and hovered items.
     pub selection: Selection,
+    /// Instances drawn but skipped by picking.
+    unpickable: BTreeSet<InstanceId>,
 }
 
 impl Scene {
@@ -571,6 +573,7 @@ impl Scene {
     pub fn remove_instance(&mut self, id: InstanceId) {
         self.touch();
         self.instances.remove(&id);
+        self.unpickable.remove(&id);
         let refers = |item: &SceneItem| match *item {
             SceneItem::Body(i)
             | SceneItem::Face { instance: i, .. }
@@ -604,6 +607,26 @@ impl Scene {
         if let Some(entry) = self.curve_sets.get_mut(&id) {
             entry.visible = visible;
         }
+    }
+
+    /// Whether a curve set is shown (`None` if there is no such set).
+    pub fn curves_visible(&self, id: CurveSetId) -> Option<bool> {
+        self.curve_sets.get(&id).map(|entry| entry.visible)
+    }
+
+    /// Let picking find an instance (the default) or skip it while it stays drawn, as
+    /// for a translucent plane in front of the faces a click is meant for.
+    pub fn set_pickable(&mut self, id: InstanceId, pickable: bool) {
+        if pickable {
+            self.unpickable.remove(&id);
+        } else {
+            self.unpickable.insert(id);
+        }
+    }
+
+    /// Whether picking considers an instance.
+    pub fn is_pickable(&self, id: InstanceId) -> bool {
+        !self.unpickable.contains(&id)
     }
 
     /// Remove a curve set.
