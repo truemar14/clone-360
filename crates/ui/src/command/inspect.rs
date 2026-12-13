@@ -617,8 +617,10 @@ impl Command for PropertiesCommand {
 #[derive(Debug)]
 pub struct SectionCommand {
     form: DialogCommand,
-    /// The plane reference of the current pick, and the pick it came from.
-    plane: Option<(EntityRef, c360_model::PlaneRef)>,
+    /// The pick the plane and error below were worked out from.
+    pick: Option<EntityRef>,
+    /// The plane reference of that pick, if it is a plane.
+    plane: Option<c360_model::PlaneRef>,
     /// The Distance field in mm, as last evaluated.
     offset: f64,
     error: Option<String>,
@@ -635,6 +637,7 @@ impl SectionCommand {
     pub fn new(spec: &'static CommandSpec) -> Self {
         Self {
             form: DialogCommand::new(spec),
+            pick: None,
             plane: None,
             offset: 0.0,
             error: None,
@@ -651,13 +654,14 @@ impl SectionCommand {
             self.offset = v;
         }
         let pick = self.form.picked(section_field::PLANE).first().copied();
-        if self.plane.as_ref().map(|(e, _)| *e) == pick {
+        if self.pick == pick {
             return;
         }
+        self.pick = pick;
         self.error = None;
         self.plane = pick.and_then(
             |e| match super::feature::plane_ref(e, cx.document, cx.regen) {
-                Ok(r) if inspect::plane_frame(&r, cx.regen).is_some() => Some((e, r)),
+                Ok(r) if inspect::plane_frame(&r, cx.regen).is_some() => Some(r),
                 Ok(_) => {
                     self.error = Some("The face is not planar".into());
                     None
@@ -716,7 +720,7 @@ impl Command for SectionCommand {
     }
 
     fn section(&self, _regen: &c360_model::Regeneration) -> Option<SectionDef> {
-        let (_, plane) = self.plane.as_ref()?;
+        let plane = self.plane.as_ref()?;
         Some(SectionDef {
             plane: plane.clone(),
             offset: self.offset,

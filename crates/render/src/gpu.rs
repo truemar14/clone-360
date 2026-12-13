@@ -1283,8 +1283,11 @@ impl<'a> FrameBuilder<'a> {
             let mesh = &meshes[&v.mesh];
             if draw_edges(v) && mesh.edges.is_some() {
                 let slot = out.body(v.model_view, edge_color, [1.0, 0.0, 0.0, 0.0], target);
-                // Body edges are cut by a section plane; curves are not.
-                out.bodies[slot as usize].target[2] = 1.0;
+                // Body edges are cut by a section plane, unless their instance is left
+                // whole; curves are not.
+                if v.uncut == 0 {
+                    out.bodies[slot as usize].target[2] = 1.0;
+                }
                 out.lines(
                     slot,
                     LineSource::Edges(v.mesh),
@@ -1379,6 +1382,10 @@ impl<'a> FrameBuilder<'a> {
                         [3.0, 4e-4, 0.0, 0.0],
                         target,
                     );
+                    // A highlighted edge is cut like the edge itself.
+                    if v.uncut == 0 {
+                        out.bodies[slot as usize].target[2] = 1.0;
+                    }
                     out.lines(
                         slot,
                         LineSource::Edges(v.mesh),
@@ -1406,6 +1413,9 @@ impl<'a> FrameBuilder<'a> {
                         [7.0, 1e-3, 0.0, 0.0],
                         target,
                     );
+                    if v.uncut == 0 {
+                        out.bodies[slot as usize].target[2] = 1.0;
+                    }
                     out.lines(slot, LineSource::Overlay, start..start + 1);
                 }
                 SceneItem::Curve { set, curve } => {

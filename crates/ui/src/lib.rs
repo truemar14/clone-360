@@ -262,8 +262,6 @@ impl Clone360App {
     }
 }
 
-/// Draw the running command's overlay (Measure's distance, a centre of mass) over the
-/// viewport.
 /// While a Section Analysis is kept on, a chip in the canvas corner removes it.
 fn section_chip(ui: &mut egui::Ui, shell: &mut Shell, rect: egui::Rect) {
     if !shell.has_section() || shell.active_command().is_some() {
@@ -289,6 +287,8 @@ fn section_chip(ui: &mut egui::Ui, shell: &mut Shell, rect: egui::Rect) {
         });
 }
 
+/// Draw the running command's overlay (Measure's distance, a centre of mass) over the
+/// viewport.
 fn draw_command_overlay(ui: &egui::Ui, shell: &Shell, panel: &ViewportPanel, rect: egui::Rect) {
     let Some(cmd) = shell.active_command() else {
         return;

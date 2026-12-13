@@ -81,6 +81,17 @@ fn cut_away(view_pos: vec3<f32>) -> bool {
     return section_on() && dot(frame.section.xyz, view_pos) + frame.section.w > slack;
 }
 
+// Whether the eye sits in the cut-away half. Only then can the line of sight to a kept
+// fragment have passed through removed material; otherwise a back face in view is the
+// inside of an open surface, not a cut.
+fn eye_in_cut() -> bool {
+    if is_ortho() {
+        // The eye is at +Z infinity in view space.
+        return frame.section.z > 0.0;
+    }
+    return frame.section.w > 0.0;
+}
+
 // ---------------------------------------------------------------------------------------
 // Fullscreen helpers
 
@@ -176,7 +187,7 @@ fn fs_mesh(in: MeshOut, @builtin(front_facing) front: bool) -> @location(0) vec4
     }
     // Mirrored instances flip the winding, so the rasteriser's notion of front is inverted.
     let outward = front != ((in.flags & FLAG_MIRRORED) != 0u);
-    if cut && section_on() && !outward && in.color.a > 0.999 {
+    if cut && section_on() && eye_in_cut() && !outward && in.color.a > 0.999 {
         // The inside of a cut solid: draw it as the section's cap, lit as if it faced
         // the viewer, so the cut reads as one flat colour whatever lies behind it.
         var towards_eye = vec3<f32>(0.0, 0.0, 1.0);
@@ -273,7 +284,12 @@ fn vs_line(in: LineIn, @builtin(vertex_index) vertex: u32) -> LineOut {
     out.position = clip;
     out.across = side * extent;
     out.half_width = half_width;
+    // The cut is tested along the drawn segment, which may have been clipped at the near
+    // plane.
     out.view_pos = select(a, b, at_b);
+    if !direct {
+        out.view_pos = select(clip_to_near(a, b), clip_to_near(b, a), at_b);
+    }
     return out;
 }
 

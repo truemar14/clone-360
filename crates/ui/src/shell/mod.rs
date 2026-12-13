@@ -730,9 +730,12 @@ impl Shell {
             .resolve(&self.regen)
     }
 
-    /// Whether a Section Analysis is kept on.
+    /// Whether a Section Analysis is kept on and still cuts: a section on a face that an
+    /// edit removed cuts nothing until the face comes back.
     pub fn has_section(&self) -> bool {
-        self.section.is_some()
+        self.section
+            .as_ref()
+            .is_some_and(|s| s.resolve(&self.regen).is_some())
     }
 
     /// Remove the kept Section Analysis.
