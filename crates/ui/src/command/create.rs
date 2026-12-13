@@ -1168,6 +1168,24 @@ mod tests {
         with_cx(&mut shell, |cx| cmd.commit(cx)).unwrap();
         assert_eq!(shell.regen.bodies.len(), 1);
 
+        // Editing from the timeline shows the patterned feature as picked.
+        let pattern = *shell.document.timeline().last().unwrap();
+        let spec = registry::find("rectangular_pattern").unwrap();
+        let mut edit = CreateCommand::edit(spec, pattern, &shell.document, &shell.regen).unwrap();
+        with_cx(&mut shell, |cx| edit.begin(cx));
+        edit.form_mut().set_text(rp::SPACING1, "12 mm");
+        refresh(&mut shell, &mut edit);
+        with_cx(&mut shell, |cx| {
+            edit.form.sync_selection(cx);
+            edit.sync_preview(cx);
+        });
+        assert_eq!(
+            edit.form.picked(rp::OBJECTS),
+            [feature],
+            "kept across regenerations"
+        );
+        with_cx(&mut shell, |cx| edit.cancel(cx));
+
         // Bodies and features cannot be mixed.
         let mut bad = start(&mut shell, "circular_pattern");
         let body = EntityRef::new(
