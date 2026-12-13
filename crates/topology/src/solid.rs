@@ -267,6 +267,12 @@ impl Solid {
         }
     }
 
+    /// Whether a coedge runs along a seam: its edge is used twice by the same face.
+    pub fn is_seam(&self, c: CoedgeId) -> bool {
+        self.mate(c)
+            .is_some_and(|m| self.coedge_face(m) == self.coedge_face(c))
+    }
+
     /// The face a coedge bounds.
     pub fn coedge_face(&self, c: CoedgeId) -> FaceId {
         self.loops[self.coedges[c].loop_id].face
@@ -396,6 +402,9 @@ impl Solid {
                     Interval::new(uv.min.y, uv.max.y),
                 );
                 b = b.union(&Surface::bounding_box(&surface, domain));
+            } else if !complete && !surface.is_analytic() {
+                // A NURBS face without p-curves: its whole control hull bounds it.
+                b = b.union(&Surface::bounding_box(&surface, Surface::domain(&surface)));
             }
         }
         b

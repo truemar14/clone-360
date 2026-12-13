@@ -442,8 +442,7 @@ impl FaceSurface {
     pub fn normal_at(&self, uv: Point2) -> Vector3 {
         let (u, v) = (uv.x, uv.y);
         if let Self::Nurbs(s) = self {
-            return Surface::normal_at(s.as_ref(), u, v)
-                .map_or_else(Vector3::z, |n| n.into_inner());
+            return nurbs_normal(s, u, v);
         }
         let f = self.frame();
         let z = f.z.into_inner();
@@ -486,16 +485,15 @@ impl FaceSurface {
     /// the side the natural normal points to, and has unit gradient on the surface
     /// (exact signed distance for planes, cylinders, spheres and tori; for cones, the
     /// distance to the generator line in the half-plane through the axis; for NURBS, the
-    /// distance to the closest surface point signed by the normal there).
+    /// signed distance to the surface extended past its edges by tangent planes).
     pub fn implicit(&self, p: &Point3) -> f64 {
         if let Self::Nurbs(s) = self {
+            // Over the surface, the offset from the foot point is along the normal, so
+            // this is the signed distance. Past an edge the foot point is on the boundary
+            // and this is the distance to the tangent plane there: the surface extended
+            // by its tangent planes, which keeps the value continuous and its sign stable.
             let pr = nurbs_project(s, p);
-            let n = self.normal_at(pr.uv());
-            let d = p - pr.point;
-            let along = d.dot(&n);
-            // Off the surface's edge the closest point is on its boundary; keep the sign
-            // of the normal component but the full distance, so the value stays continuous.
-            return if along < 0.0 { -d.norm() } else { d.norm() };
+            return (p - pr.point).dot(&self.normal_at(pr.uv()));
         }
         let l = self.frame().to_local(p);
         let rho = l.x.hypot(l.y);
@@ -524,7 +522,14 @@ impl FaceSurface {
         };
         let near = |a: f64, b: f64| (a - b).abs() <= tol;
         match (self, other) {
-            (Self::Nurbs(a), Self::Nurbs(b)) => Arc::ptr_eq(a, b) || same_nurbs(a, b, tol),
+            (Self::Nurbs(a), Self::Nurbs(b)) => {
+                Arc::ptr_eq(a, b)
+                    || same_nurbs(a, b, tol)
+                    || nurbs_lies_on(a, other, tol)
+                    || nurbs_lies_on(b, self, tol)
+            }
+            (Self::Nurbs(a), _) => nurbs_lies_on(a, other, tol),
+            (_, Self::Nurbs(b)) => nurbs_lies_on(b, self, tol),
             (Self::Plane(_), Self::Plane(_)) => {
                 parallel && za.dot(&(fb.origin - fa.origin)).abs() <= tol
             }
@@ -677,6 +682,23 @@ impl FaceSurface {
     }
 }
 
+/// The unit normal of a NURBS surface, taking the limit from inside the domain where
+/// the surface is degenerate (a collapsed row of control points, a pole).
+fn nurbs_normal(s: &NurbsSurface, u: f64, v: f64) -> Vector3 {
+    if let Some(n) = Surface::normal_at(s, u, v) {
+        return n.into_inner();
+    }
+    let d = Surface::domain(s);
+    for f in [1e-5, 1e-3, 1e-2] {
+        let step =
+            |x: f64, r: Interval| r.clamp(x + if x >= r.mid() { -f } else { f } * r.length());
+        if let Some(n) = Surface::normal_at(s, step(u, d.u), step(v, d.v)) {
+            return n.into_inner();
+        }
+    }
+    Surface::normal_at(s, d.u.mid(), d.v.mid()).map_or_else(Vector3::z, |n| n.into_inner())
+}
+
 /// Closest point on a NURBS surface over its whole domain.
 ///
 /// Booleans call this thousands of times, so instead of the geometry crate's dense
@@ -779,6 +801,31 @@ fn nurbs_newton(
     (u, v)
 }
 
+/// Whether every point of NURBS surface `s` lies on `other` (sampled at every knot
+/// span's ends and middle, or on a 9 × 9 grid when there are more). Two surfaces are
+/// coincident for a boolean when either lies on the other, whatever their extents.
+fn nurbs_lies_on(s: &NurbsSurface, other: &FaceSurface, tol: f64) -> bool {
+    let d = Surface::domain(s);
+    let ticks = |k: &c360_geometry::KnotVector, r: Interval| -> Vec<f64> {
+        let knots: Vec<f64> = k.distinct().iter().map(|(t, _)| *t).collect();
+        let out: Vec<f64> = knots
+            .windows(2)
+            .flat_map(|w| [w[0], 0.5 * (w[0] + w[1])])
+            .chain(std::iter::once(r.max))
+            .collect();
+        if out.len() > 9 {
+            (0..9).map(|i| r.lerp(i as f64 / 8.0)).collect()
+        } else {
+            out
+        }
+    };
+    let (us, vs) = (ticks(s.knots_u(), d.u), ticks(s.knots_v(), d.v));
+    us.iter().all(|&u| {
+        vs.iter()
+            .all(|&v| other.distance_to(&Surface::point_at(s, u, v)) <= tol)
+    })
+}
+
 /// Whether two NURBS surfaces are the same point set: equal knots and control nets within
 /// `tol`, or one the other with `u` or `v` (or both) reversed, or transposed.
 fn same_nurbs(a: &NurbsSurface, b: &NurbsSurface, tol: f64) -> bool {
@@ -816,8 +863,8 @@ fn same_nurbs(a: &NurbsSurface, b: &NurbsSurface, tol: f64) -> bool {
     let t = b.transposed();
     [b, &t].into_iter().any(|c| {
         let ru = reversed_u(c);
-        let rv = reversed_u(&reversed_u(&c.transposed()).transposed());
-        let ruv = reversed_u(&reversed_u(&ru.transposed()).transposed());
+        let rv = reversed_u(&c.transposed()).transposed();
+        let ruv = reversed_u(&rv);
         [ru, rv, ruv].iter().any(|r| close(a, r))
     }) || close(a, &t)
 }

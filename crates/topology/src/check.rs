@@ -402,9 +402,11 @@ impl Solid {
                         });
                     }
                     match &co.pcurve {
-                        // NURBS faces have no seam to disambiguate, so projection
-                        // stands in for a missing p-curve.
-                        None if !surface.is_planar() && surface.is_analytic() => {
+                        // Off a seam, projection stands in for a missing p-curve
+                        // on a NURBS face; on a seam it cannot tell the sides apart.
+                        None if !surface.is_planar()
+                            && (surface.is_analytic() || self.is_seam(c)) =>
+                        {
                             issues.push(ValidityIssue::MissingPCurve { coedge: c });
                         }
                         None => {}

@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::f64::consts::PI;
 
 use c360_core_math::{Frame3, Point3, Similarity3, Tolerance, Vector3};
-use c360_geometry::NurbsSurface;
+use c360_geometry::{KnotVector, NurbsSurface};
 use c360_kernel::{BooleanOp, ModelingKernel, Primitive, RustKernel, Solid, TessellationParams};
 use c360_topology::geom::FaceSurface;
 use c360_topology::{CoedgeSpec, EdgeId, VertexId};
@@ -15,6 +15,11 @@ const TOL: Tolerance = Tolerance::DEFAULT;
 /// patch (the top one twisted when `lift ≠ 0`), with no p-curves (they come from
 /// projection).
 fn warped_box(lift: f64) -> Solid {
+    warped_box_with(lift, |p| p)
+}
+
+/// [`warped_box`] with each face's patch passed through `patch` first.
+fn warped_box_with(lift: f64, patch: impl Fn(NurbsSurface) -> NurbsSurface) -> Solid {
     let corners = [
         Point3::new(0.0, 0.0, 0.0),
         Point3::new(1.0, 0.0, 0.0),
@@ -55,8 +60,8 @@ fn warped_box(lift: f64) -> Solid {
             lp.push(CoedgeSpec::new(e, a < b));
         }
         let [a, b, c, d] = f.map(|i| corners[i]);
-        let patch = NurbsSurface::bilinear(a, b, d, c);
-        s.add_face(shell, FaceSurface::nurbs(patch), true, &[lp])
+        let surface = patch(NurbsSurface::bilinear(a, b, d, c));
+        s.add_face(shell, FaceSurface::nurbs(surface), true, &[lp])
             .unwrap();
     }
     s
@@ -192,4 +197,118 @@ fn a_cylinder_drilled_through_a_twisted_top() {
         .unwrap()
         .solid;
     close(volume(&plug), hole, 5e-3);
+}
+
+/// The same bilinear patch with its parameters running over `[0, 10]` (no knot is
+/// near a multiple of 2π, so wrapping `u` would be caught).
+fn wide(s: NurbsSurface) -> NurbsSurface {
+    let k = KnotVector::new(1, vec![0.0, 0.0, 10.0, 10.0]).unwrap();
+    NurbsSurface::new(
+        k.clone(),
+        k,
+        s.control_points().to_vec(),
+        s.weights().to_vec(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn nurbs_parameters_are_not_wrapped_like_angles() {
+    let s = warped_box_with(0.5, wide);
+    let tool = RustKernel
+        .primitive(
+            &Primitive::Cylinder {
+                frame: Frame3 {
+                    origin: Point3::new(0.7, 0.6, -1.0),
+                    ..Frame3::world()
+                },
+                radius: 0.2,
+                height: 4.0,
+            },
+            TOL,
+        )
+        .unwrap()
+        .solid;
+    let out = RustKernel
+        .boolean(BooleanOp::Subtract, &s, &[tool], TOL)
+        .unwrap()
+        .solid;
+    assert!(
+        RustKernel.check(&out).is_empty(),
+        "{:?}",
+        RustKernel.check(&out)
+    );
+    // Mean height over the disc: 1 + 0.5·(0.7·0.6).
+    close(volume(&out), 1.125 - PI * 0.04 * (1.0 + 0.5 * 0.42), 5e-3);
+}
+
+#[test]
+fn flat_nurbs_faces_coincide_with_planes() {
+    // Boxes overlapping the flat NURBS box, sharing its side planes or its bottom.
+    // (Stacking one exactly on another, so every side pair only touches along an edge,
+    // still fails to split; see the PR notes.)
+    let cases = [
+        ([0.0, 0.0, -1.0], [1.0, 1.0, 1.5], 2.0),
+        ([0.25, 0.25, -1.0], [0.5, 0.5, 1.0], 1.25),
+        ([-0.5, -0.5, -1.0], [2.0, 2.0, 1.5], 6.5),
+    ];
+    for (origin, size, want) in cases {
+        let tool = RustKernel
+            .primitive(
+                &Primitive::Box {
+                    frame: Frame3 {
+                        origin: Point3::from(origin),
+                        ..Frame3::world()
+                    },
+                    size: Vector3::from(size),
+                },
+                TOL,
+            )
+            .unwrap()
+            .solid;
+        let out = RustKernel
+            .boolean(BooleanOp::Union, &warped_box(0.0), &[tool], TOL)
+            .unwrap()
+            .solid;
+        assert!(
+            RustKernel.check(&out).is_empty(),
+            "{:?}",
+            RustKernel.check(&out)
+        );
+        close(volume(&out), want, 1e-3);
+    }
+}
+
+#[test]
+fn a_dome_without_p_curves_is_inside_the_bounding_box() {
+    // Top face: a biquadratic patch over the unit square at z = 1 with its middle
+    // control point raised to z = 2, so it peaks at z = 1.25 inside straight edges.
+    let dome = |s: NurbsSurface| {
+        let p = s.control_points();
+        if p.iter().any(|q| q.z < 0.5) || p.iter().map(|q| q.x).sum::<f64>() == 0.0 {
+            return s;
+        }
+        let k = KnotVector::new(2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).unwrap();
+        let mut pts = Vec::new();
+        for i in 0..3 {
+            for j in 0..3 {
+                let (x, y) = (i as f64 / 2.0, j as f64 / 2.0);
+                let z = if i == 1 && j == 1 { 2.0 } else { 1.0 };
+                pts.push(Point3::new(x, y, z));
+            }
+        }
+        NurbsSurface::bspline(k.clone(), k, pts).unwrap()
+    };
+    let s = warped_box_with(0.0, dome);
+    assert!(
+        RustKernel.check(&s).is_empty(),
+        "{:?}",
+        RustKernel.check(&s)
+    );
+    assert!(
+        s.bounding_box().max.z >= 1.25 - 1e-9,
+        "{:?}",
+        s.bounding_box()
+    );
+    close(volume(&s), 1.0 + 1.0 / 9.0, 2e-3);
 }

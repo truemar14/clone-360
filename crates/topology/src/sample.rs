@@ -62,10 +62,12 @@ impl Solid {
         let uv_of =
             |c: CoedgeId, t: f64, p: &Point3| match (&self.coedge(c).pcurve, surface.is_planar()) {
                 (Some(pc), _) => Ok(pc.uv_at(t)),
-                // Planes and NURBS surfaces have no periodic seam, so projection is
-                // unambiguous.
+                // Planes, and NURBS surfaces away from a seam, have one parameter pair per
+                // point, so projection is unambiguous.
                 (None, true) => Ok(surface.param_of(p)),
-                (None, false) if !surface.is_analytic() => Ok(surface.param_of(p)),
+                (None, false) if !surface.is_analytic() && !self.is_seam(c) => {
+                    Ok(surface.param_of(p))
+                }
                 (None, false) => Err(TopologyError::MissingPCurve(c)),
             };
         for (k, &c) in coedges.iter().enumerate() {
