@@ -179,6 +179,8 @@ pub enum FeatureKind {
     Loft,
     /// Hole.
     Hole,
+    /// Thread.
+    Thread,
     /// Fillet.
     Fillet,
     /// Chamfer.
@@ -219,6 +221,7 @@ impl FeatureKind {
             Self::Sweep => icons::PATH,
             Self::Loft => icons::STACK,
             Self::Hole => icons::CIRCLE_DASHED,
+            Self::Thread => icons::SPIRAL,
             Self::Fillet => icons::SQUARE_HALF,
             Self::Chamfer => icons::TRIANGLE,
             Self::Shell => icons::SELECTION_FOREGROUND,
@@ -478,6 +481,9 @@ pub fn feature_kind(kind: &c360_model::FeatureKind) -> FeatureKind {
         M::Sketch(_) => FeatureKind::Sketch,
         M::Extrude(_) => FeatureKind::Extrude,
         M::Revolve(_) => FeatureKind::Revolve,
+        M::Sweep(_) => FeatureKind::Sweep,
+        M::Loft(_) => FeatureKind::Loft,
+        M::Thread(_) => FeatureKind::Thread,
         M::Fillet(_) => FeatureKind::Fillet,
         M::Chamfer(_) => FeatureKind::Chamfer,
         M::Shell(_) => FeatureKind::Shell,

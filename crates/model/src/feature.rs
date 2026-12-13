@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 
 use crate::component::Placement;
-use crate::ids::{BodyId, ComponentId, FeatureId, ParamId};
+use crate::ids::{BodyId, ComponentId, FeatureId, ParamId, SketchEntityId};
 use crate::import::{ImportFeature, ImportPayload};
 use crate::naming::{AxisRef, PlaneRef, PointRef, TopoRef};
 use crate::sketch::{ProfileRef, SketchData};
@@ -154,6 +154,97 @@ pub struct RevolveFeature {
     pub targets: Vec<BodyId>,
 }
 
+/// A curve of a sketch, used as a sweep path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SketchCurveRef {
+    /// The sketch feature.
+    pub sketch: FeatureId,
+    /// The curve entity.
+    pub curve: SketchEntityId,
+}
+
+/// How a swept profile turns along its path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SweepOrientation {
+    /// The profile turns with the path.
+    #[default]
+    Perpendicular,
+    /// The profile only translates.
+    Parallel,
+}
+
+/// Sweep profiles along a path.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SweepFeature {
+    /// Sketch regions to sweep.
+    pub profiles: Vec<ProfileRef>,
+    /// Connected sketch curves forming the path, in any order and direction; the end
+    /// nearer the profile is where the sweep starts.
+    pub path: Vec<SketchCurveRef>,
+    /// How the profile turns.
+    #[serde(default)]
+    pub orientation: SweepOrientation,
+    /// How the result combines with existing bodies.
+    pub operation: BodyOperation,
+    /// Bodies to combine with; empty means every body of the component.
+    #[serde(default)]
+    pub targets: Vec<BodyId>,
+}
+
+/// Loft through sections.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LoftFeature {
+    /// Sketch regions to pass through, in order.
+    pub sections: Vec<ProfileRef>,
+    /// How the result combines with existing bodies.
+    pub operation: BodyOperation,
+    /// Bodies to combine with; empty means every body of the component.
+    #[serde(default)]
+    pub targets: Vec<BodyId>,
+}
+
+/// A thread family.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThreadStandard {
+    /// ISO metric profile (M6x1, ...).
+    #[default]
+    IsoMetric,
+    /// ANSI Unified screw threads (1/4-20 UNC, ...).
+    Unified,
+}
+
+/// A thread size from [`crate::threads`], as recorded on tapped holes and threads.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ThreadSpec {
+    /// The thread family.
+    pub standard: ThreadStandard,
+    /// The designation in that family's table, e.g. `"M6x1"` or `"1/4-20 UNC"`.
+    pub designation: String,
+    /// Tolerance class, e.g. `"6H"` (internal) or `"6g"` (external).
+    #[serde(default)]
+    pub class: String,
+    /// Model the thread geometry instead of only recording it.
+    #[serde(default)]
+    pub modeled: bool,
+}
+
+/// Thread a cylindrical face.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ThreadFeature {
+    /// The cylindrical faces to thread.
+    pub faces: Vec<TopoRef>,
+    /// Thread size.
+    pub spec: ThreadSpec,
+    /// Thread the whole face.
+    #[serde(default = "yes")]
+    pub full_length: bool,
+    /// Thread length when not the full face.
+    #[serde(default)]
+    pub length: Option<ParamId>,
+}
+
 /// Round edges with a constant radius.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FilletFeature {
@@ -295,6 +386,12 @@ pub struct HoleFeature {
     /// Bodies to cut; empty means every body of the component.
     #[serde(default)]
     pub targets: Vec<BodyId>,
+    /// Thread data of a tapped hole (the bore is then the tap drill).
+    #[serde(default)]
+    pub tap: Option<ThreadSpec>,
+    /// Drill along the plane's normal instead of against it.
+    #[serde(default)]
+    pub flip: bool,
 }
 
 /// What a pattern or mirror copies.
@@ -314,11 +411,12 @@ pub enum PatternTarget {
 pub struct PatternDirection {
     /// Direction of travel.
     pub axis: AxisRef,
-    /// Number of instances including the original.
+    /// Number of instances including the original (on each side when symmetric).
     pub count: ParamId,
     /// Distance between neighbouring instances.
     pub spacing: ParamId,
-    /// Spread instances to both sides of the original.
+    /// Copy to both sides of the original: `count` instances each way, sharing the
+    /// original (`2 × count − 1` in all).
     #[serde(default)]
     pub symmetric: bool,
 }
@@ -342,11 +440,13 @@ pub struct CircularPatternFeature {
     pub target: PatternTarget,
     /// Axis of rotation.
     pub axis: AxisRef,
-    /// Number of instances including the original.
+    /// Number of instances including the original (on each side when symmetric).
     pub count: ParamId,
-    /// Total angle spanned.
+    /// Total angle spanned (on each side when symmetric); a full turn spaces the
+    /// instances evenly around it.
     pub angle: ParamId,
-    /// Spread instances to both sides of the original.
+    /// Copy to both sides of the original: `count` instances over `angle` each way,
+    /// sharing the original (ignored for a full turn).
     #[serde(default)]
     pub symmetric: bool,
 }
@@ -518,6 +618,12 @@ pub enum FeatureKind {
     Extrude(ExtrudeFeature),
     /// Revolve.
     Revolve(RevolveFeature),
+    /// Sweep.
+    Sweep(SweepFeature),
+    /// Loft.
+    Loft(LoftFeature),
+    /// Thread.
+    Thread(ThreadFeature),
     /// Fillet.
     Fillet(FilletFeature),
     /// Chamfer.
@@ -555,6 +661,9 @@ impl FeatureKind {
             FeatureKind::Sketch(_) => "Sketch",
             FeatureKind::Extrude(_) => "Extrude",
             FeatureKind::Revolve(_) => "Revolve",
+            FeatureKind::Sweep(_) => "Sweep",
+            FeatureKind::Loft(_) => "Loft",
+            FeatureKind::Thread(_) => "Thread",
             FeatureKind::Fillet(_) => "Fillet",
             FeatureKind::Chamfer(_) => "Chamfer",
             FeatureKind::Shell(_) => "Shell",
@@ -702,6 +811,21 @@ impl Feature {
                     }
                 }
                 c.bodies(&r.targets);
+            }
+            FeatureKind::Sweep(s) => {
+                c.profiles(&s.profiles);
+                c.features.extend(s.path.iter().map(|p| p.sketch));
+                c.bodies(&s.targets);
+            }
+            FeatureKind::Loft(l) => {
+                c.profiles(&l.sections);
+                c.bodies(&l.targets);
+            }
+            FeatureKind::Thread(t) => {
+                t.faces.iter().for_each(|f| c.topo(f));
+                if let Some(l) = t.length {
+                    c.length(l);
+                }
             }
             FeatureKind::Fillet(f) => {
                 f.edges.iter().for_each(|e| c.topo(e));

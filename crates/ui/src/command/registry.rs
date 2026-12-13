@@ -97,12 +97,56 @@ const fn text(label: &'static str, default: &'static str) -> InputSpec {
     }
 }
 
-const PROFILE: &[K] = &[K::SketchProfile, K::Sketch, K::Face];
 const PLANE: &[K] = &[K::Construction, K::Face];
 const AXIS: &[K] = &[K::Edge, K::Construction, K::SketchEntity];
 const POINT: &[K] = &[K::Vertex, K::Construction, K::SketchEntity];
 const OBJECTS: &[K] = &[K::Body, K::Component, K::Face];
 const SKETCH_GEOM: &[K] = &[K::SketchEntity, K::Vertex];
+/// What patterns and mirrors copy: bodies, or features picked in the timeline.
+const PATTERN_OBJECTS: &[K] = &[K::Body, K::Feature];
+/// Pattern directions: origin axes and sketch lines.
+const DIRECTION_AXIS: &[K] = &[K::Construction, K::SketchEntity];
+/// The operations of features that add or remove material (no New Component yet).
+const FEATURE_OPERATION: InputSpec =
+    choice("Operation", &["Join", "Cut", "Intersect", "New Body"], 3);
+/// The sizes in [`c360_model::threads::SIZES`], in the same order.
+pub const THREAD_SIZES: &[&str] = &[
+    "M1.6x0.35",
+    "M2x0.4",
+    "M2.5x0.45",
+    "M3x0.5",
+    "M4x0.7",
+    "M5x0.8",
+    "M6x1",
+    "M8x1.25",
+    "M8x1",
+    "M10x1.5",
+    "M10x1.25",
+    "M12x1.75",
+    "M12x1.5",
+    "M12x1.25",
+    "M14x2",
+    "M16x2",
+    "M16x1.5",
+    "M20x2.5",
+    "M20x1.5",
+    "M24x3",
+    "M30x3.5",
+    "M36x4",
+    "#4-40 UNC",
+    "#6-32 UNC",
+    "#8-32 UNC",
+    "#10-24 UNC",
+    "#10-32 UNF",
+    "1/4-20 UNC",
+    "1/4-28 UNF",
+    "5/16-18 UNC",
+    "5/16-24 UNF",
+    "3/8-16 UNC",
+    "3/8-24 UNF",
+    "1/2-13 UNC",
+    "1/2-20 UNF",
+];
 const OPERATION: InputSpec = choice(
     "Operation",
     &["Join", "Cut", "Intersect", "New Body", "New Component"],
@@ -248,13 +292,14 @@ const COMMANDS: &[Builder] = &[
         feature(
             F::Sweep,
             &[
-                many("Profile", PROFILE),
-                many("Path", &[K::SketchEntity, K::Edge]),
+                many("Profile", &[K::SketchProfile]),
+                many("Path", &[K::SketchEntity]),
                 choice("Orientation", &["Perpendicular", "Parallel"], 0),
-                OPERATION,
+                FEATURE_OPERATION,
             ],
         ),
-    ),
+    )
+    .tip("Sweeps profiles along a path of sketch curves."),
     spec(
         "loft",
         "Loft",
@@ -264,13 +309,12 @@ const COMMANDS: &[Builder] = &[
         feature(
             F::Loft,
             &[
-                sel("Profiles", PROFILE, 2, None),
-                sel("Rails", &[K::SketchEntity, K::Edge], 0, None),
-                toggle("Closed", false),
-                OPERATION,
+                sel("Profiles", &[K::SketchProfile], 2, None),
+                FEATURE_OPERATION,
             ],
         ),
-    ),
+    )
+    .tip("Blends between two or more profiles, in the order they are picked."),
     spec(
         "rib",
         "Rib",
@@ -295,21 +339,18 @@ const COMMANDS: &[Builder] = &[
         feature(
             F::Hole,
             &[
-                choice(
-                    "Placement",
-                    &["Single Hole", "Multiple Holes", "From Sketch"],
-                    0,
-                ),
-                one("Face", &[K::Face, K::Construction]),
+                many("Sketch Points", &[K::SketchEntity]),
                 choice("Hole Type", &["Simple", "Counterbore", "Countersink"], 0),
-                choice(
-                    "Hole Tap Type",
-                    &["Simple", "Clearance", "Tapped", "Taper Tapped"],
-                    0,
-                ),
-                len("Diameter", "6.5 mm"),
+                choice("Hole Tap Type", &["Simple", "Clearance", "Tapped"], 0),
+                choice("Size", THREAD_SIZES, 6),
+                choice("Extents", &["Distance", "All"], 0),
+                len("Diameter", "6 mm"),
                 len("Depth", "10 mm"),
+                len("Head Diameter", "11 mm"),
+                len("Counterbore Depth", "6 mm"),
+                ang("Countersink Angle", "90 deg"),
                 ang("Drill Point", "118 deg"),
+                toggle("Flip", false),
             ],
         ),
     )
@@ -322,20 +363,17 @@ const COMMANDS: &[Builder] = &[
         SOLID,
         "CREATE",
         feature(
-            F::Other,
+            F::Thread,
             &[
                 many("Faces", &[K::Face]),
                 toggle("Modeled", false),
-                choice(
-                    "Thread Type",
-                    &["ISO Metric profile", "ANSI Unified Screw Threads"],
-                    0,
-                ),
-                choice("Size", &["M6x1", "M8x1.25", "M10x1.5", "M12x1.75"], 0),
+                choice("Size", THREAD_SIZES, 6),
                 toggle("Full Length", true),
+                len("Length", "10 mm"),
             ],
         ),
-    ),
+    )
+    .tip("Records an ISO metric or Unified thread on cylindrical faces."),
     spec(
         "box",
         "Box",
@@ -450,14 +488,18 @@ const COMMANDS: &[Builder] = &[
         feature(
             F::Pattern,
             &[
-                many("Objects", OBJECTS),
-                many("Directions", &[K::Edge, K::Construction]),
-                choice("Distance Type", &["Extent", "Spacing"], 0),
-                num("Quantity", "2"),
-                len("Distance", "20 mm"),
+                many("Objects", PATTERN_OBJECTS),
+                one("Direction 1", DIRECTION_AXIS),
+                num("Quantity", "3"),
+                len("Spacing", "20 mm"),
+                toggle("Symmetric", false),
+                sel("Direction 2", DIRECTION_AXIS, 0, Some(1)),
+                num("Quantity 2", "2"),
+                len("Spacing 2", "20 mm"),
             ],
         ),
-    ),
+    )
+    .tip("Copies bodies or features in rows and columns. Pick features in the timeline."),
     spec(
         "circular_pattern",
         "Circular Pattern",
@@ -467,13 +509,15 @@ const COMMANDS: &[Builder] = &[
         feature(
             F::Pattern,
             &[
-                many("Objects", OBJECTS),
-                one("Axis", AXIS),
+                many("Objects", PATTERN_OBJECTS),
+                one("Axis", DIRECTION_AXIS),
                 num("Quantity", "6"),
                 ang("Total Angle", "360 deg"),
+                toggle("Symmetric", false),
             ],
         ),
-    ),
+    )
+    .tip("Copies bodies or features around an axis. Pick features in the timeline."),
     spec(
         "mirror",
         "Mirror",
@@ -483,16 +527,12 @@ const COMMANDS: &[Builder] = &[
         feature(
             F::Mirror,
             &[
-                choice(
-                    "Pattern Type",
-                    &["Faces", "Bodies", "Features", "Components"],
-                    1,
-                ),
-                many("Objects", OBJECTS),
-                one("Mirror Plane", PLANE),
+                many("Objects", PATTERN_OBJECTS),
+                one("Mirror Plane", &[K::Construction, K::Face]),
             ],
         ),
-    ),
+    )
+    .tip("Mirrors bodies or features about a plane. Pick features in the timeline."),
     spec(
         "thicken",
         "Thicken",

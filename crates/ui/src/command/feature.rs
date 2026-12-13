@@ -91,7 +91,7 @@ mod rv {
     pub const OPERATION: usize = 5;
 }
 
-const OPERATIONS: [BodyOperation; 4] = [
+pub(crate) const OPERATIONS: [BodyOperation; 4] = [
     BodyOperation::Join,
     BodyOperation::Cut,
     BodyOperation::Intersect,
@@ -497,12 +497,12 @@ impl FeatureCommand {
     }
 }
 
-fn operation_index(op: BodyOperation) -> usize {
+pub(crate) fn operation_index(op: BodyOperation) -> usize {
     OPERATIONS.iter().position(|o| *o == op).unwrap_or(3)
 }
 
 /// The axis a pick names: an origin axis or a sketch line.
-fn axis_ref(e: EntityRef, doc: &Document, regen: &Regeneration) -> Option<AxisRef> {
+pub(crate) fn axis_ref(e: EntityRef, doc: &Document, regen: &Regeneration) -> Option<AxisRef> {
     if let Some((sketch, line)) = design::sketch_entity_of(e) {
         let geometry = regen.sketches.get(&sketch)?;
         let solver = *geometry.entities.get(&line)?;
@@ -524,7 +524,7 @@ fn axis_ref(e: EntityRef, doc: &Document, regen: &Regeneration) -> Option<AxisRe
 }
 
 /// The pick that shows a stored axis, if it can be shown.
-fn axis_entity(axis: &AxisRef) -> Option<EntityRef> {
+pub(crate) fn axis_entity(axis: &AxisRef) -> Option<EntityRef> {
     match axis {
         AxisRef::Origin { axis, .. } => Some(EntityRef::new(
             EntityKind::Construction,
@@ -652,7 +652,7 @@ impl Command for FeatureCommand {
 
 /// The profile to start with when nothing usable is selected: the only closed region of
 /// the selected sketch or, with nothing selected, of the newest sketch.
-fn preselected_profile(cx: &CommandContext<'_>) -> Option<EntityRef> {
+pub(crate) fn preselected_profile(cx: &CommandContext<'_>) -> Option<EntityRef> {
     let sketch = match cx.selection.selected() {
         [] => cx.document.timeline().iter().rev().copied().find(|f| {
             cx.regen.sketches.contains_key(f) && cx.design.is_visible(design::feature_node(*f))

@@ -1,5 +1,6 @@
-//! Fillet, Chamfer, Shell and Draft: dialogs that change existing bodies, with a live
-//! preview, editable from the timeline.
+//! Fillet, Chamfer, Shell, Draft and Thread: dialogs that change existing bodies (or,
+//! for a cosmetic thread, annotate their faces), with a live preview, editable from the
+//! timeline.
 //!
 //! These work like [`FeatureCommand`](super::FeatureCommand): a history group opens when
 //! the command starts, the feature is added (or updated, when editing) as the inputs
@@ -13,7 +14,10 @@
 //! in its field.
 
 use c360_model::Regeneration;
-use c360_model::feature::{ChamferFeature, ChamferKind, DraftFeature, FilletFeature, ShellFeature};
+use c360_model::feature::{
+    ChamferFeature, ChamferKind, DraftFeature, FilletFeature, ShellFeature, ThreadFeature,
+    ThreadSpec,
+};
 use c360_model::naming::{EntityKey, FaceRole, TopoRef};
 use c360_model::{BodyId, Document, Feature, FeatureId, FeatureKind, ParamId, PlaneRef};
 use c360_topology::{EdgeId, FaceId};
@@ -33,6 +37,8 @@ pub enum ModifyType {
     Shell,
     /// Draft.
     Draft,
+    /// Thread.
+    Thread,
 }
 
 impl ModifyType {
@@ -43,6 +49,7 @@ impl ModifyType {
             "chamfer" => Some(Self::Chamfer),
             "shell" => Some(Self::Shell),
             "draft" => Some(Self::Draft),
+            "thread" => Some(Self::Thread),
             _ => None,
         }
     }
@@ -53,6 +60,7 @@ impl ModifyType {
             Self::Chamfer => "Chamfer",
             Self::Shell => "Shell",
             Self::Draft => "Draft",
+            Self::Thread => "Thread",
         }
     }
 
@@ -63,6 +71,7 @@ impl ModifyType {
             Self::Chamfer => &[ch::EDGES],
             Self::Shell => &[sh::FACES],
             Self::Draft => &[dr::PLANE, dr::FACES],
+            Self::Thread => &[th::FACES],
         }
     }
 }
@@ -85,6 +94,13 @@ mod sh {
     pub const DIRECTION: usize = 2;
     /// Not a field: the zero inside thickness of an outward shell.
     pub const ZERO: usize = 3;
+}
+mod th {
+    pub const FACES: usize = 0;
+    pub const MODELED: usize = 1;
+    pub const SIZE: usize = 2;
+    pub const FULL: usize = 3;
+    pub const LENGTH: usize = 4;
 }
 mod dr {
     pub const PLANE: usize = 0;
@@ -188,6 +204,7 @@ impl ModifyCommand {
             FeatureKind::Chamfer(_) => ModifyType::Chamfer,
             FeatureKind::Shell(_) => ModifyType::Shell,
             FeatureKind::Draft(_) => ModifyType::Draft,
+            FeatureKind::Thread(_) => ModifyType::Thread,
             _ => return None,
         };
         if ModifyType::for_command(spec.id) != Some(kind) {
@@ -250,6 +267,21 @@ impl ModifyCommand {
                 cmd.picks[1].refs = topo(&d.faces);
                 cmd.set_param(dr::ANGLE, d.angle, &expression(d.angle));
                 cmd.form.set_toggle(dr::FLIP, d.flip);
+            }
+            FeatureKind::Thread(t) => {
+                cmd.picks[0].refs = topo(&t.faces);
+                cmd.form.set_toggle(th::MODELED, t.spec.modeled);
+                let size = c360_model::threads::find(&t.spec.designation).map(|s| s.designation);
+                if let Some(i) = c360_model::threads::SIZES
+                    .iter()
+                    .position(|s| Some(s.designation) == size)
+                {
+                    cmd.form.set_choice(th::SIZE, i);
+                }
+                cmd.form.set_toggle(th::FULL, t.full_length);
+                if let Some(length) = t.length {
+                    cmd.set_param(th::LENGTH, length, &expression(length));
+                }
             }
             _ => {}
         }
@@ -476,6 +508,32 @@ impl ModifyCommand {
                     plane,
                     angle: self.param(cx.document, dr::ANGLE, true)?,
                     flip: self.form.toggle(dr::FLIP),
+                }))
+            }
+            ModifyType::Thread => {
+                let faces = self.topo_refs(th::FACES);
+                if faces.is_empty() {
+                    return Err("Select cylindrical faces to thread".into());
+                }
+                let size = c360_model::threads::SIZES
+                    .get(self.form.choice(th::SIZE))
+                    .ok_or("Pick a thread size")?;
+                let full_length = self.form.toggle(th::FULL);
+                let length = if full_length {
+                    None
+                } else {
+                    Some(self.param(cx.document, th::LENGTH, false)?)
+                };
+                Ok(FeatureKind::Thread(ThreadFeature {
+                    faces,
+                    spec: ThreadSpec {
+                        standard: size.standard,
+                        designation: size.designation.to_owned(),
+                        class: String::new(),
+                        modeled: self.form.toggle(th::MODELED),
+                    },
+                    full_length,
+                    length,
                 }))
             }
         }
@@ -1063,5 +1121,82 @@ mod tests {
         );
         assert!((volume(&shell) - BOX).abs() > 1.0);
         with_cx(&mut shell, |cx| cmd.commit(cx)).unwrap();
+    }
+
+    #[test]
+    fn thread_a_drilled_hole_and_edit_it() {
+        use c360_model::feature::{HoleExtent, HoleFeature, HoleKind, PlaneDefinition};
+        use c360_model::naming::PointRef;
+        let mut doc = box_document();
+        let add = |doc: &mut Document, kind| {
+            doc.add_feature(Feature {
+                name: String::new(),
+                component: doc.root_component(),
+                kind,
+            })
+            .unwrap()
+        };
+        let distance = doc.length("10 mm").unwrap();
+        let ground = PlaneRef::Origin {
+            component: doc.root_component(),
+            plane: OriginPlane::XZ,
+        };
+        let top = add(
+            &mut doc,
+            FeatureKind::ConstructionPlane(PlaneDefinition::Offset {
+                plane: ground,
+                distance,
+            }),
+        );
+        let mut points = c360_model::sketch::SketchData::new(PlaneRef::Construction(top));
+        let point = points.add_point(20.0, 10.0);
+        let sketch = add(&mut doc, FeatureKind::Sketch(points));
+        let (diameter, tip_angle) = (doc.length("5 mm").unwrap(), doc.angle("118 deg").unwrap());
+        add(
+            &mut doc,
+            FeatureKind::Hole(HoleFeature {
+                face: PlaneRef::Construction(top),
+                positions: vec![PointRef::SketchPoint { sketch, point }],
+                kind: HoleKind::Simple,
+                diameter,
+                extent: HoleExtent::ThroughAll,
+                tip_angle,
+                targets: Vec::new(),
+                tap: None,
+                flip: false,
+            }),
+        );
+        let mut shell = Shell::new(doc, "Test");
+        let body = &shell.regen.bodies[0];
+        let bore = body
+            .solid
+            .faces()
+            .find(|(f, _)| matches!(body.solid.face_surface(*f), Some(FaceSurface::Cylinder(_))))
+            .map(|(f, _)| design::topo_ref(EntityKind::Face, body.id, f.index()))
+            .unwrap();
+        let mut cmd = start(&mut shell, "thread");
+        with_cx(&mut shell, |cx| cx.selection.pick(bore, PickMode::Add));
+        frame(&mut shell, &mut cmd);
+        assert!(cmd.error.is_none(), "{:?}", cmd.error);
+        with_cx(&mut shell, |cx| cmd.commit(cx)).unwrap();
+        let id = *shell.document.timeline().last().unwrap();
+        assert_eq!(shell.regen.status(id), &c360_model::FeatureStatus::Ok);
+        let FeatureKind::Thread(t) = &shell.document.feature(id).unwrap().feature.kind else {
+            panic!("a thread");
+        };
+        assert_eq!(t.spec.designation, "M6x1");
+        assert_eq!(t.faces.len(), 1);
+
+        let spec = registry::find("thread").unwrap();
+        let mut edit = ModifyCommand::edit(spec, id, &shell.document).unwrap();
+        with_cx(&mut shell, |cx| edit.begin(cx));
+        assert_eq!(edit.form.picked(th::FACES), [bore], "the face shows again");
+        edit.form_mut().set_toggle(th::MODELED, true);
+        frame(&mut shell, &mut edit);
+        with_cx(&mut shell, |cx| edit.commit(cx)).unwrap();
+        assert!(matches!(
+            shell.regen.status(id),
+            c360_model::FeatureStatus::Warning(_)
+        ));
     }
 }

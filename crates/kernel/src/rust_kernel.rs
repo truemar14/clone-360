@@ -66,6 +66,27 @@ impl ModelingKernel for RustKernel {
         Self::finish(sweep::revolve(profile, axis, angle, &tol)?, &tol)
     }
 
+    fn mirror(&self, body: &Solid, plane: &c360_core_math::Frame3, tol: Tolerance) -> OpResult {
+        Self::finish(crate::mirror::mirror(body, plane)?, &tol)
+    }
+
+    fn sweep(
+        &self,
+        profile: &Profile,
+        path: &crate::SweepPath,
+        orientation: crate::SweepOrientation,
+        tol: Tolerance,
+    ) -> OpResult {
+        Self::finish(
+            crate::sweep_path::sweep(profile, path, orientation, &tol)?,
+            &tol,
+        )
+    }
+
+    fn loft(&self, sections: &[Profile], tol: Tolerance) -> OpResult {
+        Self::finish(crate::loft::loft(sections, &tol)?, &tol)
+    }
+
     fn boolean(&self, op: BooleanOp, target: &Solid, tools: &[Solid], tol: Tolerance) -> OpResult {
         let out = boolean::boolean(op, target, tools, &tol)?;
         let warnings = out.warnings;

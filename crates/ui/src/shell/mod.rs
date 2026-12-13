@@ -304,6 +304,10 @@ impl Shell {
 
     /// Whether a selected entity still refers to something in the design.
     fn entity_exists(&self, e: crate::selection::EntityRef) -> bool {
+        if e.kind == crate::selection::EntityKind::Feature {
+            return crate::design::node_feature(e.id)
+                .is_some_and(|f| self.document.feature(f).is_some());
+        }
         if let Some((sketch, region)) = crate::design::profile_of(e) {
             return self
                 .regen

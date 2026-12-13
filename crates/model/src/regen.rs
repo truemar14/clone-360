@@ -32,6 +32,7 @@ mod modify;
 pub mod names;
 
 use names::{FaceNames, Named};
+mod features;
 
 use crate::document::Document;
 use crate::feature::{
@@ -682,6 +683,7 @@ pub fn regenerate(doc: &Document, kernel: &dyn ModelingKernel) -> Regeneration {
         doc,
         kernel,
         tol: Tolerance::DEFAULT,
+        recorded: BTreeMap::new(),
         out: Regeneration {
             revision: doc.revision(),
             ..Regeneration::default()
@@ -709,6 +711,13 @@ pub fn regenerate(doc: &Document, kernel: &dyn ModelingKernel) -> Regeneration {
                 FeatureKind::Chamfer(c) => regen.chamfer(id, c),
                 FeatureKind::Shell(s) => regen.shell(id, s),
                 FeatureKind::Draft(d) => regen.draft(id, d),
+                FeatureKind::Sweep(s) => regen.sweep(id, component, s),
+                FeatureKind::Loft(l) => regen.loft(id, component, l),
+                FeatureKind::Hole(h) => regen.hole(id, component, h),
+                FeatureKind::Thread(t) => regen.thread(t),
+                FeatureKind::RectangularPattern(p) => regen.rectangular_pattern(id, component, p),
+                FeatureKind::CircularPattern(p) => regen.circular_pattern(id, component, p),
+                FeatureKind::Mirror(m) => regen.mirror(id, component, m),
                 other => Err(format!("{} is not supported yet", other.type_name())),
             };
             match result {
@@ -728,6 +737,9 @@ struct Regen<'a> {
     doc: &'a Document,
     kernel: &'a dyn ModelingKernel,
     tol: Tolerance,
+    /// The tools of each feature, grouped by how they were combined, for patterns and
+    /// mirrors.
+    recorded: BTreeMap<FeatureId, Vec<features::Recorded>>,
     out: Regeneration,
 }
 
@@ -1022,6 +1034,21 @@ impl Regen<'_> {
         targets: &[BodyId],
         tools: Vec<Named>,
     ) -> Outcome {
+        // Patterns and mirrors copy these tools, but only if the feature worked.
+        let kept = tools.clone();
+        let warnings = self.apply_tools(id, component, op, targets, tools)?;
+        self.record(id, op, targets, &kept);
+        Ok(warnings)
+    }
+
+    fn apply_tools(
+        &mut self,
+        id: FeatureId,
+        component: ComponentId,
+        op: BodyOperation,
+        targets: &[BodyId],
+        tools: Vec<Named>,
+    ) -> Outcome {
         let mut warnings = Vec::new();
         if op == BodyOperation::NewBody {
             let merged = self.merge(id, tools);
@@ -1206,11 +1233,20 @@ impl Regen<'_> {
     }
 
     fn add_bodies(&mut self, feature: FeatureId, component: ComponentId, solids: Vec<Named>) {
+        // A feature that adds bodies twice (a pattern of several features) numbers on.
+        let first = self
+            .out
+            .bodies
+            .iter()
+            .filter(|b| b.id.feature == feature)
+            .map(|b| b.id.index + 1)
+            .max()
+            .unwrap_or(0);
         for (index, named) in solids.into_iter().enumerate() {
             self.out.bodies.push(Body {
                 id: BodyId {
                     feature,
-                    index: index as u32,
+                    index: first + index as u32,
                 },
                 component,
                 solid: named.solid,
