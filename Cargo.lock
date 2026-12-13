@@ -649,6 +649,7 @@ dependencies = [
  "c360-geometry",
  "c360-kernel",
  "c360-sketch",
+ "c360-step",
  "serde",
  "serde_json",
  "thiserror 2.0.21",

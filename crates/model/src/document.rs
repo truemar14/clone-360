@@ -282,7 +282,26 @@ impl Document {
             .body_names
             .get(&body)
             .cloned()
+            .or_else(|| self.imported_body_name(body))
             .unwrap_or_else(|| format!("Body {body}"))
+    }
+
+    /// The name an imported file gave a body (a STEP product or solid name), if any.
+    pub fn imported_body_name(&self, body: BodyId) -> Option<String> {
+        let crate::feature::FeatureKind::Import(import) = &self.feature(body.feature)?.feature.kind
+        else {
+            return None;
+        };
+        match &import.payload {
+            crate::import::ImportPayload::Step(step) => step
+                .bodies()
+                .ok()?
+                .bodies
+                .get(body.index as usize)
+                .map(|(name, _)| name.clone())
+                .filter(|n| !n.trim().is_empty()),
+            crate::import::ImportPayload::Mesh(_) => None,
+        }
     }
 
     /// Features that consume `id`'s output and would break without it.

@@ -1,16 +1,18 @@
-//! The Export dialog (File › Export, 3D Print) and the Insert Mesh dialog.
+//! The Export dialog (File › Export, 3D Print), the Insert Mesh dialog and the Import
+//! STEP dialog.
 //!
-//! Both are small floating windows styled like command dialogs. Export collects format,
+//! All are small floating windows styled like command dialogs. Export collects format,
 //! refinement and unit, then asks the app for a file name ([`MeshFileRequest::Export`]);
-//! Insert Mesh asks for a file first ([`MeshFileRequest::Import`]), reads it, and then
-//! asks how to place it before adding the `Import` feature.
+//! Insert Mesh and Import STEP ask for a file first ([`MeshFileRequest::Import`],
+//! [`MeshFileRequest::ImportStep`]), read it, and then ask how to place it before adding
+//! the `Import` feature.
 
 use egui::{RichText, Vec2};
 
 use super::Shell;
 use crate::export::{
-    self, ExportFormat, ExportSettings, LoadedMesh, MeshFileRequest, MeshPlacement, Refinement,
-    UpAxis,
+    self, ExportFormat, ExportSettings, LoadedMesh, LoadedStep, MeshFileRequest, MeshPlacement,
+    Refinement, UpAxis,
 };
 use crate::icons;
 use crate::selection::EntityKind;
@@ -30,6 +32,8 @@ pub(super) struct ExchangeState {
     pub(super) print_settings: Option<ExportSettings>,
     /// A mesh read for Insert Mesh, waiting to be placed.
     insert: Option<(LoadedMesh, MeshPlacement)>,
+    /// A STEP file read for Import STEP, waiting for its up axis.
+    step: Option<(LoadedStep, UpAxis)>,
     request: Option<MeshFileRequest>,
 }
 
@@ -89,6 +93,7 @@ impl Shell {
     pub(super) fn reset_exchange(&mut self) {
         self.exchange.export = None;
         self.exchange.insert = None;
+        self.exchange.step = None;
         self.exchange.request = None;
     }
 
@@ -104,6 +109,13 @@ impl Shell {
         self.exchange.request = Some(MeshFileRequest::Import);
     }
 
+    /// Import STEP: ask the app for a file.
+    pub(super) fn request_import_step(&mut self) {
+        self.cancel_active();
+        self.finish_sketch();
+        self.exchange.request = Some(MeshFileRequest::ImportStep);
+    }
+
     /// Write `bodies` to `path` (the answer to [`MeshFileRequest::Export`]).
     pub fn export_to(
         &mut self,
@@ -113,6 +125,37 @@ impl Shell {
         settings: &ExportSettings,
     ) {
         let path = export::with_extension(path, settings.format);
+        if settings.format.is_step() {
+            let stem = path.file_stem().map_or_else(
+                || self.document_name.clone(),
+                |s| s.to_string_lossy().into_owned(),
+            );
+            let result = export::step_document(&self.regen, bodies, settings.up, &stem, |b| {
+                self.body_name(b)
+            })
+            .and_then(|(doc, skipped)| {
+                export::write(&path, &doc, settings).map(|()| (doc.brep.solids.len(), skipped))
+            });
+            let text = match result {
+                Ok((n, skipped)) => {
+                    let mut text = format!(
+                        "Exported {n} {} to {}",
+                        if n == 1 { "body" } else { "bodies" },
+                        path.display()
+                    );
+                    if !skipped.is_empty() {
+                        text += &format!(
+                            ". Skipped {} (mesh bodies cannot be written to STEP)",
+                            skipped.join(", ")
+                        );
+                    }
+                    text
+                }
+                Err(e) => format!("Could not export {}: {e}", path.display()),
+            };
+            self.notify(ctx, text);
+            return;
+        }
         let result = export::exchange_document(
             &self.regen,
             self.kernel(),
@@ -148,6 +191,69 @@ impl Shell {
             }
             Err(e) => self.notify(ctx, format!("Could not read {}: {e}", path.display())),
         }
+    }
+
+    /// Read the STEP file at `path` and open the Import STEP dialog to place it.
+    pub fn begin_import_step(&mut self, ctx: &egui::Context, path: &std::path::Path) {
+        match LoadedStep::read(path) {
+            Ok(step) => {
+                for w in &step.warnings {
+                    log::warn!("{}: {w}", path.display());
+                }
+                self.exchange.step = Some((step, UpAxis::default()));
+            }
+            Err(e) => self.notify(ctx, format!("Could not read {}: {e}", path.display())),
+        }
+    }
+
+    /// Add the bodies waiting in the Import STEP dialog to the design.
+    pub fn finish_import_step(&mut self, ctx: &egui::Context) {
+        let Some((step, up)) = self.exchange.step.take() else {
+            return;
+        };
+        let data = match step.placed(up) {
+            Ok(data) => data,
+            Err(e) => {
+                self.notify(ctx, format!("Could not import {}: {e}", step.source));
+                return;
+            }
+        };
+        let component = self.document.root_component();
+        let source = step.source.clone();
+        let before = self.document.timeline().len();
+        self.edit_document(ctx, |doc| {
+            doc.add_feature(c360_model::Feature {
+                name: String::new(),
+                component,
+                kind: c360_model::FeatureKind::Import(c360_model::ImportFeature {
+                    source,
+                    payload: c360_model::ImportPayload::Step(data),
+                }),
+            })
+            .map(|_| ())
+        });
+        if self.document.timeline().len() == before {
+            return;
+        }
+        let n = step.bodies.len();
+        let mut text = format!(
+            "Imported {} ({n} {})",
+            step.source,
+            if n == 1 { "body" } else { "bodies" }
+        );
+        if !step.warnings.is_empty() {
+            text += &format!(
+                "; {} {} skipped, see the log",
+                step.warnings.len(),
+                if step.warnings.len() == 1 {
+                    "item"
+                } else {
+                    "items"
+                }
+            );
+        }
+        self.notify(ctx, text);
+        self.request_view(super::ViewRequest::FitAll);
     }
 
     /// Add the mesh waiting in the Insert Mesh dialog to the design.
@@ -189,6 +295,9 @@ pub(super) fn show(shell: &mut Shell, ctx: &egui::Context, viewport: egui::Rect)
     }
     if shell.exchange.insert.is_some() {
         insert_dialog(shell, ctx, viewport);
+    }
+    if shell.exchange.step.is_some() {
+        step_dialog(shell, ctx, viewport);
     }
 }
 
@@ -305,15 +414,17 @@ fn export_dialog(shell: &mut Shell, ctx: &egui::Context, viewport: egui::Rect, p
                 |f| f.label().to_owned(),
             );
         });
-        row(ui, "Refinement", |ui| {
-            combo(
-                ui,
-                "export_refinement",
-                &mut settings.refinement,
-                &Refinement::ALL,
-                |r| r.label().to_owned(),
-            );
-        });
+        if !settings.format.is_step() {
+            row(ui, "Refinement", |ui| {
+                combo(
+                    ui,
+                    "export_refinement",
+                    &mut settings.refinement,
+                    &Refinement::ALL,
+                    |r| r.label().to_owned(),
+                );
+            });
+        }
         row(ui, "Unit", |ui| {
             combo(
                 ui,
@@ -329,7 +440,11 @@ fn export_dialog(shell: &mut Shell, ctx: &egui::Context, viewport: egui::Rect, p
                 "export_up",
                 &mut settings.up,
                 &[UpAxis::Z, UpAxis::Y],
-                up_label,
+                if settings.format.is_step() {
+                    step_up_label
+                } else {
+                    up_label
+                },
             );
         });
         buttons(ui, palette, "Export…", !bodies.is_empty())
@@ -361,6 +476,81 @@ fn up_label(axis: UpAxis) -> String {
     match axis {
         UpAxis::Z => "Z up (slicers, most STL files)".to_owned(),
         UpAxis::Y => "Y up".to_owned(),
+    }
+}
+
+fn step_up_label(axis: UpAxis) -> String {
+    match axis {
+        UpAxis::Z => "Z up (FreeCAD, Onshape, most CAD)".to_owned(),
+        UpAxis::Y => "Y up (as this app)".to_owned(),
+    }
+}
+
+fn step_dialog(shell: &mut Shell, ctx: &egui::Context, viewport: egui::Rect) {
+    let Some((step, mut up)) = shell.exchange.step.take() else {
+        return;
+    };
+    let answer = dialog_frame(
+        ctx,
+        viewport,
+        icons::DOWNLOAD_SIMPLE,
+        "IMPORT STEP",
+        |ui, palette| {
+            row(ui, "File", |ui| {
+                ui.label(RichText::new(&step.source).strong());
+            });
+            let size = step.size();
+            let n = step.bodies.len();
+            ui.label(
+                RichText::new(format!(
+                    "{n} {} · {} × {} × {} mm{}",
+                    if n == 1 { "body" } else { "bodies" },
+                    short(size[0]),
+                    short(size[1]),
+                    short(size[2]),
+                    match step.declared_unit {
+                        Some(u) if u != c360_io::LengthUnit::Millimeter => {
+                            format!(" (the file is in {})", u.symbol())
+                        }
+                        _ => String::new(),
+                    }
+                ))
+                .small()
+                .color(palette.text_weak),
+            );
+            for w in step.warnings.iter().take(3) {
+                ui.label(
+                    RichText::new(format!("{}  {w}", icons::WARNING))
+                        .small()
+                        .color(palette.text_weak),
+                );
+            }
+            if step.warnings.len() > 3 {
+                ui.label(
+                    RichText::new(format!("…and {} more in the log", step.warnings.len() - 3))
+                        .small()
+                        .color(palette.text_weak),
+                );
+            }
+            ui.add_space(4.0);
+            row(ui, "Up Axis", |ui| {
+                combo(
+                    ui,
+                    "step_up",
+                    &mut up,
+                    &[UpAxis::Z, UpAxis::Y],
+                    step_up_label,
+                );
+            });
+            buttons(ui, palette, "OK", true)
+        },
+    );
+    shell.exchange.step = Some((step, up));
+    let (ok, cancel) = answer.unwrap_or_default();
+    if cancel {
+        shell.exchange.step = None;
+    } else if ok {
+        shell.finish_import_step(ctx);
     }
 }
 
@@ -458,7 +648,7 @@ mod tests {
             1,
             "all visible bodies when nothing is selected"
         );
-        for format in ExportFormat::ALL {
+        for format in ExportFormat::ALL.into_iter().filter(|f| !f.is_step()) {
             let path = temp(&format!("box-{:?}", format));
             let settings = ExportSettings {
                 format,
@@ -574,5 +764,86 @@ mod tests {
         let mut empty = Shell::default();
         empty.run_id(&ctx, "export");
         assert_eq!(empty.exchange.export, None, "nothing to export");
+    }
+
+    #[test]
+    fn step_export_and_import_round_trip_exact_bodies() {
+        let ctx = egui::Context::default();
+        let mut shell = Shell::new(box_document(), "Box");
+        let bodies = shell.export_bodies();
+        let original = shell.regen.bodies[0].solid.clone();
+        let kernel = c360_kernel::RustKernel::default();
+        let volume = |s: &c360_kernel::Solid| {
+            c360_kernel::ModelingKernel::mass_properties(
+                &kernel,
+                s,
+                c360_core_math::Tolerance::default(),
+            )
+            .unwrap()
+            .volume
+        };
+        let v0 = volume(&original);
+        for format in [ExportFormat::StepAp242, ExportFormat::StepAp214] {
+            let path = temp(&format!("box-{format:?}"));
+            shell.export_to(
+                &ctx,
+                &path,
+                &bodies,
+                &ExportSettings {
+                    format,
+                    unit: LengthUnit::In,
+                    ..ExportSettings::default()
+                },
+            );
+            let written = export::with_extension(&path, format);
+            let text = std::fs::read_to_string(&written).expect("written");
+            let schema = if format == ExportFormat::StepAp214 {
+                "AUTOMOTIVE_DESIGN"
+            } else {
+                "AP242_MANAGED_MODEL_BASED_3D_ENGINEERING"
+            };
+            assert!(text.contains(schema), "{format:?} declares {schema}");
+            assert!(text.contains("'INCH'"));
+
+            // Export wrote Z up and Import STEP reads Z up by default: the box comes back
+            // where it was, as a second exact body.
+            let count = shell.regen.bodies.len();
+            shell.begin_import_step(&ctx, &written);
+            std::fs::remove_file(&written).ok();
+            let (step, up) = shell.exchange.step.as_ref().expect("dialog open");
+            assert_eq!(*up, UpAxis::Z);
+            assert_eq!(step.bodies.len(), 1);
+            shell.finish_import_step(&ctx);
+            assert_eq!(shell.regen.bodies.len(), count + 1);
+            let imported = &shell.regen.bodies.last().unwrap().solid;
+            assert!((volume(imported) - v0).abs() < 1e-9 * v0);
+            let (a, b) = (original.bounding_box(), imported.bounding_box());
+            assert!((a.min - b.min).norm() < 1e-9 && (a.max - b.max).norm() < 1e-9);
+        }
+
+        // The import survives saving: the design keeps the bodies as STEP text.
+        let path = temp("box.c360");
+        c360_io::native::save(&path, &c360_io::native::NativeFile::new(&shell.document))
+            .expect("save");
+        let doc = c360_io::native::load(&path).expect("load").into_document();
+        std::fs::remove_file(&path).ok();
+        let regen = c360_model::regenerate(&doc, &kernel);
+        assert_eq!(regen.bodies.len(), shell.regen.bodies.len());
+        let reloaded = &regen.bodies.last().unwrap().solid;
+        assert!((volume(reloaded) - v0).abs() < 1e-9 * v0);
+
+        // Mesh bodies cannot go to STEP; with nothing else selected that is an error.
+        let mut only_mesh = Shell::new(c360_model::Document::new(), "Empty");
+        let path = temp("nothing.step");
+        only_mesh.export_to(
+            &ctx,
+            &path,
+            &[],
+            &ExportSettings {
+                format: ExportFormat::StepAp242,
+                ..ExportSettings::default()
+            },
+        );
+        assert!(!path.exists());
     }
 }

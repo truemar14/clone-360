@@ -35,7 +35,7 @@ pub use document::{Document, DocumentData, DocumentSettings, FeatureNode, ModelE
 pub use feature::{Feature, FeatureKind};
 pub use history::UndoStack;
 pub use ids::{BodyId, ComponentId, FeatureId, OccurrenceId, ParamId, SketchEntityId};
-pub use import::{ImportFeature, ImportPayload, MeshData};
+pub use import::{ImportFeature, ImportPayload, MeshData, StepBodies, StepData};
 pub use naming::{AxisRef, PlaneRef, PointRef, TopoRef};
 pub use params::{Parameter, ParameterTable};
 pub use regen::{Body, FeatureStatus, MeshBody, Regeneration, SketchGeometry, regenerate};

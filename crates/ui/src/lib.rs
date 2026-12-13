@@ -215,6 +215,7 @@ impl Clone360App {
         {
             match request {
                 export::MeshFileRequest::Import => self.shell.begin_insert_mesh(ctx, &path),
+                export::MeshFileRequest::ImportStep => self.shell.begin_import_step(ctx, &path),
                 export::MeshFileRequest::Export {
                     bodies, settings, ..
                 } => self.shell.export_to(ctx, &path, &bodies, &settings),
