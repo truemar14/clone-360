@@ -33,7 +33,7 @@
 
 mod arrange;
 mod build;
-mod curved;
+pub(crate) mod curved;
 
 use std::collections::HashMap;
 
