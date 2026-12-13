@@ -7,7 +7,8 @@
 //! aborts it, which reverts the preview and leaves no history.
 
 use c360_model::feature::{
-    BodyOperation, ExtrudeExtent, ExtrudeFeature, ExtrudeStart, RevolveExtent, RevolveFeature,
+    BodyOperation, ExtentTarget, ExtrudeExtent, ExtrudeFeature, ExtrudeStart, RevolveExtent,
+    RevolveFeature,
 };
 use c360_model::naming::AxisRef;
 use c360_model::sketch::ProfileRef;
@@ -77,10 +78,12 @@ mod ex {
     pub const PROFILE: usize = 0;
     pub const DIRECTION: usize = 1;
     pub const EXTENT: usize = 2;
-    pub const DISTANCE: usize = 3;
-    pub const DISTANCE2: usize = 4;
-    pub const FLIP: usize = 5;
-    pub const OPERATION: usize = 6;
+    pub const OBJECT: usize = 3;
+    pub const DISTANCE: usize = 4;
+    pub const DISTANCE2: usize = 5;
+    pub const TAPER: usize = 6;
+    pub const FLIP: usize = 7;
+    pub const OPERATION: usize = 8;
 }
 mod rv {
     pub const PROFILE: usize = 0;
@@ -108,11 +111,16 @@ pub struct FeatureCommand {
     /// The feature the preview lives in (the edited one, or the one added).
     preview: Option<FeatureId>,
     /// The parameter behind each value field, once one exists.
-    params: [Option<ParamId>; 8],
+    params: [Option<ParamId>; 10],
     /// Stored profiles of an edited feature that could not be shown as picks.
     existing_profiles: Vec<ProfileRef>,
     /// Stored axis of an edited revolve, kept until the user picks another.
     existing_axis: Option<AxisRef>,
+    /// The extrude's To Object pick and what it names, taken when it was picked: the
+    /// preview renumbers the faces of a body it joins or cuts.
+    object: Option<(EntityRef, Result<ExtentTarget, String>)>,
+    /// The regeneration [`Self::object`] was last shown in.
+    object_revision: Option<u64>,
     /// Inputs of the last preview, to skip unchanged frames.
     applied: Option<String>,
     /// Why the last preview could not be built.
@@ -134,9 +142,11 @@ impl FeatureCommand {
             kind,
             editing: None,
             preview: None,
-            params: [None; 8],
+            params: [None; 10],
             existing_profiles: Vec::new(),
             existing_axis: None,
+            object: None,
+            object_revision: None,
             applied: None,
             error: None,
             restore_marker: None,
@@ -207,9 +217,24 @@ impl FeatureCommand {
                         cmd.set_param(ex::DISTANCE, *distance, &expression(*distance));
                         (2, 0)
                     }
-                    ExtrudeExtent::All => (0, 1),
-                    ExtrudeExtent::ToObject { .. } => (0, 0),
+                    ExtrudeExtent::ToObject { target } => {
+                        let shown = construct::extent_entity(target, regen);
+                        if let Some(e) = shown {
+                            cmd.object = Some((e, Ok(target.clone())));
+                            cmd.object_revision = Some(regen.revision);
+                        }
+                        cmd.form.set_picked(
+                            ex::OBJECT,
+                            shown.into_iter().collect(),
+                            shown.is_none().then(|| "stored object".to_owned()),
+                        );
+                        (0, 1)
+                    }
+                    ExtrudeExtent::All => (0, 2),
                 };
+                if let Some(taper) = e.taper {
+                    cmd.set_param(ex::TAPER, taper, &expression(taper));
+                }
                 cmd.form.set_choice(ex::DIRECTION, direction);
                 cmd.form.set_choice(ex::EXTENT, extent);
                 cmd.form.set_toggle(ex::FLIP, e.flip);
@@ -337,15 +362,14 @@ impl FeatureCommand {
                     Some(FeatureKind::Extrude(e)) => Some(e.clone()),
                     _ => None,
                 };
-                let keep_extent = self.keeps_stored_extent();
                 let extent = match (
                     self.form.choice(ex::EXTENT),
                     self.form.choice(ex::DIRECTION),
                 ) {
-                    // A to-object extent the dialog cannot show stays while the extent and
-                    // direction choices are untouched.
-                    _ if keep_extent => base.as_ref().map(|b| b.extent.clone()).expect("checked"),
-                    (1, _) => ExtrudeExtent::All,
+                    (2, _) => ExtrudeExtent::All,
+                    (1, _) => ExtrudeExtent::ToObject {
+                        target: self.object_target(base.as_ref())?,
+                    },
                     (_, 1) => ExtrudeExtent::TwoSides {
                         first: self.param(cx.document, ex::DISTANCE, false)?,
                         second: self.param(cx.document, ex::DISTANCE2, false)?,
@@ -371,7 +395,7 @@ impl FeatureCommand {
                         .map_or(ExtrudeStart::Profile, |b| b.start.clone()),
                     extent,
                     flip: self.form.toggle(ex::FLIP),
-                    taper: base.as_ref().and_then(|b| b.taper),
+                    taper: self.taper(cx.document)?,
                     operation: OPERATIONS[self.form.choice(ex::OPERATION).min(3)],
                     targets: base.map(|b| b.targets).unwrap_or_default(),
                 }))
@@ -419,21 +443,90 @@ impl FeatureCommand {
         }
     }
 
-    /// Whether the edited extrude's to-object extent is kept: the extent and direction
-    /// choices still show what [`Self::edit`] set for it.
-    fn keeps_stored_extent(&self) -> bool {
-        matches!(
-            &self.base,
-            Some(FeatureKind::Extrude(ExtrudeFeature {
-                extent: ExtrudeExtent::ToObject { .. },
-                ..
-            }))
-        ) && self.form.choice(ex::EXTENT) == 0
-            && self.form.choice(ex::DIRECTION) == 0
+    /// What a To Object extrude stops at: the pick, or the stored target of an edited
+    /// extrude that cannot be shown.
+    fn object_target(&self, base: Option<&ExtrudeFeature>) -> Result<ExtentTarget, String> {
+        match &self.object {
+            Some((_, target)) => target.clone(),
+            None => match base.map(|b| &b.extent) {
+                Some(ExtrudeExtent::ToObject { target })
+                    if self.form.keeps_existing(ex::OBJECT) =>
+                {
+                    Ok(target.clone())
+                }
+                _ => Err("Select a face, plane or point to extrude to".into()),
+            },
+        }
+    }
+
+    /// The taper angle's parameter, or `None` for no taper. An edited extrude keeps its
+    /// own taper parameter even at zero, so expressions that use it stay linked.
+    fn taper(&mut self, doc: &mut Document) -> Result<Option<ParamId>, String> {
+        let p = self.param(doc, ex::TAPER, true)?;
+        let value = doc.parameters().value(p).map_err(|e| e.to_string())?;
+        let stored = matches!(&self.base, Some(FeatureKind::Extrude(e)) if e.taper == Some(p));
+        Ok((stored || value.abs() > 1e-12).then_some(p))
+    }
+
+    /// Take a new To Object pick, and show the taken one as an entity of the current
+    /// regeneration once per regeneration.
+    fn track_object(&mut self, cx: &mut CommandContext<'_>) {
+        if self.kind != FeatureType::Extrude {
+            return;
+        }
+        let picked = self.form.picked(ex::OBJECT).first().copied();
+        let Some(e) = picked else {
+            self.object = None;
+            return;
+        };
+        match &self.object {
+            Some((shown, target)) if *shown == e => {
+                if self.object_revision == Some(cx.regen.revision) {
+                    return;
+                }
+                self.object_revision = Some(cx.regen.revision);
+                let Some(now) = target
+                    .as_ref()
+                    .ok()
+                    .and_then(|t| construct::extent_entity(t, cx.regen))
+                else {
+                    return;
+                };
+                if now == e {
+                    return;
+                }
+                self.form.set_picked(ex::OBJECT, vec![now], None);
+                if self.form.active_field() == Some(ex::OBJECT) {
+                    cx.selection.deselect(e);
+                    cx.selection.pick(now, PickMode::Add);
+                }
+                if let Some((shown, _)) = &mut self.object {
+                    *shown = now;
+                }
+            }
+            _ => {
+                let target = construct::extent_target(e, cx.document, cx.regen).and_then(|t| {
+                    let own = self.preview.is_some_and(|p| match &t {
+                        ExtentTarget::Plane(c360_model::naming::PlaneRef::Face(r)) => {
+                            r.features().contains(&p)
+                        }
+                        _ => false,
+                    });
+                    if own {
+                        Err("Pick a face that this extrude does not make".into())
+                    } else {
+                        Ok(t)
+                    }
+                });
+                self.object = Some((e, target));
+                self.object_revision = Some(cx.regen.revision);
+            }
+        }
     }
 
     /// Bring the preview feature up to date with the dialog.
     fn sync_preview(&mut self, cx: &mut CommandContext<'_>) {
+        self.track_object(cx);
         if self.form.validate_inputs(cx.design).is_err() {
             return;
         }
@@ -824,6 +917,96 @@ mod tests {
             "{}",
             volume(&shell)
         );
+    }
+
+    #[test]
+    fn extrude_to_a_face_it_cuts_then_taper_it() {
+        use c360_model::naming::{OriginPlane, PlaneRef};
+        use c360_topology::geom::FaceSurface;
+        let mut doc = crate::shell::tests::box_document();
+        let mut square = c360_model::sketch::SketchData::new(PlaneRef::Origin {
+            component: doc.root_component(),
+            plane: OriginPlane::XZ,
+        });
+        square.add_rectangle([18.0, 8.0], [22.0, 12.0]);
+        doc.add_feature(Feature {
+            name: String::new(),
+            component: doc.root_component(),
+            kind: FeatureKind::Sketch(square),
+        })
+        .unwrap();
+        let mut shell = Shell::new(doc, "Test");
+        let sketch = shell.document.timeline()[2];
+        // The box's far cap, 10 mm from the sketch plane.
+        let body = &shell.regen.bodies[0];
+        let (cap, _) = body
+            .solid
+            .faces()
+            .find(|(f, _)| match body.solid.face_surface(*f) {
+                Some(FaceSurface::Plane(p)) => p.frame.origin.y.abs() > 5.0,
+                _ => false,
+            })
+            .unwrap();
+        let cap = design::topo_ref(EntityKind::Face, body.id, cap.index());
+        shell.selection.pick(
+            EntityRef::new(EntityKind::Sketch, design::feature_node(sketch)),
+            PickMode::Replace,
+        );
+        let mut cmd = start(&mut shell, "extrude");
+        cmd.form_mut().set_choice(ex::EXTENT, 1);
+        cmd.form_mut().set_choice(ex::OPERATION, 1);
+        with_cx(&mut shell, |cx| {
+            cmd.form.focus(ex::OBJECT, cx);
+            cx.selection.clear();
+            cx.selection.pick(cap, PickMode::Add);
+            cmd.form.sync_selection(cx);
+            cmd.sync_preview(cx);
+        });
+        // A few more frames: the cut renumbers the cap's face, the pick follows it.
+        for _ in 0..3 {
+            with_cx(&mut shell, |cx| {
+                cmd.form.sync_selection(cx);
+                cmd.sync_preview(cx);
+            });
+        }
+        assert!(cmd.error.is_none(), "{:?}", cmd.error);
+        let cut = 8000.0 - 16.0 * 10.0;
+        assert!((volume(&shell) - cut).abs() < 1e-6, "{}", volume(&shell));
+        let shown = cmd.form.picked(ex::OBJECT)[0];
+        let (b, f) = design::topo_of(shown).unwrap();
+        let solid = &shell.regen.body(b).unwrap().solid;
+        assert!(
+            matches!(
+                solid.face_surface(c360_topology::FaceId::new(f)),
+                Some(FaceSurface::Plane(p)) if p.frame.origin.y.abs() > 5.0
+            ),
+            "the pick still shows the cap"
+        );
+        with_cx(&mut shell, |cx| cmd.commit(cx)).unwrap();
+
+        // Edit it: the stored face is shown, and a taper narrows the cut.
+        let id = shell.document.timeline()[3];
+        let spec = registry::find("extrude").unwrap();
+        let mut edit = FeatureCommand::edit(spec, id, &shell.document, &shell.regen).unwrap();
+        assert_eq!(edit.form.choice(ex::EXTENT), 1);
+        assert_eq!(edit.form.picked(ex::OBJECT).len(), 1);
+        with_cx(&mut shell, |cx| edit.begin(cx));
+        edit.form_mut().set_text(ex::TAPER, "-5 deg");
+        with_cx(&mut shell, |cx| edit.sync_preview(cx));
+        assert!(edit.error.is_none(), "{:?}", edit.error);
+        with_cx(&mut shell, |cx| edit.commit(cx)).unwrap();
+        let top = 4.0 - 20.0 * 5f64.to_radians().tan();
+        let frustum = 10.0 / 3.0 * (16.0 + top * top + 4.0 * top);
+        assert!(
+            (volume(&shell) - (8000.0 - frustum)).abs() < 1e-6,
+            "{}",
+            volume(&shell)
+        );
+        let FeatureKind::Extrude(e) = &shell.document.feature(id).unwrap().feature.kind else {
+            panic!("still an extrude");
+        };
+        assert!(e.taper.is_some());
+        assert!(matches!(e.extent, ExtrudeExtent::ToObject { .. }));
     }
 
     #[test]

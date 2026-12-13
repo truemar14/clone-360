@@ -253,9 +253,16 @@ const COMMANDS: &[Builder] = &[
             &[
                 many("Profile", &[K::SketchProfile]),
                 DIRECTION,
-                choice("Extent", &["Distance", "All"], 0),
+                choice("Extent", &["Distance", "To Object", "All"], 0),
+                sel(
+                    "Object",
+                    &[K::Face, K::Construction, K::SketchEntity],
+                    0,
+                    Some(1),
+                ),
                 len("Distance", "10 mm"),
                 len("Distance 2", "10 mm"),
+                ang("Taper Angle", "0 deg"),
                 toggle("Flip", false),
                 choice("Operation", &["Join", "Cut", "Intersect", "New Body"], 3),
             ],
