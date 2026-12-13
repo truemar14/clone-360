@@ -15,6 +15,7 @@
 pub mod dialog;
 pub mod feature;
 pub mod fuzzy;
+pub mod inspect;
 pub mod keymap;
 pub mod modify;
 pub mod registry;
@@ -164,6 +165,8 @@ pub enum Action {
     Delete,
     /// Open the selection filter menu.
     SelectionFilters,
+    /// Return to plain selection: end the running command and explain window selection.
+    Select,
     /// Recompute the whole timeline (stub).
     ComputeAll,
     /// Fit the view to the model.
@@ -320,6 +323,15 @@ pub struct CommandContext<'a> {
     pub message: &'a mut Option<String>,
 }
 
+/// Something a running command draws over the viewport, in model space.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Overlay {
+    /// A line between two points (Measure's distance).
+    Line(c360_core_math::Point3, c360_core_math::Point3),
+    /// A marked point (a closest point, a centre of mass).
+    Point(c360_core_math::Point3),
+}
+
 /// An interactive command.
 ///
 /// The shell calls `begin` once, then `update` every frame while the command dialog is
@@ -346,21 +358,34 @@ pub trait Command: std::fmt::Debug {
 
     /// Abandon the command, undoing any preview state.
     fn cancel(&mut self, cx: &mut CommandContext<'_>);
+
+    /// Whether dragging a selection window over the canvas may add picks. A command
+    /// that measures one or two entities turns it off, since a window picks many.
+    fn window_selection(&self) -> bool {
+        true
+    }
+
+    /// What to draw over the viewport while the command runs.
+    fn overlay(&self) -> Vec<Overlay> {
+        Vec::new()
+    }
 }
 
 /// Start the command for `spec`, or return the action to run instead.
 pub fn instantiate(spec: &'static CommandSpec) -> Result<Box<dyn Command>, Action> {
     match spec.behavior {
         Behavior::Action(action) => Err(action),
-        Behavior::Dialog { .. } => {
-            if let Some(kind) = FeatureType::for_command(spec.id) {
-                Ok(Box::new(FeatureCommand::new(spec, kind)))
-            } else if let Some(kind) = ModifyType::for_command(spec.id) {
-                Ok(Box::new(ModifyCommand::new(spec, kind)))
-            } else {
-                Ok(Box::new(DialogCommand::new(spec)))
+        Behavior::Dialog { .. } => match (spec.id, FeatureType::for_command(spec.id)) {
+            (_, Some(kind)) => Ok(Box::new(FeatureCommand::new(spec, kind))),
+            ("measure", None) => Ok(Box::new(inspect::MeasureCommand::new(spec))),
+            ("properties" | "center_of_mass", None) => {
+                Ok(Box::new(inspect::PropertiesCommand::new(spec)))
             }
-        }
+            (id, None) => match ModifyType::for_command(id) {
+                Some(kind) => Ok(Box::new(ModifyCommand::new(spec, kind))),
+                None => Ok(Box::new(DialogCommand::new(spec))),
+            },
+        },
         Behavior::Sketch { .. } => Ok(Box::new(DialogCommand::new(spec))),
     }
 }

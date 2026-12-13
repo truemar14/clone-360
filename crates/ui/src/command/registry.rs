@@ -997,30 +997,20 @@ const COMMANDS: &[Builder] = &[
         i::RULER,
         SHARED,
         "INSPECT",
-        inspect(&[
-            choice(
-                "Selection Filter",
-                &["Select Face/Edge/Vertex", "Select Body", "Select Component"],
-                0,
-            ),
-            sel(
-                "Selection",
-                &[
-                    K::Face,
-                    K::Edge,
-                    K::Vertex,
-                    K::Body,
-                    K::Component,
-                    K::Construction,
-                ],
-                1,
-                Some(2),
-            ),
-            choice("Precision", &["0", "0.0", "0.00", "0.000"], 2),
-        ]),
+        inspect(&[]),
     )
     .promoted()
     .tip("Measures distances, angles, areas and positions."),
+    spec(
+        "properties",
+        "Properties",
+        i::INFO,
+        SHARED,
+        "INSPECT",
+        inspect(&[]),
+    )
+    .promoted()
+    .tip("Shows mass, volume, area, center of mass and inertia of bodies."),
     spec(
         "interference",
         "Interference",
@@ -1086,8 +1076,9 @@ const COMMANDS: &[Builder] = &[
         i::TARGET,
         SHARED,
         "INSPECT",
-        inspect(&[many("Bodies", &[K::Body, K::Component])]),
-    ),
+        inspect(&[]),
+    )
+    .tip("Shows the center of mass and mass properties of bodies."),
     // ---------------------------------------------------------------- INSERT
     spec(
         "insert_derive",
@@ -1166,7 +1157,7 @@ const COMMANDS: &[Builder] = &[
         i::CURSOR,
         SHARED,
         "SELECT",
-        action(Action::NotAvailable),
+        action(Action::Select),
     )
     .promoted()
     .tip("Selects objects by clicking (the default tool)."),
@@ -1176,7 +1167,10 @@ const COMMANDS: &[Builder] = &[
         i::SELECTION,
         SHARED,
         "SELECT",
-        action(Action::NotAvailable),
+        action(Action::Select),
+    )
+    .tip(
+        "Drag in the canvas: left to right selects what is inside, right to left what it touches.",
     ),
     spec(
         "paint_select",
