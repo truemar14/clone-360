@@ -28,6 +28,7 @@ pub mod params;
 pub mod regen;
 pub mod sketch;
 pub mod sketch_tools;
+pub mod threads;
 pub mod units;
 
 pub use component::{Component, ComponentTree, Occurrence, Placement};

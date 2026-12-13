@@ -1,0 +1,751 @@
+//! Sweep, loft, hole, pattern, mirror and thread features.
+//!
+//! Every feature here makes tool solids and hands them to [`Regen::combine`] like
+//! extrude and revolve do. `combine` remembers each feature's tools, so a pattern or
+//! mirror of features re-applies them at the new places with the feature's own
+//! operation (a patterned hole cuts, a patterned boss joins).
+
+use std::f64::consts::{PI, TAU};
+use std::sync::Arc;
+
+use c360_core_math::nalgebra::{Isometry3, Translation3, UnitQuaternion};
+use c360_core_math::{Frame3, Point2, Point3, Similarity3, Vector3};
+use c360_geometry::{Circle3, Curve3, NurbsCurve3};
+use c360_kernel::{
+    Axis, PathSegment, Profile as KernelProfile, ProfileSegment,
+    SweepOrientation as KernelOrientation, SweepPath,
+};
+use c360_sketch::EntityKind;
+use c360_topology::EntityRef;
+
+use super::names::{self, Named};
+use super::{Outcome, Regen, corners, kernel_message};
+use crate::feature::{
+    BodyOperation, CircularPatternFeature, HoleExtent, HoleFeature, HoleKind, LoftFeature,
+    MirrorFeature, PatternDirection, PatternTarget, RectangularPatternFeature, SketchCurveRef,
+    SweepFeature, SweepOrientation, ThreadFeature, ThreadSpec,
+};
+use crate::ids::{BodyId, ComponentId, FeatureId};
+use crate::naming::{FaceKey, FaceRole, GeneratedRole, PointRef};
+
+/// The tool solids a feature combined with the bodies, kept for patterns and mirrors.
+#[derive(Debug, Clone)]
+pub(super) struct Recorded {
+    /// How they were combined.
+    pub op: BodyOperation,
+    /// The bodies they were combined with (empty: the whole component).
+    pub targets: Vec<BodyId>,
+    /// The tools, in model space, with their face names.
+    pub solids: Vec<Named>,
+}
+
+/// Where a pattern or mirror puts a copy.
+#[derive(Debug, Clone, Copy)]
+enum Placement {
+    /// A rigid motion.
+    Rigid(Similarity3),
+    /// A reflection in the XY plane of a frame.
+    Mirror(Frame3),
+}
+
+/// The most copies a pattern makes, so a typo cannot hang the app.
+const MAX_INSTANCES: usize = 2_000;
+
+/// A sketch curve of a sweep path, before it is chained.
+#[derive(Debug, Clone)]
+enum PathPiece {
+    Line(Point3, Point3),
+    Arc {
+        circle: Circle3,
+        start: f64,
+        sweep: f64,
+    },
+    /// Sample points of an ellipse or spline, in curve order.
+    Samples(Vec<Point3>),
+}
+
+impl PathPiece {
+    fn ends(&self) -> (Point3, Point3) {
+        match self {
+            Self::Line(a, b) => (*a, *b),
+            Self::Arc {
+                circle,
+                start,
+                sweep,
+            } => (circle.point_at(*start), circle.point_at(start + sweep)),
+            Self::Samples(p) => (p[0], p[p.len() - 1]),
+        }
+    }
+
+    fn segment(&self, reversed: bool) -> Result<PathSegment, String> {
+        Ok(match self {
+            Self::Line(a, b) => {
+                let (start, end) = if reversed { (*b, *a) } else { (*a, *b) };
+                PathSegment::Line { start, end }
+            }
+            &Self::Arc {
+                circle,
+                start,
+                sweep,
+            } => {
+                if reversed {
+                    PathSegment::Arc {
+                        circle,
+                        start_angle: start + sweep,
+                        sweep: -sweep,
+                    }
+                } else {
+                    PathSegment::Arc {
+                        circle,
+                        start_angle: start,
+                        sweep,
+                    }
+                }
+            }
+            Self::Samples(points) => {
+                let mut v: Vec<Vector3> = points.iter().map(|p| p.coords).collect();
+                if reversed {
+                    v.reverse();
+                }
+                let curve = NurbsCurve3::interpolate(&v, 3, None).map_err(|e| e.to_string())?;
+                PathSegment::Curve(Arc::new(curve))
+            }
+        })
+    }
+}
+
+impl Regen<'_> {
+    /// Remember the tools a feature combined, for patterns and mirrors of it.
+    pub(super) fn record(
+        &mut self,
+        id: FeatureId,
+        op: BodyOperation,
+        targets: &[BodyId],
+        solids: &[Named],
+    ) {
+        match self.recorded.get_mut(&id) {
+            Some(r) if r.op == op && r.targets == targets => r.solids.extend_from_slice(solids),
+            _ => {
+                self.recorded.insert(
+                    id,
+                    Recorded {
+                        op,
+                        targets: targets.to_vec(),
+                        solids: solids.to_vec(),
+                    },
+                );
+            }
+        }
+    }
+
+    pub(super) fn sweep(
+        &mut self,
+        id: FeatureId,
+        component: ComponentId,
+        s: &SweepFeature,
+    ) -> Outcome {
+        let (profiles, mut warnings) = self.profiles(&s.profiles)?;
+        let pieces = self.path_pieces(&s.path)?;
+        let orientation = match s.orientation {
+            SweepOrientation::Perpendicular => KernelOrientation::Perpendicular,
+            SweepOrientation::Parallel => KernelOrientation::Parallel,
+        };
+        let mut tools = Vec::new();
+        for profile in profiles {
+            let path = chain(&pieces, profile_centre(&profile))?;
+            let out = self
+                .kernel
+                .sweep(&profile, &path, orientation, self.tol)
+                .map_err(|e| kernel_message(&e))?;
+            tools.push(names::swept(id, out.solid, &out.history));
+        }
+        warnings.extend(self.combine(id, component, s.operation, &s.targets, tools)?);
+        Ok(warnings)
+    }
+
+    /// The world-space pieces of a sweep path.
+    fn path_pieces(&self, refs: &[SketchCurveRef]) -> Result<Vec<PathPiece>, String> {
+        if refs.is_empty() {
+            return Err("no path is selected".into());
+        }
+        let mut out = Vec::with_capacity(refs.len());
+        for r in refs {
+            let g = self
+                .out
+                .sketches
+                .get(&r.sketch)
+                .ok_or("the sketch with the path did not compute")?;
+            let &e = g
+                .entities
+                .get(&r.curve)
+                .ok_or("a path curve no longer exists")?;
+            let sketch = &g.sketch;
+            let (t0, t1) = sketch
+                .curve_domain(e)
+                .ok_or("a path curve is not a curve")?;
+            let at = |t: f64| -> Result<Point3, String> {
+                sketch
+                    .curve_point(e, t)
+                    .map(|p| g.to_world(p))
+                    .ok_or_else(|| "a path curve is broken".to_string())
+            };
+            let kind = &sketch.entity(e).ok_or("a path curve is missing")?.kind;
+            out.push(match kind {
+                EntityKind::Line { .. } => PathPiece::Line(at(t0)?, at(t1)?),
+                EntityKind::Circle { center, .. } | EntityKind::Arc { center, .. } => {
+                    let c: Point2 = sketch.point(*center).ok_or("an arc has no centre")?;
+                    let radius = (sketch.curve_point(e, t0).ok_or("an arc is broken")? - c).norm();
+                    let frame = Frame3 {
+                        origin: g.to_world(c),
+                        ..g.frame
+                    };
+                    let circle = Circle3::new(frame, radius).map_err(|e| e.to_string())?;
+                    PathPiece::Arc {
+                        circle,
+                        start: t0,
+                        sweep: t1 - t0,
+                    }
+                }
+                EntityKind::Ellipse { .. } | EntityKind::Spline { .. } => {
+                    let n = 64;
+                    PathPiece::Samples(
+                        (0..=n)
+                            .map(|i| at(t0 + (t1 - t0) * f64::from(i) / f64::from(n)))
+                            .collect::<Result<_, _>>()?,
+                    )
+                }
+                EntityKind::Point { .. } => return Err("a path curve is a point".into()),
+            });
+        }
+        Ok(out)
+    }
+
+    pub(super) fn loft(
+        &mut self,
+        id: FeatureId,
+        component: ComponentId,
+        l: &LoftFeature,
+    ) -> Outcome {
+        if l.sections.len() < 2 {
+            return Err("a loft needs at least two profiles".into());
+        }
+        let (sections, mut warnings) = self.profiles(&l.sections)?;
+        let out = self
+            .kernel
+            .loft(&sections, self.tol)
+            .map_err(|e| kernel_message(&e))?;
+        let tool = names::swept(id, out.solid, &out.history);
+        warnings.extend(self.combine(id, component, l.operation, &l.targets, vec![tool])?);
+        Ok(warnings)
+    }
+
+    /// A point reference in model space.
+    fn point(&self, r: &PointRef) -> Result<Point3, String> {
+        match r {
+            PointRef::Origin(_) => Ok(Point3::origin()),
+            PointRef::SketchPoint { sketch, point } => {
+                let g = self
+                    .out
+                    .sketches
+                    .get(sketch)
+                    .ok_or("the sketch with the point did not compute")?;
+                g.point(*point)
+                    .map(|p| g.to_world(p))
+                    .ok_or_else(|| "a point no longer exists".to_string())
+            }
+            PointRef::Construction(_) => Err("construction points are not supported yet".into()),
+            PointRef::Vertex(_) => Err("holes at body vertices are not supported yet".into()),
+        }
+    }
+
+    pub(super) fn hole(
+        &mut self,
+        id: FeatureId,
+        component: ComponentId,
+        h: &HoleFeature,
+    ) -> Outcome {
+        let mut warnings = Vec::new();
+        if let Some(spec) = &h.tap {
+            warnings.extend(thread_warnings(spec)?);
+        }
+        if h.positions.is_empty() {
+            return Err("no hole position is selected".into());
+        }
+        let frame = self.plane(&h.face)?;
+        let w = if h.flip { frame.z } else { -frame.z };
+        let radius = self.value(h.diameter)? / 2.0;
+        if radius <= self.tol.linear {
+            return Err("the hole diameter must be positive".into());
+        }
+        // The top of the hole, as (radius, depth) corners below the start plane.
+        let mut top = vec![Point2::new(0.0, 0.0)];
+        match &h.kind {
+            HoleKind::Simple => top.push(Point2::new(radius, 0.0)),
+            HoleKind::Counterbore { diameter, depth } => {
+                let (r, d) = (self.value(*diameter)? / 2.0, self.value(*depth)?);
+                if r <= radius + self.tol.linear {
+                    return Err("the counterbore must be wider than the hole".into());
+                }
+                if d <= self.tol.linear {
+                    return Err("the counterbore depth must be positive".into());
+                }
+                top.extend([
+                    Point2::new(r, 0.0),
+                    Point2::new(r, d),
+                    Point2::new(radius, d),
+                ]);
+            }
+            HoleKind::Countersink { diameter, angle } => {
+                let (r, a) = (self.value(*diameter)? / 2.0, self.value(*angle)?);
+                if r <= radius + self.tol.linear {
+                    return Err("the countersink must be wider than the hole".into());
+                }
+                if !(a > 1e-3 && a < PI - 1e-3) {
+                    return Err("the countersink angle must be between 0° and 180°".into());
+                }
+                let h = (r - radius) / (a / 2.0).tan();
+                top.extend([Point2::new(r, 0.0), Point2::new(radius, h)]);
+            }
+        }
+        let shoulder = top.last().map_or(0.0, |p| p.y);
+        let mut tools = Vec::with_capacity(h.positions.len());
+        for (instance, position) in h.positions.iter().enumerate() {
+            let p = self.point(position)?;
+            let centre = p - frame.z.into_inner() * frame.z.dot(&(p - frame.origin));
+            let (depth, flat) = match &h.extent {
+                HoleExtent::Distance { depth } => (self.value(*depth)?, false),
+                HoleExtent::ThroughAll => {
+                    let b = self.bounds(component);
+                    if b.is_empty() {
+                        return Err("there is no body to drill through".into());
+                    }
+                    let reach = corners(&b)
+                        .iter()
+                        .map(|c| (c - centre).dot(&w))
+                        .fold(0.0, f64::max);
+                    if reach <= self.tol.linear {
+                        return Err("every body is behind the hole; try flipping".into());
+                    }
+                    (reach + 1.0, true)
+                }
+                HoleExtent::ToObject { plane } => {
+                    let stop = self.plane(plane)?;
+                    let along = w.dot(&stop.z);
+                    if along.abs() < 1e-9 {
+                        return Err("the hole runs parallel to the face it should stop at".into());
+                    }
+                    let d = (stop.origin - centre).dot(&stop.z) / along;
+                    if d <= self.tol.linear {
+                        return Err("the face to stop at is behind the hole; try flipping".into());
+                    }
+                    (d, false)
+                }
+            };
+            if depth <= shoulder + self.tol.linear {
+                return Err("the hole is not deeper than its counterbore or countersink".into());
+            }
+            let tip = self.value(h.tip_angle)?;
+            let mut points = top.clone();
+            points.push(Point2::new(radius, depth));
+            if flat || tip >= PI - 1e-6 || tip <= 1e-3 {
+                points.push(Point2::new(0.0, depth));
+            } else {
+                points.push(Point2::new(0.0, depth + radius / (tip / 2.0).tan()));
+            }
+            // Profile plane: x away from the axis, y down the hole.
+            let u = frame.x.into_inner();
+            let plane =
+                Frame3::new(centre, u.cross(&w), u).ok_or("the hole plane is degenerate")?;
+            let profile = KernelProfile::polygon(plane, &points);
+            let axis = Axis {
+                origin: centre,
+                direction: w,
+            };
+            let out = self
+                .kernel
+                .revolve(&profile, &axis, TAU, self.tol)
+                .map_err(|e| kernel_message(&e))?;
+            tools.push(hole_names(
+                id,
+                instance as u32,
+                names::swept(id, out.solid, &out.history),
+            ));
+        }
+        warnings.extend(self.combine(id, component, BodyOperation::Cut, &h.targets, tools)?);
+        Ok(warnings)
+    }
+
+    pub(super) fn thread(&mut self, t: &ThreadFeature) -> Outcome {
+        if t.faces.is_empty() {
+            return Err("no face is selected".into());
+        }
+        for r in &t.faces {
+            let (body, face, _) = self
+                .out
+                .resolve_face(r)
+                .ok_or("a threaded face no longer exists")?;
+            let solid = &self.out.body(body).ok_or("its body is gone")?.solid;
+            if !matches!(
+                solid.face_surface(face),
+                Some(c360_topology::geom::FaceSurface::Cylinder(_))
+            ) {
+                return Err("threads go on cylindrical faces".into());
+            }
+        }
+        if !t.full_length {
+            let length = t.length.ok_or("the thread length is missing")?;
+            if self.value(length)? <= self.tol.linear {
+                return Err("the thread length must be positive".into());
+            }
+        }
+        thread_warnings(&t.spec)
+    }
+
+    pub(super) fn rectangular_pattern(
+        &mut self,
+        id: FeatureId,
+        component: ComponentId,
+        p: &RectangularPatternFeature,
+    ) -> Outcome {
+        let first = self.offsets(&p.first)?;
+        let second = match &p.second {
+            Some(d) => self.offsets(d)?,
+            None => vec![Vector3::zeros()],
+        };
+        let mut placements = Vec::new();
+        for a in &first {
+            for b in &second {
+                let v = a + b;
+                if v.norm() > self.tol.linear {
+                    placements.push(Placement::Rigid(Similarity3::from_isometry(
+                        Isometry3::from_parts(Translation3::from(v), UnitQuaternion::identity()),
+                        1.0,
+                    )));
+                }
+            }
+        }
+        self.copy(id, component, &p.target, &placements)
+    }
+
+    /// The offsets of one pattern direction, the original's (zero) included.
+    fn offsets(&self, d: &PatternDirection) -> Result<Vec<Vector3>, String> {
+        let dir = self.axis(&d.axis)?.direction.into_inner();
+        let n = self.count(d.count)?;
+        let spacing = self.value(d.spacing)?;
+        let range = if d.symmetric {
+            -(n - 1)..=(n - 1)
+        } else {
+            0..=(n - 1)
+        };
+        Ok(range.map(|i| dir * (spacing * i as f64)).collect())
+    }
+
+    fn count(&self, param: crate::ids::ParamId) -> Result<i64, String> {
+        let n = self.value(param)?.round();
+        if !(1.0..=MAX_INSTANCES as f64).contains(&n) {
+            return Err(format!("the quantity must be from 1 to {MAX_INSTANCES}"));
+        }
+        Ok(n as i64)
+    }
+
+    pub(super) fn circular_pattern(
+        &mut self,
+        id: FeatureId,
+        component: ComponentId,
+        p: &CircularPatternFeature,
+    ) -> Outcome {
+        let axis = self.axis(&p.axis)?;
+        let n = self.count(p.count)?;
+        let angle = self.value(p.angle)?;
+        let full = (angle.abs() - TAU).abs() < 1e-6;
+        let step = if full {
+            angle / n as f64
+        } else if n > 1 {
+            angle / (n - 1) as f64
+        } else {
+            0.0
+        };
+        let range = if p.symmetric && !full {
+            -(n - 1)..=(n - 1)
+        } else {
+            0..=(n - 1)
+        };
+        let placements: Vec<Placement> = range
+            .filter(|&i| i != 0)
+            .map(|i| {
+                let rotation = UnitQuaternion::from_axis_angle(&axis.direction, step * i as f64);
+                Placement::Rigid(Similarity3::from_isometry(
+                    Isometry3::rotation_wrt_point(rotation, axis.origin),
+                    1.0,
+                ))
+            })
+            .collect();
+        self.copy(id, component, &p.target, &placements)
+    }
+
+    pub(super) fn mirror(
+        &mut self,
+        id: FeatureId,
+        component: ComponentId,
+        m: &MirrorFeature,
+    ) -> Outcome {
+        let plane = self.plane(&m.plane)?;
+        self.copy(id, component, &m.target, &[Placement::Mirror(plane)])
+    }
+
+    /// Copy `named` to `placement`; copy `instance` of feature `id` names its faces after
+    /// the faces they copy.
+    fn place(
+        &self,
+        id: FeatureId,
+        named: &Named,
+        placement: &Placement,
+        instance: u32,
+    ) -> Result<Named, String> {
+        let copy = |key: &FaceKey| FaceKey {
+            feature: id,
+            role: FaceRole::Copy {
+                source: Box::new(key.clone()),
+                instance,
+            },
+        };
+        let mut out = Named::default();
+        match placement {
+            Placement::Rigid(xf) => {
+                // Transforms keep entity ids.
+                out.solid = self
+                    .kernel
+                    .transform(&named.solid, xf)
+                    .map_err(|e| kernel_message(&e))?
+                    .solid;
+                out.names = named.names.iter().map(|(f, k)| (*f, copy(k))).collect();
+            }
+            Placement::Mirror(plane) => {
+                let mirrored = self
+                    .kernel
+                    .mirror(&named.solid, plane, self.tol)
+                    .map_err(|e| kernel_message(&e))?;
+                for (input, output) in &mirrored.history.modified {
+                    if let (EntityRef::Face(f), EntityRef::Face(g)) = (input.entity, output)
+                        && let Some(k) = named.names.get(&f)
+                    {
+                        out.names.insert(*g, copy(k));
+                    }
+                }
+                out.solid = mirrored.solid;
+            }
+        }
+        // Anything the history did not name still gets a name of this feature.
+        let mut n = 0;
+        for (f, _) in out.solid.faces() {
+            out.names.entry(f).or_insert_with(|| {
+                n += 1;
+                copy(&FaceKey {
+                    feature: id,
+                    role: FaceRole::Generated(GeneratedRole::Other(n)),
+                })
+            });
+        }
+        Ok(out)
+    }
+
+    /// Put copies of a pattern or mirror target at `placements`.
+    fn copy(
+        &mut self,
+        id: FeatureId,
+        component: ComponentId,
+        target: &PatternTarget,
+        placements: &[Placement],
+    ) -> Outcome {
+        if placements.len() > MAX_INSTANCES {
+            return Err(format!("it would make more than {MAX_INSTANCES} copies"));
+        }
+        match target {
+            PatternTarget::Bodies(ids) => {
+                if ids.is_empty() {
+                    return Err("no body is selected".into());
+                }
+                let mut copies = Vec::new();
+                for body in ids {
+                    let named = self
+                        .out
+                        .body(*body)
+                        .ok_or("a body it copies no longer exists")?
+                        .named();
+                    for (i, p) in placements.iter().enumerate() {
+                        copies.push(self.place(id, &named, p, i as u32 + 1)?);
+                    }
+                }
+                self.add_bodies(id, component, copies);
+                Ok(Vec::new())
+            }
+            PatternTarget::Features(features) => {
+                if features.is_empty() {
+                    return Err("no feature is selected".into());
+                }
+                // Copies grouped by how their feature combined them.
+                let mut groups: Vec<(BodyOperation, Vec<BodyId>, Vec<Named>)> = Vec::new();
+                for f in features {
+                    let name = self
+                        .doc
+                        .feature(*f)
+                        .map_or_else(|| "a feature".to_string(), |n| n.feature.name.clone());
+                    let r = self
+                        .recorded
+                        .get(f)
+                        .ok_or_else(|| format!("{name} made no geometry to copy"))?
+                        .clone();
+                    if r.op == BodyOperation::Intersect {
+                        return Err(format!("{name} is an intersect, which cannot be copied"));
+                    }
+                    let mut copies = Vec::new();
+                    for (i, p) in placements.iter().enumerate() {
+                        for s in &r.solids {
+                            copies.push(self.place(id, s, p, i as u32 + 1)?);
+                        }
+                    }
+                    match groups
+                        .iter_mut()
+                        .find(|(op, targets, _)| *op == r.op && *targets == r.targets)
+                    {
+                        Some(g) => g.2.extend(copies),
+                        None => groups.push((r.op, r.targets, copies)),
+                    }
+                }
+                let mut warnings = Vec::new();
+                for (op, targets, tools) in groups {
+                    warnings.extend(self.combine(id, component, op, &targets, tools)?);
+                }
+                Ok(warnings)
+            }
+            PatternTarget::Faces(_) => {
+                Err("copying faces is not supported yet; copy the feature or the body".into())
+            }
+        }
+    }
+}
+
+/// Name the faces of hole `instance` after their place in the drill profile.
+fn hole_names(feature: FeatureId, instance: u32, mut named: Named) -> Named {
+    for key in named.names.values_mut() {
+        let part = match &key.role {
+            FaceRole::Generated(GeneratedRole::Side { curve, .. }) => curve.0,
+            FaceRole::Generated(GeneratedRole::Other(n)) => 100 + n,
+            _ => 200,
+        };
+        *key = FaceKey {
+            feature,
+            role: FaceRole::Generated(GeneratedRole::Hole { instance, part }),
+        };
+    }
+    named
+}
+
+/// Warnings about a thread size, or an error if the size is unknown.
+fn thread_warnings(spec: &ThreadSpec) -> Outcome {
+    let size = crate::threads::find(&spec.designation)
+        .ok_or_else(|| format!("{} is not a known thread size", spec.designation))?;
+    if size.standard != spec.standard {
+        return Err(format!(
+            "{} is not in the chosen thread family",
+            spec.designation
+        ));
+    }
+    Ok(if spec.modeled {
+        vec!["modeled threads are not supported yet; the thread is recorded only".into()]
+    } else {
+        Vec::new()
+    })
+}
+
+/// A point near the middle of a profile, in model space.
+fn profile_centre(profile: &KernelProfile) -> Point3 {
+    let mut sum = Vector3::zeros();
+    let mut n = 0.0;
+    for region in &profile.regions {
+        for c in &region.outer {
+            let p = match &c.segment {
+                ProfileSegment::Line { start, .. } => *start,
+                s => s.point_at(0.0),
+            };
+            sum += profile.plane.to_world(&Point3::new(p.x, p.y, 0.0)).coords;
+            n += 1.0;
+        }
+    }
+    if n == 0.0 {
+        profile.plane.origin
+    } else {
+        Point3::from(sum / n)
+    }
+}
+
+/// Chain path pieces into one path, starting at the end nearest `near`.
+fn chain(pieces: &[PathPiece], near: Point3) -> Result<SweepPath, String> {
+    let ends: Vec<(Point3, Point3)> = pieces.iter().map(PathPiece::ends).collect();
+    let scale = ends
+        .iter()
+        .map(|(a, b)| a.coords.norm().max(b.coords.norm()))
+        .fold(1.0, f64::max);
+    let tol = 1e-7 * scale;
+    let meets = |p: &Point3, q: &Point3| (p - q).norm() <= tol;
+    let free = |i: usize, p: &Point3| {
+        !ends
+            .iter()
+            .enumerate()
+            .any(|(j, (a, b))| (j != i && (meets(p, a) || meets(p, b))) || (j == i && meets(a, b)))
+    };
+    let mut candidates: Vec<(usize, bool)> = Vec::new();
+    for (i, (a, b)) in ends.iter().enumerate() {
+        if free(i, a) {
+            candidates.push((i, false));
+        }
+        if free(i, b) {
+            candidates.push((i, true));
+        }
+    }
+    if candidates.len() > 2 {
+        return Err("the path branches or is not one connected chain".into());
+    }
+    if candidates.is_empty() {
+        // Closed: start anywhere.
+        candidates = (0..pieces.len())
+            .flat_map(|i| [(i, false), (i, true)])
+            .collect();
+    }
+    let start_of = |&(i, at_end): &(usize, bool)| if at_end { ends[i].1 } else { ends[i].0 };
+    let &(first, reversed) = candidates
+        .iter()
+        .min_by(|x, y| {
+            (start_of(x) - near)
+                .norm()
+                .total_cmp(&(start_of(y) - near).norm())
+        })
+        .ok_or("no path is selected")?;
+    let mut used = vec![false; pieces.len()];
+    let mut segments = vec![pieces[first].segment(reversed)?];
+    used[first] = true;
+    let mut at = if reversed {
+        ends[first].0
+    } else {
+        ends[first].1
+    };
+    while let Some((i, rev)) = (0..pieces.len()).find_map(|i| {
+        if used[i] {
+            None
+        } else if meets(&ends[i].0, &at) {
+            Some((i, false))
+        } else if meets(&ends[i].1, &at) {
+            Some((i, true))
+        } else {
+            None
+        }
+    }) {
+        used[i] = true;
+        segments.push(pieces[i].segment(rev)?);
+        at = if rev { ends[i].0 } else { ends[i].1 };
+    }
+    if used.iter().any(|u| !u) {
+        return Err("the path is not one connected chain".into());
+    }
+    Ok(SweepPath { segments })
+}
