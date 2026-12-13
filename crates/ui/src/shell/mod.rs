@@ -165,6 +165,8 @@ pub struct Shell {
     pending_tool: Option<Tool>,
     about: about::AboutState,
     exchange: exchange::ExchangeState,
+    /// The section view kept after Section Analysis, until removed.
+    section: Option<command::SectionDef>,
 }
 
 impl Default for Shell {
@@ -217,6 +219,7 @@ impl Shell {
             pending_tool: None,
             about: about::AboutState::default(),
             exchange: exchange::ExchangeState::default(),
+            section: None,
         }
     }
 
@@ -225,6 +228,7 @@ impl Shell {
     pub fn replace_document(&mut self, document: Document, name: &str) {
         self.cancel_active();
         self.reset_exchange();
+        self.section = None;
         self.selection.clear();
         self.sketch = None;
         self.plane_pick = None;
@@ -703,6 +707,9 @@ impl Shell {
         self.sync();
         match result {
             Ok(()) => {
+                if let Some(section) = cmd.section(&self.regen) {
+                    self.section = Some(section);
+                }
                 if let Some(m) = message {
                     self.notify(ctx, m);
                 }
@@ -713,6 +720,24 @@ impl Shell {
                 self.active = Some(cmd);
             }
         }
+    }
+
+    /// The cut to show in the viewport: the running command's, else the kept one.
+    pub fn section_plane(&self) -> Option<c360_render::SectionPlane> {
+        let running = self.active.as_ref().and_then(|c| c.section(&self.regen));
+        running
+            .or_else(|| self.section.clone())?
+            .resolve(&self.regen)
+    }
+
+    /// Whether a Section Analysis is kept on.
+    pub fn has_section(&self) -> bool {
+        self.section.is_some()
+    }
+
+    /// Remove the kept Section Analysis.
+    pub fn clear_section(&mut self) {
+        self.section = None;
     }
 
     /// Cancel the running command, if any.

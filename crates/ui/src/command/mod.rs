@@ -365,9 +365,40 @@ pub trait Command: std::fmt::Debug {
         true
     }
 
+    /// The section plane to cut the view with while the command runs (Section
+    /// Analysis). The shell keeps the one a committed command shows.
+    fn section(&self, _regen: &c360_model::Regeneration) -> Option<SectionDef> {
+        None
+    }
+
     /// What to draw over the viewport while the command runs.
     fn overlay(&self) -> Vec<Overlay> {
         Vec::new()
+    }
+}
+
+/// A section view: a plane, an offset along its normal, and which side is cut away
+/// (the side the normal points to, or the other with `flip`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SectionDef {
+    /// The plane.
+    pub plane: c360_model::PlaneRef,
+    /// Offset along the plane normal, in mm.
+    pub offset: f64,
+    /// Cut away the other side.
+    pub flip: bool,
+}
+
+impl SectionDef {
+    /// The cut in model space, if the plane still resolves.
+    pub fn resolve(&self, regen: &c360_model::Regeneration) -> Option<c360_render::SectionPlane> {
+        let frame = crate::inspect::plane_frame(&self.plane, regen)?;
+        let n = frame.z.into_inner() * if self.flip { -1.0 } else { 1.0 };
+        let p = frame.origin + frame.z.into_inner() * self.offset;
+        Some(c360_render::SectionPlane {
+            point: c360_render::glam::DVec3::new(p.x, p.y, p.z),
+            normal: c360_render::glam::DVec3::new(n.x, n.y, n.z),
+        })
     }
 }
 
@@ -381,6 +412,7 @@ pub fn instantiate(spec: &'static CommandSpec) -> Result<Box<dyn Command>, Actio
             ("properties" | "center_of_mass", None) => {
                 Ok(Box::new(inspect::PropertiesCommand::new(spec)))
             }
+            ("section_analysis", None) => Ok(Box::new(inspect::SectionCommand::new(spec))),
             (id, None) => match ModifyType::for_command(id) {
                 Some(kind) => Ok(Box::new(ModifyCommand::new(spec, kind))),
                 None => Ok(Box::new(DialogCommand::new(spec))),

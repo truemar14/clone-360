@@ -264,6 +264,31 @@ impl Clone360App {
 
 /// Draw the running command's overlay (Measure's distance, a centre of mass) over the
 /// viewport.
+/// While a Section Analysis is kept on, a chip in the canvas corner removes it.
+fn section_chip(ui: &mut egui::Ui, shell: &mut Shell, rect: egui::Rect) {
+    if !shell.has_section() || shell.active_command().is_some() {
+        return;
+    }
+    let at = rect.left_top() + egui::vec2(12.0, 12.0);
+    egui::Area::new(egui::Id::unique("section-chip"))
+        .fixed_pos(at)
+        .order(egui::Order::Foreground)
+        .show(ui.ctx(), |ui| {
+            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Section Analysis");
+                    if ui
+                        .button("Remove")
+                        .on_hover_text("Stop cutting the view")
+                        .clicked()
+                    {
+                        shell.clear_section();
+                    }
+                });
+            });
+        });
+}
+
 fn draw_command_overlay(ui: &egui::Ui, shell: &Shell, panel: &ViewportPanel, rect: egui::Rect) {
     let Some(cmd) = shell.active_command() else {
         return;
@@ -322,6 +347,12 @@ impl eframe::App for Clone360App {
         {
             ui.ctx().request_repaint();
         }
+        // Section Analysis cuts the view.
+        let section = self.shell.section_plane();
+        if self.viewport.scene().section != section {
+            self.viewport.scene_mut().section = section;
+            ui.ctx().request_repaint();
+        }
         // Sketch mode uses left drags for its own tools.
         self.viewport.window_select = !self.shell.sketch_owns_viewport()
             && self
@@ -335,6 +366,7 @@ impl eframe::App for Clone360App {
             .show(ui, |ui| {
                 let response = panel.show(ui);
                 draw_command_overlay(ui, shell, panel, response.response.rect);
+                section_chip(ui, shell, response.response.rect);
                 // Sketch mode draws over the viewport and takes its clicks.
                 if shell.sketch_owns_viewport() {
                     let view = sketch::View {

@@ -126,6 +126,11 @@ impl DialogCommand {
         }
     }
 
+    /// The value of value field `index` in base units (mm, radians), if it evaluates.
+    pub fn value(&self, index: usize, design: &DesignView) -> Option<f64> {
+        self.fields.get(index)?.evaluate(design)?.ok()
+    }
+
     /// The option chosen in drop-down `index`.
     pub fn choice(&self, index: usize) -> usize {
         match self.fields.get(index).map(|f| &f.value) {

@@ -41,7 +41,7 @@ fn topo_entity(r: &TopoRef, regen: &Regeneration) -> Option<EntityRef> {
 }
 
 /// The plane a pick names: an origin plane, a construction plane or a planar face.
-pub(super) fn plane_ref(
+pub(crate) fn plane_ref(
     e: EntityRef,
     doc: &Document,
     regen: &Regeneration,
