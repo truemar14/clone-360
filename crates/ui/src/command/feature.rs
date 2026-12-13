@@ -10,7 +10,7 @@ use c360_model::feature::{
     BodyOperation, ExtentTarget, ExtrudeExtent, ExtrudeFeature, ExtrudeStart, RevolveExtent,
     RevolveFeature,
 };
-use c360_model::naming::AxisRef;
+use c360_model::naming::{AxisRef, EntityKey};
 use c360_model::sketch::ProfileRef;
 use c360_model::{Document, Feature, FeatureId, FeatureKind, ParamId, Regeneration};
 
@@ -367,9 +367,10 @@ impl FeatureCommand {
                     self.form.choice(ex::DIRECTION),
                 ) {
                     (2, _) => ExtrudeExtent::All,
-                    (1, _) => ExtrudeExtent::ToObject {
+                    (1, 0) => ExtrudeExtent::ToObject {
                         target: self.object_target(base.as_ref())?,
                     },
+                    (1, _) => return Err("To Object extrudes go one side".into()),
                     (_, 1) => ExtrudeExtent::TwoSides {
                         first: self.param(cx.document, ex::DISTANCE, false)?,
                         second: self.param(cx.document, ex::DISTANCE2, false)?,
@@ -506,9 +507,11 @@ impl FeatureCommand {
             }
             _ => {
                 let target = construct::extent_target(e, cx.document, cx.regen).and_then(|t| {
+                    // Faces the preview made are no target; faces it only split or
+                    // trimmed still name the feature that made them.
                     let own = self.preview.is_some_and(|p| match &t {
                         ExtentTarget::Plane(c360_model::naming::PlaneRef::Face(r)) => {
-                            r.features().contains(&p)
+                            matches!(&r.key, EntityKey::Face(k) if k.feature == p)
                         }
                         _ => false,
                     });

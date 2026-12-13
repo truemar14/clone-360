@@ -869,6 +869,9 @@ impl Regen<'_> {
             Some(t) => self.value(t)?,
             None => 0.0,
         };
+        if !taper.is_finite() {
+            return Err("the taper angle is not a number".into());
+        }
         let (profiles, mut warnings) = self.profiles(&e.profiles)?;
         let mut tools = Vec::new();
         for mut profile in profiles {

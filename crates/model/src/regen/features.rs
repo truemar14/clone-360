@@ -278,7 +278,8 @@ impl Regen<'_> {
         if !region.holes.is_empty() {
             return Err("tapered extrudes of profiles with holes are not supported yet".into());
         }
-        let offset = offset_loop(&region.outer, distance * taper.tan())?;
+        // A negative distance runs backwards; the angle keeps its meaning.
+        let offset = offset_loop(&region.outer, distance.abs() * taper.tan())?;
         let mut far = profile.plane;
         far.origin += dir.into_inner() * distance;
         let top = KernelProfile {
@@ -829,17 +830,7 @@ fn thread_warnings(spec: &ThreadSpec) -> Outcome {
 fn offset_loop(curves: &[ProfileCurve], delta: f64) -> Result<Vec<ProfileCurve>, String> {
     let collapse = || "the taper closes the profile up".to_string();
     // Orientation from the polyline area: right of travel is outside for a CCW loop.
-    let mut area = 0.0;
-    for c in curves {
-        let n = 16;
-        for i in 0..n {
-            let (a, b) = (
-                c.segment.point_at(i as f64 / n as f64),
-                c.segment.point_at((i + 1) as f64 / n as f64),
-            );
-            area += a.coords.perp(&b.coords);
-        }
-    }
+    let area = signed_area(curves);
     let o = if area > 0.0 { delta } else { -delta };
     let mut out: Vec<ProfileCurve> = Vec::with_capacity(curves.len());
     for c in curves {
@@ -897,7 +888,44 @@ fn offset_loop(curves: &[ProfileCurve], delta: f64) -> Result<Vec<ProfileCurve>,
         set_end(&mut out[i].segment, x);
         set_start(&mut out[j].segment, x);
     }
+    // An inward taper that is too steep turns sides around instead of closing them.
+    for (a, b) in curves.iter().zip(&out) {
+        let kept = match (a.segment, b.segment) {
+            (ProfileSegment::Line { start, end }, ProfileSegment::Line { start: s2, end: e2 }) => {
+                (e2 - s2).dot(&(end - start)) > 0.0
+            }
+            (ProfileSegment::Arc { sweep, .. }, ProfileSegment::Arc { sweep: sweep2, .. }) => {
+                // A trimmed arc that wrapped round to nearly a full turn has turned over.
+                let full = |x: f64| x.abs() >= TAU - 1e-6;
+                sweep * sweep2 > 0.0 && (full(sweep) || !full(sweep2))
+            }
+            _ => true,
+        };
+        if !kept {
+            return Err(collapse());
+        }
+    }
+    let after = signed_area(&out);
+    if after * area <= 0.0 || after.abs() < 1e-9 * area.abs() {
+        return Err(collapse());
+    }
     Ok(out)
+}
+
+/// Twice the signed area of a closed loop, from a polyline through each curve.
+fn signed_area(curves: &[ProfileCurve]) -> f64 {
+    let mut area = 0.0;
+    for c in curves {
+        let n = 16;
+        for i in 0..n {
+            let (a, b) = (
+                c.segment.point_at(i as f64 / n as f64),
+                c.segment.point_at((i + 1) as f64 / n as f64),
+            );
+            area += a.coords.perp(&b.coords);
+        }
+    }
+    area
 }
 
 /// Where the carriers (infinite line, full circle) of two segments cross.

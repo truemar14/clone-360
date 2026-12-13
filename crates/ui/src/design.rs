@@ -771,6 +771,9 @@ fn inputs(doc: &Document, feature: &c360_model::Feature) -> Vec<(String, String)
                     v.push(("Extent".into(), "To object".into()));
                 }
             }
+            if let Some(t) = e.taper {
+                v.push(("Taper".into(), param(t)));
+            }
             v
         }
         M::Revolve(r) => {

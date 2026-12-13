@@ -785,6 +785,51 @@ fn tapered_extrudes_are_frustums() {
     );
     let b = r.bodies[1].solid.bounding_box();
     assert!(close(b.min.z, -10.0, 1e-9), "flipped: {b:?}");
+
+    // A negative distance runs backwards with the taper still narrowing.
+    let mut back = SketchData::new(plane(&doc, OriginPlane::XY));
+    back.add_rectangle([-30.0, 0.0], [-20.0, 10.0]);
+    let back = add(&mut doc, FeatureKind::Sketch(back));
+    let profiles = all_profiles(&doc, back);
+    let distance = doc.length("-10").unwrap();
+    let backwards = extrude_with(
+        &mut doc,
+        profiles,
+        ExtrudeExtent::Distance { distance },
+        false,
+        Some("-atan(0.1)"),
+        BodyOperation::NewBody,
+    );
+    let r = regen(&doc);
+    assert_ok(&r, backwards);
+    let solid = &r.bodies[2].solid;
+    assert!(close(solid.bounding_box().min.z, -10.0, 1e-9));
+    let v = c360_kernel::RustKernel
+        .mass_properties(solid, Tolerance::DEFAULT)
+        .unwrap()
+        .volume;
+    assert!(close(v, exact, 1e-6), "{v} vs {exact}");
+
+    // Too steep inwards: the sides would cross.
+    let mut small = SketchData::new(plane(&doc, OriginPlane::XY));
+    small.add_rectangle([60.0, 0.0], [64.0, 4.0]);
+    let small = add(&mut doc, FeatureKind::Sketch(small));
+    let profiles = all_profiles(&doc, small);
+    let distance = doc.length("30").unwrap();
+    let steep = extrude_with(
+        &mut doc,
+        profiles,
+        ExtrudeExtent::Distance { distance },
+        false,
+        Some("-5 deg"),
+        BodyOperation::NewBody,
+    );
+    let r = regen(&doc);
+    assert!(
+        matches!(r.status(steep), FeatureStatus::Error(m) if m.contains("closes the profile")),
+        "{:?}",
+        r.status(steep)
+    );
 }
 
 #[test]
