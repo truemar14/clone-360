@@ -16,14 +16,14 @@
 //! - **closed face** (no edges): a meridian seam from pole to pole on a sphere, an equator
 //!   and a meridian on a torus, as the kernel's own primitives have.
 
-use std::f64::consts::{FRAC_PI_2, PI, TAU};
+use std::f64::consts::{FRAC_PI_2, TAU};
 
-use c360_core_math::{Point3, Vector3};
+use c360_core_math::{Point2, Point3, Vector3};
 use c360_topology::geom::FaceSurface;
 
 use crate::StepError;
 use crate::brep::*;
-use crate::topo::{edge_geometry, face_surface, periodicity, sample_loop, unwrap};
+use crate::topo::{Surf, edge_geometry, face_surface, join_loop, periodicity, sample_loop, unwrap};
 
 /// The faces of a solid.
 fn solid_faces(b: &BrepExchange, sid: SolidId) -> Vec<FaceId> {
@@ -88,7 +88,7 @@ fn u_winding(
         ));
         fw.push(oe.forward);
     }
-    let segs = sample_loop(surface, &curves, &fw);
+    let segs = sample_loop(&Surf::new(surface.clone()), &curves, &fw);
     // A loop through a pole or apex closes there (the jump in u along the singular line
     // is free), so it never needs a seam.
     if segs.iter().flatten().any(|s| s.2) {
@@ -121,10 +121,10 @@ fn u_winding(
 pub(crate) fn needs_healing(b: &BrepExchange, sid: SolidId) -> Result<bool, StepError> {
     for f in solid_faces(b, sid) {
         let face = &b.faces[f.index()];
-        let Ok(surface) = face_surface(b, face.surface) else {
+        let Ok((surface, _)) = face_surface(b, face) else {
             continue;
         };
-        if !periodicity(&surface).0 {
+        if !surface.is_analytic() || periodicity(&surface).0.is_none() {
             continue;
         }
         let loops = edge_loops(face);
@@ -136,8 +136,80 @@ pub(crate) fn needs_healing(b: &BrepExchange, sid: SolidId) -> Result<bool, Step
                 return Ok(true);
             }
         }
+        if holes_only(b, face, &surface, &loops)?.is_some() {
+            return Ok(true);
+        }
     }
     Ok(false)
+}
+
+/// For a sphere face whose loops are all holes (the sphere minus some discs, as when a
+/// hole is drilled through a ball), the `u` ranges the holes cover; `None` otherwise.
+fn holes_only(
+    b: &BrepExchange,
+    face: &Face,
+    surface: &FaceSurface,
+    loops: &[(usize, Vec<OrientedEdge>)],
+) -> Result<Option<Vec<(f64, f64)>>, StepError> {
+    if !matches!(surface, FaceSurface::Sphere(_)) || loops.is_empty() {
+        return Ok(None);
+    }
+    let surf = Surf::new(surface.clone());
+    let mut ranges = Vec::with_capacity(loops.len());
+    for (_, lp) in loops {
+        let mut curves = Vec::with_capacity(lp.len());
+        let mut fw = Vec::with_capacity(lp.len());
+        for oe in lp {
+            let (c, t0, t1) = edge_geometry(b, oe.edge)?;
+            let e = &b.edges[oe.edge.index()];
+            curves.push((
+                c,
+                t0,
+                t1,
+                b.vertices[e.start.index()],
+                b.vertices[e.end.index()],
+            ));
+            fw.push(oe.forward);
+        }
+        let mut segs = sample_loop(&surf, &curves, &fw);
+        if segs.iter().flatten().any(|s| s.2) || join_loop(&surf, &mut segs, None).is_none() {
+            return Ok(None);
+        }
+        let poly: Vec<Point2> = segs.iter().flatten().map(|s| s.1).collect();
+        let area = c360_topology::signed_area2(&poly);
+        // An outer loop winds counter-clockwise in (u, v) about the face's normal.
+        if (area > 0.0) == face.same_sense {
+            return Ok(None);
+        }
+        let (lo, hi) = poly
+            .iter()
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| {
+                (lo.min(p.x), hi.max(p.x))
+            });
+        ranges.push((lo, hi));
+    }
+    Ok(Some(ranges))
+}
+
+/// An angle outside every range in `ranges` (taken modulo 2π), as far from them as the
+/// candidates allow.
+fn free_angle(ranges: &[(f64, f64)]) -> Option<f64> {
+    (0..256)
+        .map(|i| f64::from(i) * TAU / 256.0)
+        .map(|u| {
+            let clearance = ranges
+                .iter()
+                .map(|&(lo, hi)| {
+                    let mid = (lo + hi) / 2.0;
+                    let half = (hi - lo) / 2.0;
+                    (unwrap(u, mid, TAU) - mid).abs() - half
+                })
+                .fold(f64::INFINITY, f64::min);
+            (u, clearance)
+        })
+        .filter(|(_, c)| *c > 1e-3)
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(u, _)| u)
 }
 
 /// Give every face of the solid that wraps around its surface a seam (see the module
@@ -160,10 +232,10 @@ fn u_of(surface: &FaceSurface, p: &Point3) -> f64 {
 
 fn heal_face(b: &mut BrepExchange, f: FaceId) -> Result<(), StepError> {
     let face = b.faces[f.index()].clone();
-    let Ok(surface) = face_surface(b, face.surface) else {
+    let Ok((surface, _)) = face_surface(b, &face) else {
         return Ok(());
     };
-    if !periodicity(&surface).0 {
+    if !surface.is_analytic() || periodicity(&surface).0.is_none() {
         return Ok(());
     }
     let frame = surface_frame(b, face.surface);
@@ -177,7 +249,17 @@ fn heal_face(b: &mut BrepExchange, f: FaceId) -> Result<(), StepError> {
     }
     let wound: Vec<usize> = (0..loops.len()).filter(|&i| winding[i] != 0).collect();
     match wound.as_slice() {
-        [] => Ok(()),
+        [] => match holes_only(b, &face, &surface, &loops)? {
+            Some(ranges) => {
+                let u0 = free_angle(&ranges).ok_or_else(|| {
+                    StepError::Unsupported(
+                        "a sphere face whose holes leave no room for a seam".into(),
+                    )
+                })?;
+                close_sphere(b, f, &surface, &frame, u0)
+            }
+            None => Ok(()),
+        },
         [a, c] if winding[*a] + winding[*c] == 0 => band(
             b,
             f,
@@ -368,7 +450,7 @@ fn seam_edge(
         }
         _ => Curve::Line {
             origin: pa,
-            direction: (pb - pa).try_normalize(0.0).unwrap_or_else(|| frame.z),
+            direction: (pb - pa).try_normalize(0.0).unwrap_or(frame.z),
         },
     };
     let curve = br.add_curve(curve);
@@ -510,12 +592,18 @@ fn cap(
 }
 
 /// Seams for a face with no edges: a full sphere or torus.
-fn close_face(
+/// Give a sphere face a seam meridian at angle `u0` from pole to pole as its outer
+/// boundary; its existing loops stay as holes.
+fn close_sphere(
     b: &mut BrepExchange,
     f: FaceId,
     surface: &FaceSurface,
     frame: &Frame,
+    u0: f64,
 ) -> Result<(), StepError> {
+    let FaceSurface::Sphere(s) = surface else {
+        return Err(StepError::Invalid("close_sphere on another surface".into()));
+    };
     let near = |b: &BrepExchange, p: Point3| {
         b.faces[f.index()]
             .bounds
@@ -529,28 +617,35 @@ fn close_face(
                 _ => None,
             })
     };
+    let (south, north) = (
+        frame.origin - frame.z * s.radius,
+        frame.origin + frame.z * s.radius,
+    );
+    let vs = near(b, south).unwrap_or_else(|| b.add_vertex(south));
+    let vn = near(b, north).unwrap_or_else(|| b.add_vertex(north));
+    let seam = seam_edge(b, surface, frame, vs, vn, u0, true);
+    let lp = vec![
+        OrientedEdge {
+            edge: seam,
+            forward: true,
+        },
+        OrientedEdge {
+            edge: seam,
+            forward: false,
+        },
+    ];
+    replace_bounds(b, f, &[], lp);
+    Ok(())
+}
+
+fn close_face(
+    b: &mut BrepExchange,
+    f: FaceId,
+    surface: &FaceSurface,
+    frame: &Frame,
+) -> Result<(), StepError> {
     match surface {
-        FaceSurface::Sphere(s) => {
-            let (south, north) = (
-                frame.origin - frame.z * s.radius,
-                frame.origin + frame.z * s.radius,
-            );
-            let vs = near(b, south).unwrap_or_else(|| b.add_vertex(south));
-            let vn = near(b, north).unwrap_or_else(|| b.add_vertex(north));
-            let seam = seam_edge(b, surface, frame, vs, vn, 0.0, true);
-            let lp = vec![
-                OrientedEdge {
-                    edge: seam,
-                    forward: true,
-                },
-                OrientedEdge {
-                    edge: seam,
-                    forward: false,
-                },
-            ];
-            replace_bounds(b, f, &[], lp);
-            Ok(())
-        }
+        FaceSurface::Sphere(_) => close_sphere(b, f, surface, frame, 0.0),
         FaceSurface::Torus(t) => {
             let p = frame.origin + frame.x * (t.major_radius + t.minor_radius);
             let v = b.add_vertex(p);
@@ -583,11 +678,8 @@ fn close_face(
             replace_bounds(b, f, &[], lp);
             Ok(())
         }
-        _ => {
-            let _ = PI;
-            Err(StepError::Unsupported(
-                "a face without edges on a surface that is not closed".into(),
-            ))
-        }
+        _ => Err(StepError::Unsupported(
+            "a face without edges on a surface that is not closed".into(),
+        )),
     }
 }

@@ -217,6 +217,10 @@ STEP AP214/AP242 import and export, 3MF and OBJ export in `io`.
 - [ ] Export a part to STEP AP214 and AP242; the file re-imports into this
       app, FreeCAD and Onshape with identical volume to 6 significant digits
       and no gaps.
+      Status: FreeCAD files import, and our AP214/AP242 files re-import into this
+      app and FreeCAD with identical volume and area (17 test files); Onshape and
+      Fusion 360 are not checked yet, and imported colours and assembly structure
+      are flattened in the design.
 - [ ] Export 3MF (with units and colors) and OBJ.
 - [ ] Physical materials (aluminum, steel, ABS and others) and appearances
       can be assigned per body and per face.

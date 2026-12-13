@@ -772,7 +772,7 @@ mod tests {
         let mut shell = Shell::new(box_document(), "Box");
         let bodies = shell.export_bodies();
         let original = shell.regen.bodies[0].solid.clone();
-        let kernel = c360_kernel::RustKernel::default();
+        let kernel = c360_kernel::RustKernel;
         let volume = |s: &c360_kernel::Solid| {
             c360_kernel::ModelingKernel::mass_properties(
                 &kernel,
