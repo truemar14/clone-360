@@ -19,19 +19,20 @@
 //! - Malformed input is an [`IoError`], never a panic.
 //! - Readers stream where the format allows (STL, OBJ, STEP read line by line or token by
 //!   token, not by loading the whole file and then copying it).
+//! - STEP's translator and the exact B-rep exchange model ([`brep`]) live in `c360-step`
+//!   so `model` can store imported bodies; [`step`] adapts them here.
 //!
 //! # Native files
 //!
 //! [`native`] reads and writes the application's own `.c360` design files, which store a
 //! `c360_model` document rather than an [`ExchangeDocument`].
 //!
-//! # Not here yet
+//! # Bodies
 //!
-//! Conversion between the neutral exchange types and the `topology`/`model` types arrives
-//! with those crates' first real bodies. Sketches already convert to and from
-//! [`Drawing2d`] (DXF insert and export) in [`sketch`].
+//! [`step::document_from_bodies`] and [`step::bodies_from_document`] convert between kernel
+//! bodies and exact-geometry documents. Sketches convert to and from [`Drawing2d`] (DXF
+//! insert and export) in [`sketch`].
 
-pub mod brep;
 pub mod drawing;
 pub mod dxf;
 pub mod mesh;
@@ -48,6 +49,7 @@ use std::io::{BufRead, BufReader, BufWriter, Read, Seek, Write};
 use std::path::Path;
 
 pub use brep::BrepExchange;
+pub use c360_step::brep;
 pub use drawing::Drawing2d;
 pub use mesh::Mesh;
 pub use units::LengthUnit;
