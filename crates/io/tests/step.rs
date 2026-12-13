@@ -42,7 +42,7 @@ fn volume(doc: &ExchangeDocument) -> f64 {
     let r = bodies_from_document(doc);
     assert!(r.warnings.is_empty(), "{:?}", r.warnings);
     assert!(!r.bodies.is_empty());
-    let k = RustKernel::default();
+    let k = RustKernel;
     r.bodies
         .iter()
         .map(|b| {
@@ -256,7 +256,7 @@ fn caps_bounded_by_one_circle_get_a_seam_to_the_pole() {
 
 #[test]
 fn kernel_primitives_round_trip_through_step() {
-    let k = RustKernel::default();
+    let k = RustKernel;
     let tol = Default::default();
     let shapes = [
         Primitive::Box {
@@ -292,7 +292,7 @@ fn kernel_primitives_round_trip_through_step() {
 #[test]
 fn units_and_assemblies() {
     // Two boxes, one placed by an assembly occurrence, written in inches.
-    let k = RustKernel::default();
+    let k = RustKernel;
     let solid = k
         .primitive(
             &Primitive::Box {
@@ -351,7 +351,7 @@ fn units_and_assemblies() {
 
 #[test]
 fn colors_survive() {
-    let k = RustKernel::default();
+    let k = RustKernel;
     let solid = k
         .primitive(
             &Primitive::Box {
@@ -385,5 +385,48 @@ fn malformed_and_unsupported_input_is_an_error_not_a_panic() {
             &ImportOptions::default(),
         );
         assert!(r.is_err(), "{text}");
+    }
+}
+
+/// Files written by FreeCAD (see `tests/data/step/README.md`) with FreeCAD's own volume
+/// for each (one exact value instead, see below): they import into valid kernel bodies of that volume, and our STEP of those
+/// bodies reads back to the same faces and volume.
+#[test]
+fn freecad_files_import_and_round_trip() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/step");
+    let cases = [
+        ("freecad_cyl_side_hole.step", 8865.65693),
+        // FreeCAD reports 753.972901 here, but Open CASCADE's integration over the
+        // planar caps bounded by one closed spline is off by about 3e-4: the exact
+        // volume (cap area by the shoelace formula over 400,000 points of the spline,
+        // times the height 8) is 754.183594.
+        ("freecad_extrude_spline.step", 754.183594),
+        ("freecad_fillet_box.step", 2856.20055),
+        ("freecad_loft.step", 715.217072),
+        ("freecad_revolve_270.step", 1984.61248),
+        ("freecad_sweep_bspline.step", 61.950635),
+    ];
+    for (file, freecad) in cases {
+        let doc = c360_io::import(dir.join(file)).unwrap_or_else(|e| panic!("{file}: {e}"));
+        let v = volume(&doc);
+        // The kernel's volume comes from a tessellation; on B-spline faces it is a little
+        // coarser than on analytic ones.
+        assert!(close(v, freecad, 3e-5), "{file}: {v} vs FreeCAD {freecad}");
+
+        let r = bodies_from_document(&doc);
+        let bodies: Vec<(&str, &c360_topology::Solid)> = r
+            .bodies
+            .iter()
+            .map(|b| (b.name.as_str(), &b.solid))
+            .collect();
+        let ours = document_from_bodies(&doc.name, &bodies).unwrap();
+        let back = through_step(&ours, StepSchema::Ap242);
+        let again = bodies_from_document(&back);
+        assert_eq!(again.bodies.len(), r.bodies.len(), "{file}");
+        for (a, b) in r.bodies.iter().zip(&again.bodies) {
+            assert_eq!(a.solid.face_count(), b.solid.face_count(), "{file}");
+        }
+        let v2 = volume(&back);
+        assert!(close(v2, v, 1e-9), "{file}: {v2} after a round trip vs {v}");
     }
 }

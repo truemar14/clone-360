@@ -16,7 +16,9 @@ use std::f64::consts::{PI, TAU};
 use std::sync::Arc;
 
 use c360_core_math::{Frame3, Interval, Point2, Point3, Rigid3, Similarity3, Vector2, Vector3};
-use c360_geometry::{Circle3, Curve3, Ellipse3, KnotVector, NurbsCurve2, NurbsCurve3};
+use c360_geometry::{
+    Circle3, Curve3, Ellipse3, KnotVector, NurbsCurve2, NurbsCurve3, NurbsSurface,
+};
 use c360_topology::geom::{
     Cone, Cylinder, EdgeCurve, FaceSurface, PCurve, Plane, SamplingTolerance, Sphere, Torus,
 };
@@ -231,6 +233,7 @@ impl<'a> Exporter<'a> {
                 major_radius: t.major_radius,
                 minor_radius: t.minor_radius,
             },
+            FaceSurface::Nurbs(n) => Surface::BSpline(bspline_surface_of(n)),
         };
         let surface = self.out.add_surface(surface);
         let mut bounds = Vec::new();
@@ -486,17 +489,42 @@ pub(crate) fn edge_geometry(
                 c = c.reversed();
             }
             let dom = c.param_range();
-            let (t0, t1) = if closed {
+            let tol = 1e-6 * (1.0 + p0.coords.norm());
+            let curve_closed =
+                (Point3::from(c.point(dom.min)) - Point3::from(c.point(dom.max))).norm() <= tol;
+            let mut t0 = c.closest_point(&p0, dom).t;
+            let at_end = |t: f64| {
+                (t - dom.min).abs() < 1e-9 * (1.0 + dom.length())
+                    || (t - dom.max).abs() < 1e-9 * (1.0 + dom.length())
+            };
+            let mut t1 = if closed {
+                t0
+            } else {
+                c.closest_point(&p1, dom).t
+            };
+            // On a closed curve an edge may start anywhere and run across the curve's
+            // own start: begin the curve at the edge's start instead.
+            if curve_closed && !at_end(t0) && (closed || t1 <= t0) {
+                c = rotate_closed(&c, t0)?;
+                let dom = c.param_range();
+                t0 = dom.min;
+                t1 = if closed {
+                    dom.max
+                } else {
+                    c.closest_point(&p1, dom).t
+                };
+            } else if closed {
                 let start = Point3::from(c.point(dom.min));
                 if (start - p0).norm() > 1e-4 * (1.0 + p0.coords.norm()) {
                     return Err(StepError::Unsupported(
                         "closed B-spline edges whose vertex is not at the curve's end".into(),
                     ));
                 }
-                (dom.min, dom.max)
-            } else {
-                (c.closest_point(&p0, dom).t, c.closest_point(&p1, dom).t)
-            };
+                (t0, t1) = (dom.min, dom.max);
+            } else if curve_closed && t1 <= t0 && at_end(t1) {
+                // The edge ends where the closed curve ends.
+                t1 = dom.max;
+            }
             if t1 <= t0 {
                 return Err(StepError::Invalid(
                     "B-spline edge vertices are out of order on their curve".into(),
@@ -510,61 +538,475 @@ pub(crate) fn edge_geometry(
     })
 }
 
-/// The kernel surface of an exchange surface.
-pub(crate) fn face_surface(b: &BrepExchange, s: SurfaceId) -> Result<FaceSurface, StepError> {
-    Ok(match &b.surfaces[s.index()] {
-        Surface::Plane { frame } => FaceSurface::Plane(Plane {
-            frame: frame3(frame)?,
-        }),
-        Surface::Cylinder { frame, radius } => FaceSurface::Cylinder(Cylinder {
-            frame: frame3(frame)?,
-            radius: *radius,
-        }),
+/// The kernel surface of a face, and whether its natural normal is opposite to the STEP
+/// surface's (so the face's sense must be flipped).
+pub(crate) fn face_surface(
+    b: &BrepExchange,
+    face: &Face,
+) -> Result<(FaceSurface, bool), StepError> {
+    Ok(match &b.surfaces[face.surface.index()] {
+        Surface::Plane { frame } => (
+            FaceSurface::Plane(Plane {
+                frame: frame3(frame)?,
+            }),
+            false,
+        ),
+        Surface::Cylinder { frame, radius } => (
+            FaceSurface::Cylinder(Cylinder {
+                frame: frame3(frame)?,
+                radius: *radius,
+            }),
+            false,
+        ),
         Surface::Cone {
             frame,
             radius,
             semi_angle,
-        } => FaceSurface::Cone(Cone {
-            frame: frame3(frame)?,
-            radius: *radius,
-            half_angle: *semi_angle,
-        }),
-        Surface::Sphere { frame, radius } => FaceSurface::Sphere(Sphere {
-            frame: frame3(frame)?,
-            radius: *radius,
-        }),
+        } => (
+            FaceSurface::Cone(Cone {
+                frame: frame3(frame)?,
+                radius: *radius,
+                half_angle: *semi_angle,
+            }),
+            false,
+        ),
+        Surface::Sphere { frame, radius } => (
+            FaceSurface::Sphere(Sphere {
+                frame: frame3(frame)?,
+                radius: *radius,
+            }),
+            false,
+        ),
         Surface::Torus {
             frame,
             major_radius,
             minor_radius,
-        } => FaceSurface::Torus(Torus {
-            frame: frame3(frame)?,
-            major_radius: *major_radius,
-            minor_radius: *minor_radius,
-        }),
-        Surface::BSpline(_) => {
-            return Err(StepError::Unsupported("B-spline surfaces".into()));
+        } => (
+            FaceSurface::Torus(Torus {
+                frame: frame3(frame)?,
+                major_radius: *major_radius,
+                minor_radius: *minor_radius,
+            }),
+            false,
+        ),
+        Surface::BSpline(bs) => {
+            let n = nurbs_surface(bs)?;
+            // Keep poles (collapsed boundaries) on the v sides, where `u` is the
+            // undefined parameter, as on spheres and cones.
+            if has_pole(&n, true) && !has_pole(&n, false) {
+                (FaceSurface::nurbs(n.transposed()), true)
+            } else {
+                (FaceSurface::nurbs(n), false)
+            }
         }
-        Surface::LinearExtrusion { .. } => {
-            return Err(StepError::Unsupported(
-                "surfaces of linear extrusion".into(),
-            ));
+        Surface::LinearExtrusion { curve, direction } => {
+            extrusion_surface(b, face, &b.curves[curve.index()], *direction)?
         }
-        Surface::Revolution { .. } => {
-            return Err(StepError::Unsupported("surfaces of revolution".into()));
-        }
+        Surface::Revolution {
+            curve,
+            axis_origin,
+            axis_direction,
+        } => revolution_surface(
+            b,
+            face,
+            &b.curves[curve.index()],
+            *axis_origin,
+            *axis_direction,
+        )?,
         Surface::Unsupported { type_name } => {
             return Err(StepError::Unsupported(type_name.clone()));
         }
     })
 }
 
-/// Whether `u` (and `v`) of a surface are angles.
-pub(crate) fn periodicity(surface: &FaceSurface) -> (bool, bool) {
+/// Points spread over a face's boundary: every edge sampled at 17 points.
+fn boundary_points(b: &BrepExchange, face: &Face) -> Vec<Point3> {
+    let mut out = Vec::new();
+    for bound in &face.bounds {
+        match &bound.r#loop {
+            Loop::Vertex(v) => out.push(b.vertices[v.index()]),
+            Loop::Edges(edges) => {
+                for oe in edges {
+                    let e = &b.edges[oe.edge.index()];
+                    out.push(b.vertices[e.start.index()]);
+                    out.push(b.vertices[e.end.index()]);
+                    if let Ok((c, t0, t1)) = edge_geometry(b, oe.edge) {
+                        out.extend((1..16).map(|i| c.point_at(t0 + (t1 - t0) * i as f64 / 16.0)));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// A finite NURBS curve for an extrusion or revolution profile. Lines have no ends of
+/// their own, so `range` gives the parameter range to cover.
+fn profile_nurbs(curve: &Curve, range: Option<(f64, f64)>) -> Result<NurbsCurve3, StepError> {
+    let err = |e: c360_geometry::GeometryError| StepError::Invalid(e.to_string());
+    match curve {
+        Curve::Line { origin, direction } => {
+            let (t0, t1) =
+                range.ok_or_else(|| StepError::Invalid("unbounded line profile".into()))?;
+            Ok(NurbsCurve3::line(
+                origin + direction * t0,
+                origin + direction * t1,
+            ))
+        }
+        Curve::Circle { frame, radius } => NurbsCurve3::circular_arc(
+            &Circle3 {
+                frame: frame3(frame)?,
+                radius: *radius,
+            },
+            Interval::new(0.0, TAU),
+        )
+        .map_err(err),
+        Curve::Ellipse {
+            frame,
+            semi_axis_1,
+            semi_axis_2,
+        } => {
+            let e = Ellipse3::new(frame3(frame)?, *semi_axis_1, *semi_axis_2).map_err(err)?;
+            NurbsCurve3::elliptical_arc(&e, Interval::new(0.0, TAU)).map_err(err)
+        }
+        Curve::BSpline(bs) => nurbs_curve(bs),
+        Curve::Unsupported { type_name } => Err(StepError::Unsupported(format!(
+            "surfaces swept from {type_name} curves"
+        ))),
+    }
+}
+
+/// `SURFACE_OF_LINEAR_EXTRUSION`: a plane or cylinder when the profile is a line or a
+/// circle swept along its axis, otherwise a NURBS extrusion long enough for the face.
+fn extrusion_surface(
+    b: &BrepExchange,
+    face: &Face,
+    curve: &Curve,
+    d: Vector3,
+) -> Result<(FaceSurface, bool), StepError> {
+    let d = d
+        .try_normalize(1e-300)
+        .ok_or_else(|| StepError::Invalid("zero extrusion direction".into()))?;
+    match curve {
+        Curve::Line { origin, direction } => {
+            // STEP's normal is C'(u) × V.
+            let n = direction.cross(&d);
+            let frame = Frame3::new(*origin, n, *direction)
+                .ok_or_else(|| StepError::Invalid("extrusion of a line along itself".into()))?;
+            return Ok((FaceSurface::Plane(Plane { frame }), false));
+        }
+        Curve::Circle { frame, radius } if frame.z.normalize().cross(&d).norm() < 1e-9 => {
+            // C'(u) × V points away from the axis when V is along the circle's normal.
+            let flip = frame.z.dot(&d) < 0.0;
+            return Ok((
+                FaceSurface::Cylinder(Cylinder {
+                    frame: frame3(frame)?,
+                    radius: *radius,
+                }),
+                flip,
+            ));
+        }
+        _ => {}
+    }
+    let profile = profile_nurbs(curve, None)?;
+    let heights: Vec<f64> = profile.control_points().iter().map(|p| p.dot(&d)).collect();
+    let (c0, c1) = min_max(heights.iter().copied());
+    let (p0, p1) = min_max(boundary_points(b, face).iter().map(|p| p.coords.dot(&d)));
+    // Exactly the heights the face spans when the profile lies across the direction
+    // (the usual case), so the surface ends where the face does.
+    let (v0, v1) = (p0 - c1, p1 - c0);
+    if v1 - v0 <= 1e-9 {
+        return Err(StepError::Invalid(
+            "a face of zero height on an extrusion".into(),
+        ));
+    }
+    let base = profile.map_points(|p| p + d * v0);
+    Ok((
+        FaceSurface::nurbs(NurbsSurface::extrusion(&base, d * (v1 - v0))),
+        false,
+    ))
+}
+
+/// `SURFACE_OF_REVOLUTION`: a cylinder, cone, plane, sphere or torus when the profile is
+/// a line or a circle in a plane through the axis, otherwise a NURBS surface of
+/// revolution with `u` the angle (as in STEP) and `v` along the profile.
+fn revolution_surface(
+    b: &BrepExchange,
+    face: &Face,
+    curve: &Curve,
+    axis_origin: Point3,
+    axis: Vector3,
+) -> Result<(FaceSurface, bool), StepError> {
+    let a = axis
+        .try_normalize(1e-300)
+        .ok_or_else(|| StepError::Invalid("zero revolution axis".into()))?;
+    let radial = |p: &Point3| -> Vector3 {
+        let r = p - axis_origin;
+        r - a * r.dot(&a)
+    };
+    let analytic = match curve {
+        Curve::Line { origin, direction } => {
+            let d = direction.normalize();
+            let r0 = radial(origin);
+            let coplanar = (origin - axis_origin).dot(&a.cross(&d)).abs()
+                <= 1e-9 * (1.0 + (origin - axis_origin).norm());
+            if d.cross(&a).norm() < 1e-9 {
+                let rho = r0.norm();
+                (rho > 1e-12)
+                    .then(|| Frame3::new(axis_origin, a, r0))
+                    .flatten()
+                    .map(|frame| FaceSurface::Cylinder(Cylinder { frame, radius: rho }))
+            } else if !coplanar {
+                None
+            } else if d.dot(&a).abs() < 1e-9 {
+                let centre = axis_origin + a * (origin - axis_origin).dot(&a);
+                Frame3::from_normal(centre, a).map(|frame| FaceSurface::Plane(Plane { frame }))
+            } else {
+                // A cone: its radius grows along +z by the half-angle.
+                let probe = if r0.norm() > 1e-9 {
+                    *origin
+                } else {
+                    origin + d
+                };
+                let rho_dir = radial(&probe).normalize();
+                let (dh, dr) = (d.dot(&a), d.dot(&rho_dir));
+                let z = if dr / dh >= 0.0 { a } else { -a };
+                let centre = axis_origin + a * (origin - axis_origin).dot(&a);
+                Frame3::new(centre, z, rho_dir).map(|frame| {
+                    FaceSurface::Cone(Cone {
+                        frame,
+                        radius: r0.norm(),
+                        half_angle: (dr / dh).abs().atan(),
+                    })
+                })
+            }
+        }
+        Curve::Circle { frame, radius } => {
+            let n = frame.z.normalize();
+            let in_plane = n.dot(&a).abs() < 1e-9
+                && (frame.origin - axis_origin).dot(&n).abs()
+                    <= 1e-9 * (1.0 + (frame.origin - axis_origin).norm());
+            let rc = radial(&frame.origin);
+            let centre = axis_origin + a * (frame.origin - axis_origin).dot(&a);
+            if !in_plane {
+                None
+            } else if rc.norm() <= 1e-9 * (1.0 + radius) {
+                Frame3::from_normal(frame.origin, a).map(|f| {
+                    FaceSurface::Sphere(Sphere {
+                        frame: f,
+                        radius: *radius,
+                    })
+                })
+            } else {
+                Frame3::new(centre, a, rc).map(|f| {
+                    FaceSurface::Torus(Torus {
+                        frame: f,
+                        major_radius: rc.norm(),
+                        minor_radius: *radius,
+                    })
+                })
+            }
+        }
+        _ => None,
+    };
+    // STEP's normal at angle 0 and profile parameter t is (a × (C − O)) × C'(t).
+    let step_normal = |p: Point3, tangent: Vector3| a.cross(&(p - axis_origin)).cross(&tangent);
+    if let Some(surface) = analytic {
+        let profile = profile_nurbs(curve, Some((0.0, 1.0)))?;
+        let dom = profile.param_range();
+        // A profile point off the axis, to compare normals at.
+        let (p, t) = (1..8)
+            .map(|i| {
+                let t = dom.min + (dom.max - dom.min) * i as f64 / 8.0;
+                (Point3::from(profile.point(t)), profile.derivatives(t, 1)[1])
+            })
+            .find(|(p, _)| radial(p).norm() > 1e-9)
+            .ok_or_else(|| StepError::Invalid("revolved profile lies on its axis".into()))?;
+        let ours = surface.normal_at(surface.param_of(&p));
+        return Ok((surface, ours.dot(&step_normal(p, t)) < 0.0));
+    }
+    let range = if let Curve::Line { origin, direction } = curve {
+        // A skew line sweeps a hyperboloid: cover the face's heights along the axis.
+        let dh = direction.dot(&a);
+        let (h0, h1) = min_max(
+            boundary_points(b, face)
+                .iter()
+                .map(|p| (p - origin).dot(&a) / dh),
+        );
+        let pad = 0.01 * (h1 - h0).abs().max(1e-3);
+        Some((h0.min(h1) - pad, h0.max(h1) + pad))
+    } else {
+        None
+    };
+    let profile = profile_nurbs(curve, range)?;
+    let n = NurbsSurface::revolution(&profile, axis_origin, a, TAU)
+        .map_err(|e| StepError::Invalid(e.to_string()))?;
+    // Ours has u along the profile and v the angle; STEP's the other way round.
+    Ok((FaceSurface::nurbs(n.transposed()), false))
+}
+
+fn min_max(values: impl Iterator<Item = f64>) -> (f64, f64) {
+    values.fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| {
+        (lo.min(v), hi.max(v))
+    })
+}
+
+/// A geometry NURBS surface from exchange data (clamping unclamped knot vectors).
+fn nurbs_surface(bs: &BSplineSurface) -> Result<NurbsSurface, StepError> {
+    let (pu, pv) = (bs.u_degree as usize, bs.v_degree as usize);
+    let nu = bs.control_points.len();
+    let nv = bs.control_points.first().map_or(0, Vec::len);
+    if bs.control_points.iter().any(|r| r.len() != nv) {
+        return Err(StepError::Invalid(
+            "a B-spline surface with ragged control rows".into(),
+        ));
+    }
+    let mut ku = full_knots(&bs.u_knots, &bs.u_multiplicities);
+    let mut kv = full_knots(&bs.v_knots, &bs.v_multiplicities);
+    check_counts(&ku, nu, pu)?;
+    check_counts(&kv, nv, pv)?;
+    let weight = |i: usize, j: usize| {
+        bs.weights
+            .get(i)
+            .and_then(|r| r.get(j))
+            .copied()
+            .unwrap_or(1.0)
+    };
+    // Rows along u, each the homogeneous points of one row of the net.
+    let mut rows: Vec<Vec<f64>> = (0..nu)
+        .map(|i| {
+            (0..nv)
+                .flat_map(|j| {
+                    let (p, w) = (bs.control_points[i][j], weight(i, j));
+                    [p.x * w, p.y * w, p.z * w, w]
+                })
+                .collect()
+        })
+        .collect();
+    crate::clamp::clamp(&mut ku, &mut rows, pu);
+    let nu = rows.len();
+    // Then along v: columns of the clamped net.
+    let mut cols: Vec<Vec<f64>> = (0..nv)
+        .map(|j| {
+            (0..nu)
+                .flat_map(|i| rows[i][4 * j..4 * j + 4].to_vec())
+                .collect()
+        })
+        .collect();
+    crate::clamp::clamp(&mut kv, &mut cols, pv);
+    let nv = cols.len();
+    let mut points = Vec::with_capacity(nu * nv);
+    let mut weights = Vec::with_capacity(nu * nv);
+    for i in 0..nu {
+        for col in &cols {
+            let h = &col[4 * i..4 * i + 4];
+            points.push(Point3::new(h[0] / h[3], h[1] / h[3], h[2] / h[3]));
+            weights.push(h[3]);
+        }
+    }
+    let ku = KnotVector::new(pu, ku).map_err(|e| StepError::Invalid(e.to_string()))?;
+    let kv = KnotVector::new(pv, kv).map_err(|e| StepError::Invalid(e.to_string()))?;
+    NurbsSurface::new(ku, kv, points, weights).map_err(|e| StepError::Invalid(e.to_string()))
+}
+
+/// Exchange data for a NURBS surface.
+fn bspline_surface_of(n: &NurbsSurface) -> BSplineSurface {
+    let (nu, nv) = n.counts();
+    let pts = n.control_points();
+    let w = n.weights();
+    let rational = w.iter().any(|&x| (x - 1.0).abs() > 1e-15);
+    let split = |k: &KnotVector| -> (Vec<f64>, Vec<u32>) {
+        k.distinct().into_iter().map(|(v, m)| (v, m as u32)).unzip()
+    };
+    let (u_knots, u_multiplicities) = split(n.knots_u());
+    let (v_knots, v_multiplicities) = split(n.knots_v());
+    BSplineSurface {
+        u_degree: n.knots_u().degree() as u32,
+        v_degree: n.knots_v().degree() as u32,
+        control_points: (0..nu)
+            .map(|i| pts[i * nv..(i + 1) * nv].to_vec())
+            .collect(),
+        weights: if rational {
+            (0..nu).map(|i| w[i * nv..(i + 1) * nv].to_vec()).collect()
+        } else {
+            Vec::new()
+        },
+        u_knots,
+        u_multiplicities,
+        v_knots,
+        v_multiplicities,
+        u_closed: nurbs_closed(n, true),
+        v_closed: nurbs_closed(n, false),
+    }
+}
+
+/// The size of a NURBS surface's control net (for tolerances).
+fn net_size(n: &NurbsSurface) -> f64 {
+    let (lo, hi) = n.control_points().iter().fold(
+        (
+            Vector3::repeat(f64::INFINITY),
+            Vector3::repeat(f64::NEG_INFINITY),
+        ),
+        |(lo, hi), p| (lo.inf(&p.coords), hi.sup(&p.coords)),
+    );
+    (hi - lo).norm().max(1e-9)
+}
+
+/// Control points of one boundary of the net: a `u` side (`i = 0` or last, all `j`)
+/// when `u_side`, else a `v` side.
+fn boundary_rows(n: &NurbsSurface, u_side: bool) -> [Vec<Point3>; 2] {
+    let (nu, nv) = n.counts();
+    let p = n.control_points();
+    if u_side {
+        [p[..nv].to_vec(), p[(nu - 1) * nv..].to_vec()]
+    } else {
+        [
+            (0..nu).map(|i| p[i * nv]).collect(),
+            (0..nu).map(|i| p[i * nv + nv - 1]).collect(),
+        ]
+    }
+}
+
+/// Whether a `u` side (or a `v` side) of the surface collapses to a point.
+fn has_pole(n: &NurbsSurface, u_side: bool) -> bool {
+    let tol = 1e-9 * net_size(n);
+    boundary_rows(n, u_side)
+        .iter()
+        .any(|row| row.iter().all(|q| (q - row[0]).norm() <= tol))
+}
+
+/// The points where a `v` side of the surface collapses (where `u` is undefined).
+fn nurbs_poles(n: &NurbsSurface) -> Vec<Point3> {
+    let tol = 1e-9 * net_size(n);
+    boundary_rows(n, false)
+        .into_iter()
+        .filter(|row| row.iter().all(|q| (q - row[0]).norm() <= tol))
+        .map(|row| row[0])
+        .collect()
+}
+
+/// Whether the surface closes on itself in `u` (or `v`): its two opposite boundaries
+/// coincide.
+fn nurbs_closed(n: &NurbsSurface, u_side: bool) -> bool {
+    let tol = 1e-7 * net_size(n);
+    let [a, b] = boundary_rows(n, u_side);
+    a.iter().zip(&b).all(|(p, q)| (p - q).norm() <= tol)
+}
+
+/// The period of `u` (and `v`) of a surface, for parameters that wrap around: angles on
+/// analytic surfaces, the whole domain of a NURBS surface that closes on itself.
+pub(crate) fn periodicity(surface: &FaceSurface) -> (Option<f64>, Option<f64>) {
     match surface {
-        FaceSurface::Plane(_) => (false, false),
-        FaceSurface::Cylinder(_) | FaceSurface::Cone(_) | FaceSurface::Sphere(_) => (true, false),
-        FaceSurface::Torus(_) => (true, true),
+        FaceSurface::Plane(_) => (None, None),
+        FaceSurface::Cylinder(_) | FaceSurface::Cone(_) | FaceSurface::Sphere(_) => {
+            (Some(TAU), None)
+        }
+        FaceSurface::Torus(_) => (Some(TAU), Some(TAU)),
+        FaceSurface::Nurbs(n) => {
+            let period =
+                |u_side: bool, k: &KnotVector| nurbs_closed(n, u_side).then(|| k.domain().length());
+            (period(true, n.knots_u()), period(false, n.knots_v()))
+        }
     }
 }
 
@@ -574,11 +1016,12 @@ type Samples = Vec<(f64, Point2, bool)>;
 /// Sample the coedges of a loop on `surface` in loop order, each unwrapped continuously
 /// along itself, with poles and apexes given the angle of their nearest regular sample.
 pub(crate) fn sample_loop(
-    surface: &FaceSurface,
+    surf: &Surf,
     curves: &[(EdgeCurve, f64, f64, Point3, Point3)],
     forward: &[bool],
 ) -> Vec<Samples> {
-    let (up, vp) = periodicity(surface);
+    let surface = &surf.surface;
+    let (up, vp) = surf.periods;
     let mut out = Vec::with_capacity(curves.len());
     for ((curve, t0, t1, p0, p1), &fw) in curves.iter().zip(forward) {
         let n = pcurve_samples(curve, *t0, *t1);
@@ -590,17 +1033,17 @@ pub(crate) fn sample_loop(
                     i if i == n => *p1,
                     _ => curve.point_at(t),
                 };
-                (t, surface.param_of(&p), is_singular(surface, &p))
+                (t, surface.param_of(&p), surf.is_singular(&p))
             })
             .collect();
         // Continuity along the edge.
         for i in 1..pts.len() {
             let prev = pts[i - 1].1;
-            if up {
-                pts[i].1.x = unwrap(pts[i].1.x, prev.x, TAU);
+            if let Some(p) = up {
+                pts[i].1.x = unwrap(pts[i].1.x, prev.x, p);
             }
-            if vp {
-                pts[i].1.y = unwrap(pts[i].1.y, prev.y, TAU);
+            if let Some(p) = vp {
+                pts[i].1.y = unwrap(pts[i].1.y, prev.y, p);
             }
         }
         // At a pole or apex the angle is undefined: take it from the nearest regular
@@ -621,8 +1064,8 @@ pub(crate) fn sample_loop(
             // Re-unwrap the regular samples after a pole so the edge stays continuous.
             for i in 1..pts.len() {
                 let prev = pts[i - 1].1;
-                if up {
-                    pts[i].1.x = unwrap(pts[i].1.x, prev.x, TAU);
+                if let Some(p) = up {
+                    pts[i].1.x = unwrap(pts[i].1.x, prev.x, p);
                 }
             }
         }
@@ -640,35 +1083,18 @@ pub(crate) fn sample_loop(
 /// `want_positive` says (`None`: either way). Returns the per-coedge shifts applied, or
 /// `None` if no choice closes the loop (it winds around the surface).
 pub(crate) fn join_loop(
-    surface: &FaceSurface,
+    surf: &Surf,
     segs: &mut [Samples],
     want_positive: Option<bool>,
 ) -> Option<()> {
-    let (up, vp) = periodicity(surface);
+    let (up, vp) = surf.periods;
     let n = segs.len();
-    // Continuity shift of each coedge relative to its predecessor, and which joints are
-    // free (singular).
-    let mut base = vec![(0.0, 0.0); n];
+    // Joints at a pole or apex, where the jump in u is free.
     let mut free = vec![false; n];
     for i in 1..n {
-        let prev = segs[i - 1].last().map(|s| (s.1, s.2));
-        let first = segs[i].first().map(|s| (s.1, s.2));
-        let (Some((pu, ps)), Some((fu, fs))) = (prev, first) else {
-            continue;
-        };
-        free[i] = up && (ps || fs);
-        base[i] = (
-            if up {
-                unwrap(fu.x, pu.x, TAU) - fu.x
-            } else {
-                0.0
-            },
-            if vp {
-                unwrap(fu.y, pu.y, TAU) - fu.y
-            } else {
-                0.0
-            },
-        );
+        let ps = segs[i - 1].last().is_some_and(|s| s.2);
+        let fs = segs[i].first().is_some_and(|s| s.2);
+        free[i] = up.is_some() && (ps || fs);
     }
     let free_idx: Vec<usize> = (1..n).filter(|&i| free[i]).collect();
     let choices: Vec<i32> = if free_idx.len() <= 4 {
@@ -677,13 +1103,13 @@ pub(crate) fn join_loop(
         vec![0]
     };
     let combos = choices.len().pow(free_idx.len() as u32);
-    let closing_free = up && segs[0].first().is_some_and(|s| s.2);
+    let closing_free = up.is_some() && segs[0].first().is_some_and(|s| s.2);
     let mut best: Option<Vec<(f64, f64)>> = None;
     for c in 0..combos {
         let mut k = c;
         let mut extra = vec![0.0; n];
         for &i in &free_idx {
-            extra[i] = f64::from(choices[k % choices.len()]) * TAU;
+            extra[i] = f64::from(choices[k % choices.len()]) * up.unwrap_or(0.0);
             k /= choices.len();
         }
         // Cumulative shifts.
@@ -696,18 +1122,9 @@ pub(crate) fn join_loop(
                 let first = segs[i].first().map(|s| s.1).unwrap_or(Point2::origin());
                 let pu = prev_end.x + acc.0;
                 let pv = prev_end.y + acc.1;
-                let su = if up {
-                    unwrap(first.x, pu, TAU) - first.x
-                } else {
-                    0.0
-                };
-                let sv = if vp {
-                    unwrap(first.y, pv, TAU) - first.y
-                } else {
-                    0.0
-                };
+                let su = up.map_or(0.0, |p| unwrap(first.x, pu, p) - first.x);
+                let sv = vp.map_or(0.0, |p| unwrap(first.y, pv, p) - first.y);
                 acc = (su + extra[i], sv);
-                let _ = base[i];
             }
             shift[i] = acc;
         }
@@ -716,8 +1133,8 @@ pub(crate) fn join_loop(
         let start = segs[0].first().map(|s| s.1).unwrap_or(Point2::origin());
         let du = end.x + shift[n - 1].0 - start.x;
         let dv = end.y + shift[n - 1].1 - start.y;
-        let closes_u = !up || closing_free || du.abs() < 1e-6;
-        let closes_v = !vp || dv.abs() < 1e-6;
+        let closes_u = up.is_none() || closing_free || du.abs() < 1e-6;
+        let closes_v = vp.is_none() || dv.abs() < 1e-6;
         if !(closes_u && closes_v) {
             continue;
         }
@@ -770,6 +1187,16 @@ impl Importer<'_> {
             .s
             .add_edge(curve, t0, t1, v0, v1)
             .map_err(|e| StepError::Invalid(e.to_string()))?;
+        // Files from other systems place vertices within their own tolerance of the
+        // curve's ends; record that gap as the edge's tolerance.
+        let gap = [(v0, t0), (v1, t1)]
+            .iter()
+            .map(|&(v, t)| (self.s.edge(x).curve.point_at(t) - self.s.vertex(v).point).norm())
+            .fold(0.0, f64::max);
+        if gap > 1e-9 {
+            let edge = self.s.edge_mut(x);
+            edge.tolerance = edge.tolerance.max(gap * 1.5);
+        }
         self.edges.insert(e, x);
         Ok(x)
     }
@@ -781,8 +1208,9 @@ impl Importer<'_> {
         orient: bool,
     ) -> Result<(), StepError> {
         let face = &self.b.faces[f.index()];
-        let surface = face_surface(self.b, face.surface)?;
-        let same_sense = face.same_sense == orient;
+        let (surface, flip) = face_surface(self.b, face)?;
+        let surf = Surf::new(surface.clone());
+        let same_sense = (face.same_sense == orient) != flip;
         let mut loops: Vec<(Vec<(c360_topology::EdgeId, bool)>, bool)> = Vec::new();
         for bound in &face.bounds {
             let Loop::Edges(edges) = &bound.r#loop else {
@@ -823,12 +1251,12 @@ impl Importer<'_> {
                 })
                 .collect();
             let fw: Vec<bool> = lp.iter().map(|l| l.1).collect();
-            let mut segs = sample_loop(&surface, &curves, &fw);
+            let mut segs = sample_loop(&surf, &curves, &fw);
             // Loops through a pole or apex are outer loops in practice.
             let is_outer = known_outer.map_or(loops.len() == 1, |o| o == li);
             let want = (is_outer || loops.len() == 1).then_some(same_sense);
-            if join_loop(&surface, &mut segs, want).is_none()
-                && join_loop(&surface, &mut segs, None).is_none()
+            if join_loop(&surf, &mut segs, want).is_none()
+                && join_loop(&surf, &mut segs, None).is_none()
             {
                 return Err(StepError::Unsupported(
                     "a face boundary that winds around its surface without a seam".into(),
@@ -857,24 +1285,28 @@ impl Importer<'_> {
         let mut order: Vec<usize> = (0..loops.len()).collect();
         order.retain(|&k| k != outer);
         order.insert(0, outer);
-        let (up, vp) = periodicity(&surface);
-        // Inner loops are shifted by whole periods to sit inside the outer loop.
+        let (up, vp) = surf.periods;
+        // A NURBS surface is only defined over its domain: move the outer loop there by
+        // whole periods. Inner loops are then shifted to sit inside the outer loop.
+        if let Some(n) = surface.as_nurbs() {
+            let (u0, u1, v0, v1) = bounds_of(&sampled[outer]);
+            let du = n.knots_u().domain();
+            let dv = n.knots_v().domain();
+            let su = up.map_or(0.0, |p| period_shift((u0 + u1) / 2.0, du.mid(), p));
+            let sv = vp.map_or(0.0, |p| period_shift((v0 + v1) / 2.0, dv.mid(), p));
+            for s in sampled[outer].iter_mut().flatten() {
+                s.1.x += su;
+                s.1.y += sv;
+            }
+        }
         let (ou0, ou1, ov0, ov1) = bounds_of(&sampled[outer]);
         let mut specs: Vec<Vec<CoedgeSpec>> = Vec::with_capacity(loops.len());
         for &li in &order {
             let segs = &mut sampled[li];
             if li != outer {
                 let (u0, u1, v0, v1) = bounds_of(segs);
-                let su = if up {
-                    period_shift((u0 + u1) / 2.0, (ou0 + ou1) / 2.0)
-                } else {
-                    0.0
-                };
-                let sv = if vp {
-                    period_shift((v0 + v1) / 2.0, (ov0 + ov1) / 2.0)
-                } else {
-                    0.0
-                };
+                let su = up.map_or(0.0, |p| period_shift((u0 + u1) / 2.0, (ou0 + ou1) / 2.0, p));
+                let sv = vp.map_or(0.0, |p| period_shift((v0 + v1) / 2.0, (ov0 + ov1) / 2.0, p));
                 for s in segs.iter_mut().flatten() {
                     s.1.x += su;
                     s.1.y += sv;
@@ -890,7 +1322,7 @@ impl Importer<'_> {
                 if !forward {
                     by_t.reverse();
                 }
-                let (pc, err) = fit_pcurve(&surface, &self.s.edge(e).curve, &by_t)?;
+                let (pc, err) = fit_pcurve(&surf, &self.s.edge(e).curve, &by_t)?;
                 let edge = self.s.edge_mut(e);
                 edge.tolerance = edge.tolerance.max(err * 1.5);
                 lp_specs.push(CoedgeSpec::with_pcurve(e, forward, pc));
@@ -904,9 +1336,9 @@ impl Importer<'_> {
     }
 }
 
-/// The multiple of `2π` that moves `center` nearest to `target`.
-fn period_shift(center: f64, target: f64) -> f64 {
-    ((target - center) / TAU).round() * TAU
+/// The multiple of `period` that moves `center` nearest to `target`.
+fn period_shift(center: f64, target: f64, period: f64) -> f64 {
+    ((target - center) / period).round() * period
 }
 
 fn bounds_of(samples: &[Samples]) -> (f64, f64, f64, f64) {
@@ -925,14 +1357,43 @@ fn bounds_of(samples: &[Samples]) -> (f64, f64, f64, f64) {
     b
 }
 
-/// Whether `p` is where the surface's angular parameter is undefined (a pole or apex).
-pub(crate) fn is_singular(surface: &FaceSurface, p: &Point3) -> bool {
-    let l = surface.frame().to_local(p);
-    let rho = l.x.hypot(l.y);
-    match surface {
-        FaceSurface::Sphere(s) => rho <= 1e-9 * s.radius.max(1.0),
-        FaceSurface::Cone(_) => rho <= 1e-9 * (1.0 + l.z.abs()),
-        _ => false,
+/// A face surface with what p-curve computation asks about it again and again: its
+/// periods and its poles.
+pub(crate) struct Surf {
+    pub(crate) surface: FaceSurface,
+    pub(crate) periods: (Option<f64>, Option<f64>),
+    poles: Vec<Point3>,
+    pole_tol: f64,
+}
+
+impl Surf {
+    pub(crate) fn new(surface: FaceSurface) -> Self {
+        let periods = periodicity(&surface);
+        let (poles, pole_tol) = match &surface {
+            FaceSurface::Nurbs(n) => (nurbs_poles(n), 1e-7 * net_size(n)),
+            _ => (Vec::new(), 0.0),
+        };
+        Self {
+            surface,
+            periods,
+            poles,
+            pole_tol,
+        }
+    }
+
+    /// Whether `p` is where the surface's `u` is undefined (a pole or apex).
+    pub(crate) fn is_singular(&self, p: &Point3) -> bool {
+        let surface = &self.surface;
+        if surface.as_nurbs().is_some() {
+            return self.poles.iter().any(|q| (p - q).norm() <= self.pole_tol);
+        }
+        let l = surface.frame().to_local(p);
+        let rho = l.x.hypot(l.y);
+        match surface {
+            FaceSurface::Sphere(s) => rho <= 1e-9 * s.radius.max(1.0),
+            FaceSurface::Cone(_) => rho <= 1e-9 * (1.0 + l.z.abs()),
+            _ => false,
+        }
     }
 }
 
@@ -953,10 +1414,11 @@ fn pcurve_samples(curve: &EdgeCurve, t0: f64, t1: f64) -> usize {
 /// `(edge parameter, uv)` with increasing parameters. Also returns the largest distance
 /// between the edge and the surface image of its p-curve.
 fn fit_pcurve(
-    surface: &FaceSurface,
+    surf: &Surf,
     curve: &EdgeCurve,
     samples: &[(f64, Point2)],
 ) -> Result<(PCurve, f64), StepError> {
+    let surface = &surf.surface;
     let (ta, a) = samples[0];
     let (tb, b) = samples[samples.len() - 1];
     let dir: Vector2 = (b - a) / (tb - ta);
@@ -981,7 +1443,16 @@ fn fit_pcurve(
     }
     let size = curve.bounding_box(ta, tb).diagonal().max(1e-3);
     let tol = 1e-7 * size;
+    // Edges from other systems often sit a little off their faces (within the sender's
+    // tolerance): no p-curve gets closer than that gap, so it is part of the target.
+    let gap = |s: &[(f64, Point2)]| {
+        s.iter()
+            .map(|(t, uv)| (surface.point_at(*uv) - curve.point_at(*t)).norm())
+            .fold(0.0, f64::max)
+    };
     let mut samples = samples.to_vec();
+    let mut floor = gap(&samples);
+    let mut previous = f64::INFINITY;
     loop {
         let pts: Vec<_> = samples.iter().map(|s| s.1.coords).collect();
         let ts: Vec<f64> = samples.iter().map(|s| s.0).collect();
@@ -989,9 +1460,11 @@ fn fit_pcurve(
             .map_err(|e| StepError::Invalid(format!("p-curve: {e}")))?;
         let pc = PCurve::Spline(Arc::new(c));
         let err = mismatch(&pc, &mut mids(&samples).into_iter());
-        if err <= tol || samples.len() > 4096 {
+        // Done when within tolerance of the gap, or when halving no longer helps much.
+        if err <= tol + floor * 1.05 || err > 0.6 * previous || samples.len() > 4096 {
             return Ok((pc, err));
         }
+        previous = err;
         // Halve every interval: the new samples are projections of the edge's midpoints,
         // unwrapped next to their neighbours.
         let mut finer = Vec::with_capacity(samples.len() * 2);
@@ -1000,20 +1473,21 @@ fn fit_pcurve(
             let t = (w[0].0 + w[1].0) / 2.0;
             let p = curve.point_at(t);
             let mut uv = surface.param_of(&p);
-            let (up, vp) = periodicity(surface);
-            if is_singular(surface, &p) {
+            let (up, vp) = surf.periods;
+            if surf.is_singular(&p) {
                 uv.x = w[0].1.x;
             }
-            if up {
-                uv.x = unwrap(uv.x, w[0].1.x, TAU);
+            if let Some(p) = up {
+                uv.x = unwrap(uv.x, w[0].1.x, p);
             }
-            if vp {
-                uv.y = unwrap(uv.y, w[0].1.y, TAU);
+            if let Some(p) = vp {
+                uv.y = unwrap(uv.y, w[0].1.y, p);
             }
             finer.push((t, uv));
         }
         finer.push(*samples.last().unwrap_or(&samples[0]));
         samples = finer;
+        floor = floor.max(gap(&samples));
     }
 }
 
@@ -1032,25 +1506,80 @@ fn periodic_range(a0: f64, a1: f64, closed: bool) -> (f64, f64) {
 
 /// A geometry NURBS curve from exchange data.
 fn nurbs_curve(bs: &BSplineCurve) -> Result<NurbsCurve3, StepError> {
-    let knots: Vec<f64> = bs
-        .knots
+    let degree = bs.degree as usize;
+    let mut knots = full_knots(&bs.knots, &bs.multiplicities);
+    let weight = |i: usize| bs.weights.get(i).copied().unwrap_or(1.0);
+    let mut rows: Vec<Vec<f64>> = bs
+        .control_points
         .iter()
-        .zip(&bs.multiplicities)
-        .flat_map(|(k, m)| std::iter::repeat_n(*k, *m as usize))
+        .enumerate()
+        .map(|(i, p)| {
+            let w = weight(i);
+            vec![p.x * w, p.y * w, p.z * w, w]
+        })
         .collect();
-    let kv = KnotVector::new(bs.degree as usize, knots).map_err(|e| match e {
-        c360_geometry::GeometryError::InvalidInput(m) if m.contains("clamped") => {
-            StepError::Unsupported("unclamped (periodic) B-spline curves".into())
-        }
-        e => StepError::Invalid(e.to_string()),
-    })?;
-    let pts: Vec<Vector3> = bs.control_points.iter().map(|p| p.coords).collect();
-    let weights = if bs.weights.is_empty() {
-        vec![1.0; pts.len()]
-    } else {
-        bs.weights.clone()
-    };
+    check_counts(&knots, rows.len(), degree)?;
+    crate::clamp::clamp(&mut knots, &mut rows, degree);
+    let kv = KnotVector::new(degree, knots).map_err(|e| StepError::Invalid(e.to_string()))?;
+    let pts: Vec<Vector3> = rows
+        .iter()
+        .map(|r| Vector3::new(r[0] / r[3], r[1] / r[3], r[2] / r[3]))
+        .collect();
+    let weights: Vec<f64> = rows.iter().map(|r| r[3]).collect();
     NurbsCurve3::new(kv, pts, weights).map_err(|e| StepError::Invalid(e.to_string()))
+}
+
+/// A closed curve started at `t` instead of at its own start: the piece after `t` then
+/// the piece before it, joined where the curve closes. The parameter runs from `t` over
+/// the same length as before.
+fn rotate_closed(c: &NurbsCurve3, t: f64) -> Result<NurbsCurve3, StepError> {
+    let err = |e: c360_geometry::GeometryError| StepError::Invalid(e.to_string());
+    let (before, after) = c.split(t).map_err(err)?;
+    let p = c.knots().degree();
+    let dom = c.param_range();
+    let shift = dom.max - dom.min;
+    // Knots: the piece after t, with its end knot once less (multiplicity p at the
+    // joint), then the piece before t moved past it, without its p + 1 start knots.
+    let ka = after.knots().knots();
+    let kb = before.knots().knots();
+    let mut knots: Vec<f64> = ka[..ka.len() - 1].to_vec();
+    knots.extend(kb[p + 1..].iter().map(|k| k + shift));
+    // The joint's control point is shared; scale the second piece's weights so its
+    // first weight matches (a constant factor does not change a rational curve).
+    let wa = after.weights();
+    let wb = before.weights();
+    let scale = wa[wa.len() - 1] / wb[0];
+    let mut points = after.control_points().to_vec();
+    points.extend_from_slice(&before.control_points()[1..]);
+    let mut weights = wa.to_vec();
+    weights.extend(wb[1..].iter().map(|w| w * scale));
+    NurbsCurve3::new(KnotVector::new(p, knots).map_err(err)?, points, weights).map_err(err)
+}
+
+fn full_knots(knots: &[f64], mults: &[u32]) -> Vec<f64> {
+    knots
+        .iter()
+        .zip(mults)
+        .flat_map(|(k, m)| std::iter::repeat_n(*k, *m as usize))
+        .collect()
+}
+
+fn check_counts(knots: &[f64], points: usize, degree: usize) -> Result<(), StepError> {
+    if points <= degree || knots.len() != points + degree + 1 {
+        return Err(StepError::Invalid(format!(
+            "a B-spline of degree {degree} with {points} control points and {} knots",
+            knots.len()
+        )));
+    }
+    if knots.windows(2).any(|w| {
+        w[1].partial_cmp(&w[0])
+            .is_none_or(std::cmp::Ordering::is_lt)
+    }) {
+        return Err(StepError::Invalid(
+            "B-spline knots are not increasing".into(),
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) trait FlipKeepX {
@@ -1066,6 +1595,37 @@ impl FlipKeepX for Frame3 {
             x: self.x,
             y: -self.y,
             z: -self.z,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_closed_curve_can_start_anywhere() {
+        let circle = Circle3 {
+            frame: Frame3::from_normal(Point3::new(1.0, 2.0, 3.0), Vector3::z()).unwrap(),
+            radius: 4.0,
+        };
+        let c = NurbsCurve3::circular_arc(&circle, Interval::new(0.0, TAU)).unwrap();
+        let d = c.param_range();
+        let t = d.min + 0.37 * d.length();
+        let r = rotate_closed(&c, t).unwrap();
+        let rd = r.param_range();
+        assert!((rd.length() - d.length()).abs() < 1e-12);
+        let p = |c: &NurbsCurve3, t: f64| Point3::from(c.point(t));
+        assert!((p(&r, rd.min) - p(&c, t)).norm() < 1e-12);
+        assert!((p(&r, rd.max) - p(&c, t)).norm() < 1e-12);
+        // Every point of the rotated curve is on the circle, and it is the same curve
+        // shifted along its parameter.
+        for i in 0..=50 {
+            let s = rd.min + rd.length() * f64::from(i) / 50.0;
+            let q = p(&r, s);
+            assert!(((q - circle.frame.origin).norm() - 4.0).abs() < 1e-12);
+            let orig = if s <= d.max { s } else { s - d.length() };
+            assert!((q - p(&c, orig)).norm() < 1e-9, "s={s}");
         }
     }
 }

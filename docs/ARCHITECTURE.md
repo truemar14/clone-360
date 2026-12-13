@@ -8,8 +8,9 @@ public API that the layers above it build on.
 ```
 core-math
   └─► geometry
-        ├─► topology ─► kernel ─┐
-        └─► sketch ─────────────┴─► model
+        ├─► topology ─┬─► kernel ─┐
+        │             └─► step ───┤
+        └─► sketch ───────────────┴─► model
                                      ├─► io ─────────────┐
                                      ├─► render ─► ui ───┼─► app
                                      └─► cam (stub) ─────┘
@@ -24,6 +25,7 @@ Read `A ─► B` as "B depends on A". Every crate may also use anything further
 | 2 | `topology` | `core-math`, `geometry` |
 | 2 | `sketch` | `core-math`, `geometry` |
 | 3 | `kernel` | layers 0–2 except `sketch` |
+| 3 | `step` | `core-math`, `geometry`, `topology` |
 | 4 | `model` | layers 0–3 |
 | 5 | `io`, `render`, `cam` | layers 0–4 |
 | 6 | `ui` | layers 0–5 except `io`/`cam` until needed |
@@ -60,10 +62,15 @@ that add an upward edge to the dependency graph.
   Also owns **tessellation** (B-rep → `f64` triangle mesh with chordal/angular tolerance),
   because both `io` (STL/3MF export) and `render` consume meshes and neither may depend on
   the other.
+- **step**: STEP (ISO 10303-21; AP203, AP214, AP242) reading and writing of exact
+  geometry: the Part 21 syntax, the entity mapping to a neutral B-rep exchange model, and
+  conversion between that model and `topology` solids. It sits below `model` because an
+  imported STEP body is kept inside the design as STEP text (`ImportPayload::Step`) and
+  regenerated from it; `io` wraps it as its STEP importer/exporter.
 - **model**: the parametric document: feature timeline, parameters/expressions, persistent
   naming, components/assemblies, command-based undo/redo.
-- **io**: STEP, STL, OBJ, 3MF and DXF behind `Importer`/`Exporter`, and the native `.c360`
-  design format (`c360_io::native`), which stores a `model` document.
+- **io**: STEP (through `step`), STL, OBJ, 3MF and DXF behind `Importer`/`Exporter`, and the
+  native `.c360` design format (`c360_io::native`), which stores a `model` document.
 - **render**: wgpu pipelines for the viewport, upload of kernel-tessellated meshes as `f32`
   GPU buffers, GPU picking. Render does not tessellate.
 - **ui**: the egui shell (menus, browser tree, timeline, property panels, viewport widget).

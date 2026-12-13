@@ -312,6 +312,83 @@ mod tests {
     }
 
     #[test]
+    fn step_payload_regenerates_named_bodies_and_survives_json() {
+        use c360_core_math::{Frame3, Tolerance, Vector3};
+        use c360_kernel::{ModelingKernel, Primitive, RustKernel};
+
+        let kernel = RustKernel;
+        let cube = kernel
+            .primitive(
+                &Primitive::Box {
+                    frame: Frame3::world(),
+                    size: Vector3::new(10.0, 20.0, 30.0),
+                },
+                Tolerance::DEFAULT,
+            )
+            .unwrap()
+            .solid;
+        let pin = kernel
+            .primitive(
+                &Primitive::Cylinder {
+                    frame: Frame3::world(),
+                    radius: 2.0,
+                    height: 50.0,
+                },
+                Tolerance::DEFAULT,
+            )
+            .unwrap()
+            .solid;
+        let data = StepData::from_bodies("Bracket", &[("Plate", &cube), ("Pin", &pin)]).unwrap();
+        // Deterministic: the same bodies give the same text.
+        let again = StepData::from_bodies("Bracket", &[("Plate", &cube), ("Pin", &pin)]).unwrap();
+        assert_eq!(data.text, again.text);
+
+        let mut doc = crate::Document::new();
+        let component = doc.root_component();
+        let id = doc
+            .add_feature(crate::Feature {
+                name: String::new(),
+                component,
+                kind: crate::FeatureKind::Import(ImportFeature {
+                    source: "bracket.step".into(),
+                    payload: ImportPayload::Step(data.clone()),
+                }),
+            })
+            .unwrap();
+        let regen = crate::regenerate(&doc, &kernel);
+        assert_eq!(regen.bodies.len(), 2);
+        assert_eq!(regen.status(id), &crate::FeatureStatus::Ok);
+        let names: Vec<String> = regen.bodies.iter().map(|b| doc.body_name(b.id)).collect();
+        assert_eq!(names, ["Plate", "Pin"]);
+        let volume: f64 = regen
+            .bodies
+            .iter()
+            .map(|b| {
+                kernel
+                    .mass_properties(&b.solid, Tolerance::DEFAULT)
+                    .unwrap()
+                    .volume
+            })
+            .sum();
+        let expected = 6000.0 + std::f64::consts::PI * 4.0 * 50.0;
+        assert!((volume - expected).abs() < 1e-5 * expected, "{volume}");
+        assert_eq!(doc.feature(id).unwrap().feature.kind.type_name(), "STEP");
+
+        let feature = ImportFeature {
+            source: "bracket.step".into(),
+            payload: ImportPayload::Step(data),
+        };
+        let json = serde_json::to_string(&feature).unwrap();
+        assert!(json.contains("\"step\""), "{json}");
+        let back: ImportFeature = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, feature);
+
+        // Text that is not STEP is an error at regeneration, not a panic.
+        let broken = StepData::new("not a step file".into());
+        assert!(broken.bodies().is_err());
+    }
+
+    #[test]
     fn validate_catches_bad_indices() {
         let mut m = MeshData::new(vec![[0.0; 3]; 3], vec![[0, 1, 2]]);
         assert!(m.validate().is_ok());

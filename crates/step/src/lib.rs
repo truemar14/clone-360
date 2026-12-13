@@ -15,6 +15,7 @@
 //! it depends on `topology` and `geometry` only.
 
 pub mod brep;
+mod clamp;
 mod heal;
 pub mod p21;
 pub mod read;
