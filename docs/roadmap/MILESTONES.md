@@ -172,8 +172,10 @@ edges, and the parameter table in `model`. STL export in `io`.
 - [ ] Section analysis: cut the view with a plane and see the solid interior.
 - [ ] Selection works for faces, edges, vertices, bodies and features, with a
       selection filter and window/crossing selection.
-- [ ] Export a body to binary and ASCII STL with a chosen refinement; the STL
-      opens as watertight in PrusaSlicer or a mesh checker.
+- [x] Export a body to binary and ASCII STL with a chosen refinement; the STL
+      opens as watertight in PrusaSlicer or a mesh checker. (File › Export and
+      3D Print also write OBJ and 3MF; Insert Mesh brings STL, OBJ and 3MF back
+      in as mesh bodies.)
 - [ ] A model with 200 timeline features recomputes after an early edit in
       under 2 seconds on a mid-range laptop.
 

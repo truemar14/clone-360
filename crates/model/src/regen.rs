@@ -78,6 +78,18 @@ pub struct Body {
     pub solid: Solid,
 }
 
+/// A triangle-mesh body (from Insert Mesh). Mesh bodies are shown, measured and
+/// exported like solid bodies but take no part in modeling operations.
+#[derive(Debug, Clone)]
+pub struct MeshBody {
+    /// Persistent id: the import feature and the mesh's index within it.
+    pub id: BodyId,
+    /// The component the body belongs to.
+    pub component: ComponentId,
+    /// The triangles, in model space.
+    pub mesh: crate::import::MeshData,
+}
+
 /// A closed region of a solved sketch, with the reference features use to name it.
 #[derive(Debug, Clone)]
 pub struct SketchRegion {
@@ -215,6 +227,8 @@ pub struct Regeneration {
     pub revision: u64,
     /// Bodies in the order they were first created.
     pub bodies: Vec<Body>,
+    /// Mesh bodies, in timeline order.
+    pub meshes: Vec<MeshBody>,
     /// Solved sketches by feature.
     pub sketches: BTreeMap<FeatureId, SketchGeometry>,
     /// Construction planes by feature.
@@ -227,6 +241,11 @@ impl Regeneration {
     /// A body by id.
     pub fn body(&self, id: BodyId) -> Option<&Body> {
         self.bodies.iter().find(|b| b.id == id)
+    }
+
+    /// A mesh body by id.
+    pub fn mesh(&self, id: BodyId) -> Option<&MeshBody> {
+        self.meshes.iter().find(|b| b.id == id)
     }
 
     /// The outcome of a feature (rolled back if it was not computed).
@@ -662,6 +681,7 @@ pub fn regenerate(doc: &Document, kernel: &dyn ModelingKernel) -> Regeneration {
                 FeatureKind::Extrude(e) => regen.extrude(id, component, e),
                 FeatureKind::Revolve(r) => regen.revolve(id, component, r),
                 FeatureKind::ConstructionPlane(def) => regen.construction_plane(id, def),
+                FeatureKind::Import(import) => regen.import(id, component, import),
                 other => Err(format!("{} is not supported yet", other.type_name())),
             };
             match result {
@@ -712,6 +732,28 @@ impl Regen<'_> {
             _ => return Err("this kind of construction plane is not supported yet".into()),
         };
         self.out.planes.insert(id, frame);
+        Ok(Vec::new())
+    }
+
+    fn import(
+        &mut self,
+        id: FeatureId,
+        component: ComponentId,
+        import: &crate::import::ImportFeature,
+    ) -> Outcome {
+        match &import.payload {
+            crate::import::ImportPayload::Mesh(mesh) => {
+                mesh.validate()?;
+                self.out.meshes.push(MeshBody {
+                    id: BodyId {
+                        feature: id,
+                        index: 0,
+                    },
+                    component,
+                    mesh: mesh.clone(),
+                });
+            }
+        }
         Ok(Vec::new())
     }
 

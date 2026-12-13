@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::component::Placement;
 use crate::ids::{BodyId, ComponentId, FeatureId, ParamId};
+use crate::import::{ImportFeature, ImportPayload};
 use crate::naming::{AxisRef, PlaneRef, PointRef, TopoRef};
 use crate::sketch::{ProfileRef, SketchData};
 use crate::units::Dimension;
@@ -526,6 +527,8 @@ pub enum FeatureKind {
     ConstructionAxis(AxisDefinition),
     /// Construction point.
     ConstructionPoint(PointDefinition),
+    /// Geometry read from another file (Insert Mesh).
+    Import(ImportFeature),
 }
 
 impl FeatureKind {
@@ -547,6 +550,9 @@ impl FeatureKind {
             FeatureKind::ConstructionPlane(_) => "Plane",
             FeatureKind::ConstructionAxis(_) => "Axis",
             FeatureKind::ConstructionPoint(_) => "Point",
+            FeatureKind::Import(i) => match i.payload {
+                ImportPayload::Mesh(_) => "Mesh",
+            },
         }
     }
 }
@@ -815,6 +821,7 @@ impl Feature {
                     c.plane(plane);
                 }
             },
+            FeatureKind::Import(_) => {}
         }
         c
     }

@@ -27,10 +27,12 @@
 //! - [`diagnostics`]: build, GPU and windowing details for About, logs and crash reports.
 //! - [`scene_sync`]: keeps the viewport's render scene in step with the document.
 //! - [`file`]: New, Open, Save, Save As and the unsaved-changes prompt (`.c360` files).
+//! - [`export`]: mesh export (STL, OBJ, 3MF) and Insert Mesh.
 
 pub mod command;
 pub mod design;
 pub mod diagnostics;
+pub mod export;
 pub mod file;
 pub mod icons;
 pub mod prefs;
@@ -208,6 +210,16 @@ impl Clone360App {
                 file::DxfRequest::Save { .. } => self.shell.save_sketch_dxf(ctx, &path),
             }
         }
+        if let Some(request) = self.shell.take_mesh_file_request()
+            && let Some(path) = export::pick_file(frame, &request)
+        {
+            match request {
+                export::MeshFileRequest::Import => self.shell.begin_insert_mesh(ctx, &path),
+                export::MeshFileRequest::Export {
+                    bodies, settings, ..
+                } => self.shell.export_to(ctx, &path, &bodies, &settings),
+            }
+        }
         if let Some(answer) = self.file.show(ctx) {
             let mut dialogs = file::NativeDialogs { frame };
             effects.extend(self.file.answer(answer, &self.shell.document, &mut dialogs));
@@ -305,6 +317,14 @@ impl eframe::App for Clone360App {
             response.response.hovered(),
         );
         self.shell.show_overlays(ui.ctx(), viewport.response.rect);
+        // A dialog may have changed the design (Insert Mesh); bring the scene up to date
+        // before a camera request such as Fit reads its bounds.
+        if self
+            .scene
+            .update(&mut self.viewport.scene_mut(), &self.shell)
+        {
+            ui.ctx().request_repaint();
+        }
         // The navigation bar is drawn over the viewport, after it, so its changes reach the
         // camera here and show on the next frame, which is requested right away.
         let mut changed = self.viewport.apply_view_settings(&self.shell.view);

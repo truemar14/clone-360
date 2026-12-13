@@ -109,8 +109,8 @@ fn file_menu(shell: &mut Shell, ui: &mut egui::Ui) {
     if item(ui, icons::FLOPPY_DISK, "Save As…", "save_as") {
         shell.run_action(&ctx, Action::SaveAs);
     }
-    if ui.button(format!("{}  Export…", icons::EXPORT)).clicked() {
-        shell.notify(&ctx, "Export needs the io crate (not built yet)");
+    if item(ui, icons::EXPORT, "Export…", "export") {
+        shell.run_action(&ctx, Action::Export);
     }
     ui.separator();
     ui.menu_button(format!("{}  View", icons::MONITOR), |ui| {

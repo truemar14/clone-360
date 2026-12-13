@@ -22,6 +22,7 @@ pub mod expr;
 pub mod feature;
 pub mod history;
 pub mod ids;
+pub mod import;
 pub mod naming;
 pub mod params;
 pub mod regen;
@@ -34,7 +35,8 @@ pub use document::{Document, DocumentData, DocumentSettings, FeatureNode, ModelE
 pub use feature::{Feature, FeatureKind};
 pub use history::UndoStack;
 pub use ids::{BodyId, ComponentId, FeatureId, OccurrenceId, ParamId, SketchEntityId};
+pub use import::{ImportFeature, ImportPayload, MeshData};
 pub use naming::{AxisRef, PlaneRef, PointRef, TopoRef};
 pub use params::{Parameter, ParameterTable};
-pub use regen::{Body, FeatureStatus, Regeneration, SketchGeometry, regenerate};
+pub use regen::{Body, FeatureStatus, MeshBody, Regeneration, SketchGeometry, regenerate};
 pub use units::{Dimension, Unit};

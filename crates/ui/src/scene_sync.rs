@@ -23,6 +23,8 @@ pub const SKETCH_COLOR: [f32; 3] = [0.20, 0.32, 0.55];
 pub struct SceneSync {
     epoch: u64,
     bodies: BTreeMap<InstanceId, BodyId>,
+    /// Mesh bodies; any pick on one selects the whole body.
+    meshes: BTreeMap<InstanceId, BodyId>,
     sketches: BTreeMap<CurveSetId, FeatureId>,
     /// Shaded, pickable closed regions of each visible sketch; face ids are region indices.
     profiles: BTreeMap<InstanceId, FeatureId>,
@@ -48,6 +50,12 @@ impl SceneSync {
             }
         }
         self.bodies.clear();
+        for &instance in self.meshes.keys() {
+            if let Some(mesh) = scene.instance(instance).map(|i| i.mesh) {
+                scene.remove_mesh(mesh);
+            }
+        }
+        self.meshes.clear();
         for &set in self.sketches.keys() {
             scene.remove_curves(set);
         }
@@ -80,6 +88,21 @@ impl SceneSync {
                     self.bodies.insert(instance, body.id);
                 }
                 Err(e) => log::error!("body {} rejected by the renderer: {e}", body.id),
+            }
+        }
+        for body in &shell.regen.meshes {
+            if !shell.design.is_visible(body_node(body.id)) {
+                continue;
+            }
+            let mesh = mesh_body_data(&body.mesh);
+            match scene
+                .add_mesh(&mesh)
+                .and_then(|m| scene.add_instance(m, Default::default(), BodyStyle::default()))
+            {
+                Ok(instance) => {
+                    self.meshes.insert(instance, body.id);
+                }
+                Err(e) => log::error!("mesh body {} rejected by the renderer: {e}", body.id),
             }
         }
         let active = shell.design.active_sketch;
@@ -132,15 +155,16 @@ impl SceneSync {
         true
     }
 
-    /// The body drawn by a scene instance.
+    /// The solid body drawn by a scene instance.
     pub fn body(&self, instance: InstanceId) -> Option<BodyId> {
         self.bodies.get(&instance).copied()
     }
 
-    /// The scene instance drawing a body.
+    /// The scene instance drawing a solid or mesh body.
     pub fn instance(&self, body: BodyId) -> Option<InstanceId> {
         self.bodies
             .iter()
+            .chain(&self.meshes)
             .find(|(_, b)| **b == body)
             .map(|(i, _)| *i)
     }
@@ -148,6 +172,19 @@ impl SceneSync {
     /// The entity a viewport pick stands for, given what the selection filter allows. A
     /// face or edge pick becomes its body when only bodies may be picked.
     pub fn entity(&self, item: SceneItem, filter: SelectionFilter) -> Option<EntityRef> {
+        let mesh_instance = match item {
+            SceneItem::Body(i)
+            | SceneItem::Face { instance: i, .. }
+            | SceneItem::Edge { instance: i, .. }
+            | SceneItem::Vertex { instance: i, .. } => self.meshes.get(&i),
+            SceneItem::Curve { .. } => None,
+        };
+        if let Some(&body) = mesh_instance {
+            // A mesh body has no faces or edges to pick; it is a body or nothing.
+            return filter
+                .allows(EntityKind::Body)
+                .then(|| EntityRef::new(EntityKind::Body, body_node(body)));
+        }
         let (body, kind, index) = match item {
             SceneItem::Body(i) => (self.body(i)?, EntityKind::Body, 0),
             SceneItem::Face { instance, face } if self.profiles.contains_key(&instance) => {
@@ -282,6 +319,25 @@ pub fn sketch_curves(geometry: &c360_model::SketchGeometry, construction: bool) 
             })
         })
         .collect()
+}
+
+/// A mesh body as the renderer draws it: flat shaded (each triangle its own normal, as
+/// Fusion shows mesh facets), one face id for the whole body, no edges.
+pub fn mesh_body_data(mesh: &c360_model::MeshData) -> MeshData {
+    let mut out = MeshData::default();
+    out.positions.reserve(mesh.triangles.len() * 3);
+    for i in 0..mesh.triangles.len() {
+        let [a, b, c] = mesh
+            .triangle(i)
+            .map(|p| c360_core_math::Point3::new(p[0], p[1], p[2]));
+        let n = (b - a).cross(&(c - a));
+        let base = out.positions.len() as u32;
+        out.positions.extend([a, b, c]);
+        out.normals.extend([n, n, n]);
+        out.indices.extend([base, base + 1, base + 2]);
+        out.face_ids.push(0);
+    }
+    out
 }
 
 /// A two-sided flat mesh of a sketch's closed regions, one face id per region.
