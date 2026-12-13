@@ -539,6 +539,11 @@ fn point_in_triangle(
     b: c360_render::glam::DVec2,
     c: c360_render::glam::DVec2,
 ) -> bool {
+    // A triangle that projects to a point or a line covers no area (and would otherwise
+    // pass the sign test for every point).
+    if (b - a).perp_dot(c - a).abs() < 1e-12 {
+        return false;
+    }
     let side = |u: c360_render::glam::DVec2, v: c360_render::glam::DVec2| (v - u).perp_dot(p - u);
     let (x, y, z) = (side(a, b), side(b, c), side(c, a));
     (x >= 0.0 && y >= 0.0 && z >= 0.0) || (x <= 0.0 && y <= 0.0 && z <= 0.0)
@@ -652,5 +657,9 @@ mod tests {
         assert!(point_in_triangle(DVec2::new(5.0, 5.0), a, b, c));
         assert!(point_in_triangle(DVec2::new(5.0, 5.0), a, c, b));
         assert!(!point_in_triangle(DVec2::new(90.0, 90.0), a, b, c));
+        assert!(
+            !point_in_triangle(DVec2::new(90.0, 90.0), a, a, a),
+            "degenerate"
+        );
     }
 }
