@@ -88,6 +88,8 @@ pub struct ViewportPanel {
     pub window_select: bool,
     /// Where the current window-selection drag started, in points.
     window_start: Option<egui::Pos2>,
+    /// The last pointer position of the window drag.
+    window_end: Option<egui::Pos2>,
 }
 
 /// Inputs of the last hover pick.
@@ -131,6 +133,7 @@ impl ViewportPanel {
             last_selected: None,
             window_select: true,
             window_start: None,
+            window_end: None,
         }
     }
 
@@ -384,27 +387,32 @@ impl ViewportPanel {
         let mut window = None;
         let mut window_rect = None;
         if let Some(start) = self.window_start {
-            let end = response.interact_pointer_pos().or(response.hover_pos());
+            // The pointer may leave the canvas mid-drag (or have no position on the
+            // release frame there): keep the last position seen, clamped to the canvas.
+            if let Some(p) = response
+                .interact_pointer_pos()
+                .or(ui.input(|i| i.pointer.latest_pos()))
+            {
+                self.window_end = Some(response.rect.clamp(p));
+            }
             let dragging = response.dragged_by(egui::PointerButton::Primary);
-            if let Some(end) = end {
-                let r = egui::Rect::from_two_pos(start, end);
-                let crossing = end.x < start.x;
-                if dragging {
-                    window_rect = Some((r, crossing));
-                    ui.ctx().request_repaint();
-                } else {
-                    if r.width().max(r.height()) >= WINDOW_MIN_DRAG {
-                        window = Some(WindowPick {
-                            min: to_px(r.min),
-                            max: to_px(r.max),
-                            crossing,
-                            add: mods.ctrl || mods.shift,
-                        });
-                    }
-                    self.window_start = None;
+            let end = self.window_end.unwrap_or(start);
+            let r = egui::Rect::from_two_pos(start, end);
+            let crossing = end.x < start.x;
+            if dragging {
+                window_rect = Some((r, crossing));
+                ui.ctx().request_repaint();
+            } else {
+                if r.width().max(r.height()) >= WINDOW_MIN_DRAG {
+                    window = Some(WindowPick {
+                        min: to_px(r.min),
+                        max: to_px(r.max),
+                        crossing,
+                        add: mods.ctrl || mods.shift,
+                    });
                 }
-            } else if !dragging {
                 self.window_start = None;
+                self.window_end = None;
             }
         }
 

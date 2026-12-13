@@ -798,10 +798,12 @@ impl Shell {
                 if let Some(s) = &mut self.sketch {
                     s.set_tool(Tool::Select);
                 }
-                self.notify(
-                    ctx,
-                    "Click to select; drag left to right to select what is inside the window, right to left to select what it touches",
-                );
+                let text = if self.sketch_owns_viewport() {
+                    "Click to select sketch geometry"
+                } else {
+                    "Click to select; drag left to right to select what is inside the window, right to left to select what it touches"
+                };
+                self.notify(ctx, text);
             }
             Action::FitView => self.request_view(ViewRequest::FitAll),
             Action::ComputeAll => {

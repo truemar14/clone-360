@@ -222,11 +222,6 @@ impl DialogCommand {
         cx.selection.clear();
     }
 
-    /// The selection field receiving picks, if any.
-    pub fn active_field(&self) -> Option<usize> {
-        self.active
-    }
-
     /// Make selection field `index` the one that receives picks.
     pub fn focus(&mut self, index: usize, cx: &mut CommandContext<'_>) {
         self.activate(Some(index), cx, false);

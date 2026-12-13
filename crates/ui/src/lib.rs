@@ -323,7 +323,11 @@ impl eframe::App for Clone360App {
             ui.ctx().request_repaint();
         }
         // Sketch mode uses left drags for its own tools.
-        self.viewport.window_select = !self.shell.sketch_owns_viewport();
+        self.viewport.window_select = !self.shell.sketch_owns_viewport()
+            && self
+                .shell
+                .active_command()
+                .is_none_or(|c| c.window_selection());
         let shell = &mut self.shell;
         let panel = &mut self.viewport;
         let viewport = egui::CentralPanel::default()

@@ -154,7 +154,8 @@ pub struct MeasureCommand {
     cache: MeshCache,
     /// What `results` were computed from.
     key: Option<(u64, Vec<EntityRef>)>,
-    results: Vec<Measured>,
+    /// One entry per pick; `None` where the pick cannot be measured.
+    results: Vec<Option<Measured>>,
     relation: Option<Relation>,
 }
 
@@ -182,8 +183,8 @@ impl MeasureCommand {
         &self.picks
     }
 
-    /// Each pick, measured.
-    pub fn results(&self) -> &[Measured] {
+    /// Each pick, measured (`None` where it cannot be).
+    pub fn results(&self) -> &[Option<Measured>] {
         &self.results
     }
 
@@ -232,14 +233,14 @@ impl MeasureCommand {
         self.results = self
             .picks
             .iter()
-            .filter_map(|e| {
+            .map(|e| {
                 inspect::measure(*e, cx.regen, &RustKernel, &mut self.cache, |e| {
                     entity_name(design, e)
                 })
             })
             .collect();
         self.relation = match self.results.as_slice() {
-            [a, b] => Some(inspect::relate(a, b)),
+            [Some(a), Some(b)] => Some(inspect::relate(a, b)),
             _ => None,
         };
     }
@@ -300,7 +301,7 @@ impl Command for MeasureCommand {
         }
         self.sync(cx);
         let f = self.format(cx.design);
-        if self.results.is_empty() {
+        if self.picks.is_empty() {
             ui.add_space(4.0);
             ui.label(
                 RichText::new("Select a face, edge, vertex, body or plane. A second pick measures the distance and angle between them.")
@@ -309,6 +310,20 @@ impl Command for MeasureCommand {
             );
         }
         for (i, m) in self.results.iter().enumerate() {
+            let Some(m) = m else {
+                let name = self
+                    .picks
+                    .get(i)
+                    .map(|e| entity_name(cx.design, *e))
+                    .unwrap_or_default();
+                heading(ui, &format!("Selection {}: {name}", i + 1));
+                ui.label(
+                    RichText::new("This can't be measured yet.")
+                        .small()
+                        .color(palette.warning),
+                );
+                continue;
+            };
             heading(ui, &format!("Selection {}: {}", i + 1, m.title));
             let rows: Vec<_> = m
                 .facts
@@ -362,6 +377,10 @@ impl Command for MeasureCommand {
         cx.selection.clear();
     }
 
+    fn window_selection(&self) -> bool {
+        false
+    }
+
     fn overlay(&self) -> Vec<Overlay> {
         match self.relation {
             Some(r) if r.distance > 0.0 => vec![
@@ -383,6 +402,8 @@ pub struct PropertiesCommand {
     key: Option<(u64, Vec<c360_model::BodyId>)>,
     bodies: Vec<c360_model::BodyId>,
     summary: Option<MassSummary>,
+    /// Bodies the kernel could not compute properties for.
+    failed: Vec<c360_model::BodyId>,
 }
 
 impl PropertiesCommand {
@@ -394,10 +415,13 @@ impl PropertiesCommand {
             key: None,
             bodies: Vec::new(),
             summary: None,
+            failed: Vec::new(),
         }
     }
 
-    /// The bodies measured: the selected ones, or every visible body.
+    /// The bodies measured: the selected ones, or every visible body. (A selected
+    /// component is the root component, the only one there is so far, so it
+    /// means every visible body too.)
     fn targets(cx: &CommandContext<'_>) -> Vec<c360_model::BodyId> {
         let exists =
             |b: &c360_model::BodyId| cx.regen.body(*b).is_some() || cx.regen.mesh(*b).is_some();
@@ -428,7 +452,7 @@ impl PropertiesCommand {
             return;
         }
         self.key = Some(key);
-        self.summary = inspect::mass_summary(cx.regen, &RustKernel, &bodies);
+        (self.summary, self.failed) = inspect::mass_summary(cx.regen, &RustKernel, &bodies);
         self.bodies = bodies;
     }
 
@@ -490,12 +514,29 @@ impl Command for PropertiesCommand {
             (n, false) => format!("All {n} visible bodies"),
         };
         heading(ui, &what);
-        let Some(m) = self.summary else {
+        if !self.failed.is_empty() {
+            let names: Vec<_> = self
+                .failed
+                .iter()
+                .map(|b| entity_name(cx.design, EntityRef::new(K::Body, design::body_node(*b))))
+                .collect();
             ui.label(
-                RichText::new("Select bodies in the canvas or browser.")
-                    .small()
-                    .color(palette.text_weak),
+                RichText::new(format!(
+                    "Could not compute the properties of {}; they are left out.",
+                    names.join(", ")
+                ))
+                .small()
+                .color(palette.warning),
             );
+        }
+        let Some(m) = self.summary else {
+            if self.failed.is_empty() {
+                ui.label(
+                    RichText::new("Select bodies in the canvas or browser.")
+                        .small()
+                        .color(palette.text_weak),
+                );
+            }
             return;
         };
         let f = Format {
@@ -616,8 +657,8 @@ mod tests {
         shell.selection.pick(face, PickMode::Replace);
         with_cx(&mut shell, |cx| cmd.sync(cx));
         assert_eq!(cmd.results().len(), 1);
-        assert_eq!(cmd.results()[0].title, "Planar face");
-        let Quantity::Area(area) = cmd.results()[0].facts[0].1 else {
+        assert_eq!(cmd.results()[0].as_ref().unwrap().title, "Planar face");
+        let Quantity::Area(area) = cmd.results()[0].as_ref().unwrap().facts[0].1 else {
             panic!("a face measures its area first");
         };
         assert!((area - 800.0).abs() < 1e-9, "{area}");
@@ -644,7 +685,7 @@ mod tests {
         shell.selection.pick(body_ref, PickMode::Replace);
         with_cx(&mut shell, |cx| cmd.sync(cx));
         assert_eq!(cmd.picks(), [body_ref]);
-        let Quantity::Volume(v) = cmd.results()[0].facts[0].1 else {
+        let Quantity::Volume(v) = cmd.results()[0].as_ref().unwrap().facts[0].1 else {
             panic!("a body measures its volume first");
         };
         assert!((v - 8000.0).abs() < 1e-9, "{v}");

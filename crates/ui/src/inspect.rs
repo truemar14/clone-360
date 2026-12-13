@@ -624,6 +624,119 @@ fn box_gap(a: &(Point3, Point3), b: &(Point3, Point3)) -> f64 {
     d2.sqrt()
 }
 
+/// A bounding volume hierarchy over pieces, so that the distance between two
+/// finely tessellated shapes does not compare every pair of pieces.
+struct Bvh {
+    nodes: Vec<BvhNode>,
+    order: Vec<usize>,
+}
+
+struct BvhNode {
+    bounds: (Point3, Point3),
+    /// Leaf: `order[first..first + count]`. Inner: children at `first` and `first + 1`.
+    first: usize,
+    count: usize,
+}
+
+impl Bvh {
+    const LEAF: usize = 8;
+
+    fn new(items: &[Piece]) -> Bvh {
+        let bounds: Vec<_> = items.iter().map(Piece::bounds).collect();
+        let mut tree = Bvh {
+            nodes: Vec::with_capacity(2 * items.len() / Self::LEAF + 1),
+            order: (0..items.len()).collect(),
+        };
+        if !items.is_empty() {
+            tree.nodes.push(BvhNode {
+                bounds: (Point3::origin(), Point3::origin()),
+                first: 0,
+                count: 0,
+            });
+            tree.build(0, 0, items.len(), &bounds);
+        }
+        tree
+    }
+
+    fn build(&mut self, node: usize, start: usize, end: usize, bounds: &[(Point3, Point3)]) {
+        let slice = &mut self.order[start..end];
+        let mut lo = bounds[slice[0]].0;
+        let mut hi = bounds[slice[0]].1;
+        for &i in slice.iter() {
+            lo = lo.inf(&bounds[i].0);
+            hi = hi.sup(&bounds[i].1);
+        }
+        self.nodes[node].bounds = (lo, hi);
+        if end - start <= Self::LEAF {
+            self.nodes[node].first = start;
+            self.nodes[node].count = end - start;
+            return;
+        }
+        let extent = hi - lo;
+        let axis = if extent.x >= extent.y && extent.x >= extent.z {
+            0
+        } else if extent.y >= extent.z {
+            1
+        } else {
+            2
+        };
+        let centre = |i: usize| bounds[i].0[axis] + bounds[i].1[axis];
+        let mid = (end - start) / 2;
+        slice.select_nth_unstable_by(mid, |&a, &b| centre(a).total_cmp(&centre(b)));
+        let left = self.nodes.len();
+        for _ in 0..2 {
+            self.nodes.push(BvhNode {
+                bounds: (lo, hi),
+                first: 0,
+                count: 0,
+            });
+        }
+        self.nodes[node].first = left;
+        self.build(left, start, start + mid, bounds);
+        self.build(left + 1, start + mid, end, bounds);
+    }
+
+    /// Lowers `best` to the closest approach between `x` and the pieces of the tree.
+    fn nearest(&self, x: &Piece, items: &[Piece], best: &mut (f64, Point3, Point3)) {
+        if self.nodes.is_empty() {
+            return;
+        }
+        let bx = x.bounds();
+        let mut stack = vec![0usize];
+        while let Some(n) = stack.pop() {
+            let node = &self.nodes[n];
+            if box_gap(&bx, &node.bounds) >= best.0 {
+                continue;
+            }
+            if node.count > 0 {
+                for &i in &self.order[node.first..node.first + node.count] {
+                    let y = &items[i];
+                    if box_gap(&bx, &y.bounds()) >= best.0 {
+                        continue;
+                    }
+                    let (p, q) = piece_distance(x, y);
+                    let d = (q - p).norm();
+                    if d < best.0 {
+                        *best = (d, p, q);
+                    }
+                }
+            } else {
+                let (l, r) = (node.first, node.first + 1);
+                let gl = box_gap(&bx, &self.nodes[l].bounds);
+                let gr = box_gap(&bx, &self.nodes[r].bounds);
+                // Visit the nearer child first (it is popped first).
+                if gl <= gr {
+                    stack.push(r);
+                    stack.push(l);
+                } else {
+                    stack.push(l);
+                    stack.push(r);
+                }
+            }
+        }
+    }
+}
+
 /// All points of a bounded shape.
 fn points(shape: &Shape) -> Vec<Point3> {
     match shape {
@@ -723,20 +836,10 @@ pub fn distance(a: &Shape, b: &Shape) -> (f64, Point3, Point3) {
         _ => {
             let xs = pieces(a);
             let ys = pieces(b);
-            let xb: Vec<_> = xs.iter().map(Piece::bounds).collect();
-            let yb: Vec<_> = ys.iter().map(Piece::bounds).collect();
+            let tree = Bvh::new(&ys);
             let mut best = (f64::INFINITY, Point3::origin(), Point3::origin());
-            for (x, bx) in xs.iter().zip(&xb) {
-                for (y, by) in ys.iter().zip(&yb) {
-                    if box_gap(bx, by) >= best.0 {
-                        continue;
-                    }
-                    let (p, q) = piece_distance(x, y);
-                    let d = (q - p).norm();
-                    if d < best.0 {
-                        best = (d, p, q);
-                    }
-                }
+            for x in &xs {
+                tree.nearest(x, &ys, &mut best);
             }
             best
         }
@@ -767,24 +870,29 @@ pub fn relate(a: &Measured, b: &Measured) -> Relation {
     }
 }
 
-/// Combined mass properties of `bodies` (solid and mesh bodies).
+/// Combined mass properties of `bodies` (solid and mesh bodies), and the
+/// bodies whose properties could not be computed (left out of the sum).
 pub fn mass_summary(
     regen: &Regeneration,
     kernel: &dyn ModelingKernel,
     bodies: &[BodyId],
-) -> Option<MassSummary> {
+) -> (Option<MassSummary>, Vec<BodyId>) {
     let mut parts = Vec::new();
+    let mut failed = Vec::new();
     for &id in bodies {
         if let Some(b) = regen.body(id) {
-            let p = kernel
-                .mass_properties(&b.solid, c360_core_math::Tolerance::DEFAULT)
-                .ok()?;
-            parts.push(MassSummary {
-                volume: p.volume,
-                area: p.area,
-                centroid: p.centroid,
-                inertia: p.inertia,
-            });
+            match kernel.mass_properties(&b.solid, c360_core_math::Tolerance::DEFAULT) {
+                Ok(p) => parts.push(MassSummary {
+                    volume: p.volume,
+                    area: p.area,
+                    centroid: p.centroid,
+                    inertia: p.inertia,
+                }),
+                Err(e) => {
+                    log::warn!("mass properties of {id:?} failed: {e}");
+                    failed.push(id);
+                }
+            }
         } else if let Some(m) = regen.mesh(id) {
             let triangles: Vec<[Point3; 3]> = (0..m.mesh.triangles.len())
                 .map(|i| m.mesh.triangle(i).map(p3))
@@ -793,7 +901,7 @@ pub fn mass_summary(
         }
     }
     if parts.is_empty() {
-        return None;
+        return (None, failed);
     }
     let volume: f64 = parts.iter().map(|p| p.volume).sum();
     let area: f64 = parts.iter().map(|p| p.area).sum();
@@ -812,12 +920,15 @@ pub fn mass_summary(
         let d = p.centroid - centroid;
         acc + p.inertia + (Matrix3::identity() * d.norm_squared() - d * d.transpose()) * p.volume
     });
-    Some(MassSummary {
-        volume,
-        area,
-        centroid,
-        inertia,
-    })
+    (
+        Some(MassSummary {
+            volume,
+            area,
+            centroid,
+            inertia,
+        }),
+        failed,
+    )
 }
 
 #[cfg(test)]
@@ -826,6 +937,41 @@ mod tests {
 
     fn pt(x: f64, y: f64, z: f64) -> Point3 {
         Point3::new(x, y, z)
+    }
+
+    /// A UV sphere of about `2 * n * n` triangles.
+    fn sphere(centre: Point3, r: f64, n: usize) -> Vec<[Point3; 3]> {
+        let at = |i: usize, j: usize| {
+            let (t, p) = (
+                std::f64::consts::PI * i as f64 / n as f64,
+                std::f64::consts::TAU * j as f64 / n as f64,
+            );
+            centre + Vector3::new(t.sin() * p.cos(), t.sin() * p.sin(), t.cos()) * r
+        };
+        let mut out = Vec::new();
+        for i in 0..n {
+            for j in 0..n {
+                out.push([at(i, j), at(i + 1, j), at(i + 1, j + 1)]);
+                out.push([at(i, j), at(i + 1, j + 1), at(i, j + 1)]);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn distance_between_dense_meshes_is_fast() {
+        // 2 × 45k triangles: the all-pairs loop would take about 2e9 steps.
+        let a = Shape::Triangles(sphere(pt(0.0, 0.0, 0.0), 10.0, 150));
+        let b = Shape::Triangles(sphere(pt(25.0, 0.0, 0.0), 10.0, 150));
+        let started = std::time::Instant::now();
+        let (d, p, q) = distance(&a, &b);
+        assert!((d - 5.0).abs() < 0.01, "{d}");
+        assert!((p.x - 10.0).abs() < 0.01 && (q.x - 15.0).abs() < 0.01);
+        assert!(
+            started.elapsed().as_secs_f64() < 20.0,
+            "{:?}",
+            started.elapsed()
+        );
     }
 
     /// The 12 triangles of an axis-aligned box, wound outward.

@@ -357,6 +357,12 @@ pub trait Command: std::fmt::Debug {
     /// Abandon the command, undoing any preview state.
     fn cancel(&mut self, cx: &mut CommandContext<'_>);
 
+    /// Whether dragging a selection window over the canvas may add picks. A command
+    /// that measures one or two entities turns it off, since a window picks many.
+    fn window_selection(&self) -> bool {
+        true
+    }
+
     /// What to draw over the viewport while the command runs.
     fn overlay(&self) -> Vec<Overlay> {
         Vec::new()
