@@ -101,6 +101,7 @@ impl ModelingKernel for RustKernel {
         let spec = match *spec {
             ChamferSpec::EqualDistance(d) => blend::BlendSpec::Chamfer(d, d),
             ChamferSpec::TwoDistances(a, b) => blend::BlendSpec::Chamfer(a, b),
+            ChamferSpec::DistanceAngle(d, angle) => blend::BlendSpec::ChamferAngle(d, angle),
         };
         blend::blend(body, edges, &spec, &tol)
     }

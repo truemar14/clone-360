@@ -50,6 +50,8 @@ pub(crate) enum BlendSpec {
     Fillet(f64),
     /// Bevel with these setbacks on the first and second face.
     Chamfer(f64, f64),
+    /// Bevel with this setback on the first face, at this angle to it.
+    ChamferAngle(f64, f64),
 }
 
 fn unsupported(what: &'static str) -> KernelError {
@@ -480,10 +482,44 @@ fn make_blend(body: &Solid, e: EdgeId, spec: &BlendSpec, tol: f64) -> Result<Ble
             ([pa.foot(&c), pb.foot(&c)], Some(c))
         }
         BlendSpec::Chamfer(da, db) => {
-            if da.is_nan() || db.is_nan() || da <= tol || db <= tol || !da.is_finite() || !db.is_finite() {
+            if da.is_nan()
+                || db.is_nan()
+                || da <= tol
+                || db <= tol
+                || !da.is_finite()
+                || !db.is_finite()
+            {
                 return Err(invalid("chamfer distances must be positive"));
             }
             ([pa.along(&o2, &ta2, da), pb.along(&o2, &tb2, db)], None)
+        }
+        BlendSpec::ChamferAngle(d, angle) => {
+            if d.is_nan()
+                || d <= tol
+                || !d.is_finite()
+                || angle.is_nan()
+                || angle <= 1e-6
+                || angle >= std::f64::consts::PI - 1e-6
+            {
+                return Err(invalid(
+                    "chamfer distance must be positive and the angle between 0° and 180°",
+                ));
+            }
+            let ta = pa.along(&o2, &ta2, d);
+            // From the setback, back toward the edge and turned into the material (or,
+            // on a concave edge, away from it) by the angle.
+            let (sn, cs) = angle.sin_cos();
+            let u = -ta2 * cs - na2 * (sigma * sn);
+            let ray = Prof::Line {
+                p: ta,
+                n: Vector2::new(-u.y, u.x),
+            };
+            let tb = meet(&ray, &pb)
+                .into_iter()
+                .filter(|q| (q - ta).dot(&u) > tol)
+                .min_by(|x, y| (x - ta).norm().total_cmp(&(y - ta).norm()))
+                .ok_or_else(|| invalid("the chamfer angle does not reach the other face"))?;
+            ([ta, tb], None)
         }
     };
     for (t, dir) in [(t2[0], ta2), (t2[1], tb2)] {
@@ -643,7 +679,7 @@ pub(crate) fn blend(
     }
     let op = match spec {
         BlendSpec::Fillet(_) => "fillet",
-        BlendSpec::Chamfer(..) => "chamfer",
+        BlendSpec::Chamfer(..) | BlendSpec::ChamferAngle(..) => "chamfer",
     };
     let t = tol.linear;
     let set = chains(body, edges)?;

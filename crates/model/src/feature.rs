@@ -222,6 +222,21 @@ pub struct ShellFeature {
     pub outside_thickness: Option<ParamId>,
 }
 
+/// Tilt faces so the part can be pulled out of a mold.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DraftFeature {
+    /// Faces to tilt.
+    pub faces: Vec<TopoRef>,
+    /// The neutral plane: faces keep their size where they cross it, and the part is
+    /// pulled along its normal.
+    pub plane: PlaneRef,
+    /// Draft angle.
+    pub angle: ParamId,
+    /// Pull against the plane's normal instead.
+    #[serde(default)]
+    pub flip: bool,
+}
+
 /// Hole profile.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -509,6 +524,8 @@ pub enum FeatureKind {
     Chamfer(ChamferFeature),
     /// Shell.
     Shell(ShellFeature),
+    /// Draft.
+    Draft(DraftFeature),
     /// Hole.
     Hole(HoleFeature),
     /// Rectangular pattern.
@@ -541,6 +558,7 @@ impl FeatureKind {
             FeatureKind::Fillet(_) => "Fillet",
             FeatureKind::Chamfer(_) => "Chamfer",
             FeatureKind::Shell(_) => "Shell",
+            FeatureKind::Draft(_) => "Draft",
             FeatureKind::Hole(_) => "Hole",
             FeatureKind::RectangularPattern(_) => "RectangularPattern",
             FeatureKind::CircularPattern(_) => "CircularPattern",
@@ -710,6 +728,11 @@ impl Feature {
                 if let Some(o) = s.outside_thickness {
                     c.length(o);
                 }
+            }
+            FeatureKind::Draft(d) => {
+                d.faces.iter().for_each(|f| c.topo(f));
+                c.plane(&d.plane);
+                c.angle(d.angle);
             }
             FeatureKind::Hole(h) => {
                 c.plane(&h.face);

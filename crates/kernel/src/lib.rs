@@ -308,6 +308,8 @@ pub enum ChamferSpec {
     EqualDistance(f64),
     /// Different setbacks on the two faces.
     TwoDistances(f64, f64),
+    /// A setback on the first face and the bevel's angle to that face (radians).
+    DistanceAngle(f64, f64),
 }
 
 /// How to draft faces.
