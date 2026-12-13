@@ -224,6 +224,7 @@ impl Shell {
     /// and browser state, and regenerates.
     pub fn replace_document(&mut self, document: Document, name: &str) {
         self.cancel_active();
+        self.reset_exchange();
         self.selection.clear();
         self.sketch = None;
         self.plane_pick = None;

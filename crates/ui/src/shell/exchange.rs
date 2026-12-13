@@ -26,6 +26,8 @@ pub(super) struct ExchangeState {
     export: Option<bool>,
     /// The Export dialog's choices, kept between uses.
     pub(super) settings: ExportSettings,
+    /// 3D Print's own choices (it starts from 3MF at high refinement).
+    pub(super) print_settings: Option<ExportSettings>,
     /// A mesh read for Insert Mesh, waiting to be placed.
     insert: Option<(LoadedMesh, MeshPlacement)>,
     request: Option<MeshFileRequest>,
@@ -38,10 +40,6 @@ impl Shell {
         if self.export_bodies().is_empty() {
             self.notify(ctx, "There are no bodies to export");
             return;
-        }
-        if print {
-            self.exchange.settings.format = ExportFormat::ThreeMf;
-            self.exchange.settings.refinement = Refinement::High;
         }
         self.exchange.export = Some(print);
     }
@@ -86,6 +84,14 @@ impl Shell {
             .map_or_else(|| body.to_string(), |n| n.name.clone())
     }
 
+    /// Close the Export and Insert Mesh dialogs and drop any pending file request
+    /// (another design was opened).
+    pub(super) fn reset_exchange(&mut self) {
+        self.exchange.export = None;
+        self.exchange.insert = None;
+        self.exchange.request = None;
+    }
+
     /// Take the pending mesh file request; called by the app each frame.
     pub fn take_mesh_file_request(&mut self) -> Option<MeshFileRequest> {
         self.exchange.request.take()
@@ -112,6 +118,7 @@ impl Shell {
             self.kernel(),
             bodies,
             settings.refinement,
+            settings.up,
             |b| self.body_name(b),
         )
         .and_then(|doc| {
@@ -152,6 +159,7 @@ impl Shell {
         let component = self.document.root_component();
         let triangles = data.triangles.len();
         let source = mesh.source.clone();
+        let before = self.document.timeline().len();
         self.edit_document(ctx, |doc| {
             doc.add_feature(c360_model::Feature {
                 name: String::new(),
@@ -163,6 +171,10 @@ impl Shell {
             })
             .map(|_| ())
         });
+        if self.document.timeline().len() == before {
+            // The edit failed and said why.
+            return;
+        }
         self.notify(
             ctx,
             format!("Inserted {} ({triangles} triangles)", mesh.source),
@@ -259,7 +271,15 @@ fn export_dialog(shell: &mut Shell, ctx: &egui::Context, viewport: egui::Rect, p
     } else {
         (icons::EXPORT, "EXPORT")
     };
-    let mut settings = shell.exchange.settings.clone();
+    let mut settings = if print {
+        shell
+            .exchange
+            .print_settings
+            .clone()
+            .unwrap_or_else(ExportSettings::print)
+    } else {
+        shell.exchange.settings.clone()
+    };
     let answer = dialog_frame(ctx, viewport, icon, title, |ui, palette| {
         let what = match (bodies.len(), selected) {
             (0, _) => "No bodies to export".to_owned(),
@@ -303,9 +323,22 @@ fn export_dialog(shell: &mut Shell, ctx: &egui::Context, viewport: egui::Rect, p
                 |u| u.symbol().to_owned(),
             );
         });
+        row(ui, "Up Axis", |ui| {
+            combo(
+                ui,
+                "export_up",
+                &mut settings.up,
+                &[UpAxis::Z, UpAxis::Y],
+                up_label,
+            );
+        });
         buttons(ui, palette, "Export…", !bodies.is_empty())
     });
-    shell.exchange.settings = settings.clone();
+    if print {
+        shell.exchange.print_settings = Some(settings.clone());
+    } else {
+        shell.exchange.settings = settings.clone();
+    }
     let (ok, cancel) = answer.unwrap_or_default();
     if cancel {
         shell.exchange.export = None;
@@ -321,6 +354,13 @@ fn export_dialog(shell: &mut Shell, ctx: &egui::Context, viewport: egui::Rect, p
             settings,
             file_name,
         });
+    }
+}
+
+fn up_label(axis: UpAxis) -> String {
+    match axis {
+        UpAxis::Z => "Z up (slicers, most STL files)".to_owned(),
+        UpAxis::Y => "Y up".to_owned(),
     }
 }
 
@@ -346,35 +386,38 @@ fn insert_dialog(shell: &mut Shell, ctx: &egui::Context, viewport: egui::Rect) {
             let size = mesh.size();
             ui.label(
                 RichText::new(format!(
-                    "{} triangles · {} × {} × {} in the file's units",
+                    "{} triangles · {} × {} × {} {}",
                     mesh.triangles.len(),
                     short(size[0]),
                     short(size[1]),
-                    short(size[2])
+                    short(size[2]),
+                    match mesh.declared_unit {
+                        Some(u) => format!("mm (the file is in {})", u.symbol()),
+                        None => "in the file's units".to_owned(),
+                    }
                 ))
                 .small()
                 .color(palette.text_weak),
             );
             ui.add_space(4.0);
-            row(ui, "Unit Type", |ui| {
-                combo(
-                    ui,
-                    "mesh_unit",
-                    &mut placement.unit,
-                    &LengthUnit::ALL,
-                    |u| u.symbol().to_owned(),
-                );
-            });
+            if mesh.declared_unit.is_none() {
+                row(ui, "Unit Type", |ui| {
+                    combo(
+                        ui,
+                        "mesh_unit",
+                        &mut placement.unit,
+                        &LengthUnit::ALL,
+                        |u| u.symbol().to_owned(),
+                    );
+                });
+            }
             row(ui, "Up Axis", |ui| {
                 combo(
                     ui,
                     "mesh_up",
                     &mut placement.up,
                     &[UpAxis::Z, UpAxis::Y],
-                    |a| match a {
-                        UpAxis::Z => "Z up (most STL files)".to_owned(),
-                        UpAxis::Y => "Y up".to_owned(),
-                    },
+                    up_label,
                 );
             });
             row(ui, "", |ui| {
@@ -461,7 +504,9 @@ mod tests {
         let (mesh, placement) = shell.exchange.insert.as_mut().expect("dialog open");
         assert_eq!(mesh.triangles.len(), 12);
         placement.unit = LengthUnit::Cm;
-        placement.up = UpAxis::Y;
+        // Export wrote Z up by default and Insert Mesh reads Z up by default: the box
+        // comes back the way it was.
+        assert_eq!(placement.up, UpAxis::Z);
         shell.finish_insert_mesh(&ctx);
         assert_eq!(shell.regen.meshes.len(), 1);
         let inserted = &shell.regen.meshes[0];
@@ -504,8 +549,23 @@ mod tests {
         let mut shell = Shell::new(box_document(), "Box");
         shell.run_id(&ctx, "print_3d");
         assert_eq!(shell.exchange.export, Some(true));
-        assert_eq!(shell.exchange.settings.format, ExportFormat::ThreeMf);
+        shell.exchange.settings.format = ExportFormat::Obj;
         render_headless(&mut shell, &ctx, 2);
+        assert_eq!(
+            shell.exchange.print_settings.as_ref().map(|s| s.format),
+            Some(ExportFormat::ThreeMf),
+            "3D Print starts from 3MF"
+        );
+        assert_eq!(
+            shell.exchange.settings.format,
+            ExportFormat::Obj,
+            "and leaves Export's own choice alone"
+        );
+        shell.replace_document(box_document(), "Other");
+        assert_eq!(
+            shell.exchange.export, None,
+            "a new design closes the dialog"
+        );
         shell.run_id(&ctx, "insert_mesh");
         assert_eq!(
             shell.take_mesh_file_request(),

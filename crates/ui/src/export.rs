@@ -108,6 +108,9 @@ pub struct ExportSettings {
     pub refinement: Refinement,
     /// Unit the file's coordinates are written in.
     pub unit: LengthUnit,
+    /// Which axis is up in the file. Z (the default) is what slicers and most other
+    /// tools expect; the model's own up axis is Y.
+    pub up: UpAxis,
 }
 
 impl Default for ExportSettings {
@@ -116,6 +119,18 @@ impl Default for ExportSettings {
             format: ExportFormat::default(),
             refinement: Refinement::default(),
             unit: LengthUnit::Mm,
+            up: UpAxis::Z,
+        }
+    }
+}
+
+impl ExportSettings {
+    /// The settings 3D Print starts from: 3MF, high refinement, Z up.
+    pub fn print() -> Self {
+        Self {
+            format: ExportFormat::ThreeMf,
+            refinement: Refinement::High,
+            ..Self::default()
         }
     }
 }
@@ -187,13 +202,14 @@ pub fn io_unit(unit: LengthUnit) -> IoUnit {
     }
 }
 
-/// Tessellate `bodies` (solid or mesh bodies) into an exchange document. `name` gives
-/// each body's display name.
+/// Tessellate `bodies` (solid or mesh bodies) into an exchange document with `up` as the
+/// file's up axis. `name` gives each body's display name.
 pub fn exchange_document(
     regen: &Regeneration,
     kernel: &dyn ModelingKernel,
     bodies: &[BodyId],
     refinement: Refinement,
+    up: UpAxis,
     name: impl Fn(BodyId) -> String,
 ) -> Result<ExchangeDocument, String> {
     let mut doc = ExchangeDocument::default();
@@ -218,6 +234,13 @@ pub fn exchange_document(
             mesh.triangles = body.mesh.triangles.to_vec();
         } else {
             return Err(format!("{} no longer exists", name(id)));
+        }
+        if up == UpAxis::Z {
+            // Model Y up becomes file Z up: (x, y, z) -> (x, -z, y), the inverse of the
+            // rotation Insert Mesh applies, and a proper rotation (winding is kept).
+            for p in &mut mesh.positions {
+                *p = c360_core_math::Point3::new(p.x, -p.z, p.y);
+            }
         }
         doc.meshes.push(mesh);
     }
@@ -281,6 +304,9 @@ pub struct LoadedMesh {
     pub triangles: Vec<[u32; 3]>,
     /// Notes from the reader (repaired or skipped data).
     pub warnings: Vec<String>,
+    /// The unit the file declared (3MF does); its numbers are then already millimetres
+    /// and the Unit Type choice does not apply.
+    pub declared_unit: Option<IoUnit>,
 }
 
 impl LoadedMesh {
@@ -309,6 +335,7 @@ impl LoadedMesh {
             positions,
             triangles,
             warnings: doc.warnings,
+            declared_unit: doc.source_unit,
         })
     }
 
@@ -320,7 +347,10 @@ impl LoadedMesh {
 
     /// The mesh in model space (mm, Y-up) placed as `placement` says.
     pub fn placed(&self, placement: &MeshPlacement) -> MeshData {
-        let scale = placement.unit.mm_per_unit();
+        let scale = match self.declared_unit {
+            Some(_) => 1.0,
+            None => placement.unit.mm_per_unit(),
+        };
         let mut positions: Vec<[f64; 3]> = self
             .positions
             .iter()
@@ -393,6 +423,7 @@ mod tests {
             ],
             triangles: vec![[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]],
             warnings: Vec::new(),
+            declared_unit: None,
         };
         assert_eq!(mesh.size(), [1.0, 1.0, 2.0]);
         let placed = mesh.placed(&MeshPlacement {
@@ -410,5 +441,16 @@ mod tests {
         let (min, max) = bounds(&grounded.positions);
         assert_eq!(min[1], 0.0);
         assert!((min[0] + max[0]).abs() < 1e-12 && (min[2] + max[2]).abs() < 1e-12);
+        // A file that declares its unit is already in millimetres.
+        let declared = LoadedMesh {
+            declared_unit: Some(IoUnit::Inch),
+            ..mesh
+        };
+        let placed = declared.placed(&MeshPlacement {
+            unit: LengthUnit::In,
+            up: UpAxis::Y,
+            center_on_ground: false,
+        });
+        assert_eq!(placed.positions[3], [0.0, 0.0, 2.0]);
     }
 }

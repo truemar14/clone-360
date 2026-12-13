@@ -180,7 +180,10 @@ impl SceneSync {
             SceneItem::Curve { .. } => None,
         };
         if let Some(&body) = mesh_instance {
-            return Some(EntityRef::new(EntityKind::Body, body_node(body)));
+            // A mesh body has no faces or edges to pick; it is a body or nothing.
+            return filter
+                .allows(EntityKind::Body)
+                .then(|| EntityRef::new(EntityKind::Body, body_node(body)));
         }
         let (body, kind, index) = match item {
             SceneItem::Body(i) => (self.body(i)?, EntityKind::Body, 0),
