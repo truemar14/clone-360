@@ -25,6 +25,8 @@ pub struct SceneSync {
     bodies: BTreeMap<InstanceId, BodyId>,
     /// Mesh bodies; any pick on one selects the whole body.
     meshes: BTreeMap<InstanceId, BodyId>,
+    /// What each body and mesh body instance draws, for window selection.
+    geometry: BTreeMap<InstanceId, MeshData>,
     sketches: BTreeMap<CurveSetId, FeatureId>,
     /// Shaded, pickable closed regions of each visible sketch; face ids are region indices.
     profiles: BTreeMap<InstanceId, FeatureId>,
@@ -56,6 +58,7 @@ impl SceneSync {
             }
         }
         self.meshes.clear();
+        self.geometry.clear();
         for &set in self.sketches.keys() {
             scene.remove_curves(set);
         }
@@ -86,6 +89,7 @@ impl SceneSync {
             {
                 Ok(instance) => {
                     self.bodies.insert(instance, body.id);
+                    self.geometry.insert(instance, mesh);
                 }
                 Err(e) => log::error!("body {} rejected by the renderer: {e}", body.id),
             }
@@ -101,6 +105,7 @@ impl SceneSync {
             {
                 Ok(instance) => {
                     self.meshes.insert(instance, body.id);
+                    self.geometry.insert(instance, mesh);
                 }
                 Err(e) => log::error!("mesh body {} rejected by the renderer: {e}", body.id),
             }
@@ -208,6 +213,124 @@ impl SceneSync {
             return Some(EntityRef::new(EntityKind::Body, body_node(body)));
         }
         Some(topo_ref(kind, body, index))
+    }
+
+    /// What a window selection picks: entities the filter allows whose points all lie in
+    /// the rectangle (or, for a crossing selection, any of whose points do). Faces, edges
+    /// and vertices are chosen when the filter allows them, otherwise whole bodies.
+    pub fn window_select(
+        &self,
+        window: &crate::viewport::WindowPick,
+        camera: &c360_render::Camera,
+        viewport: c360_render::glam::DVec2,
+        filter: SelectionFilter,
+    ) -> Vec<EntityRef> {
+        use c360_render::glam::{DVec2, DVec3};
+        let project = |p: &c360_core_math::Point3| {
+            camera
+                .world_to_screen(DVec3::new(p.x, p.y, p.z), viewport)
+                .map(|s| s.truncate())
+        };
+        let inside = |s: DVec2| {
+            s.x >= window.min.x && s.x <= window.max.x && s.y >= window.min.y && s.y <= window.max.y
+        };
+        // Window: every point projects inside the rectangle.
+        let all_inside = |pts: &mut dyn Iterator<Item = Option<DVec2>>| {
+            let mut any = false;
+            for p in pts {
+                match p {
+                    Some(p) if inside(p) => any = true,
+                    _ => return false,
+                }
+            }
+            any
+        };
+        // Crossing: some segment or triangle overlaps the rectangle.
+        let seg_hits = |a: DVec2, b: DVec2| segment_hits_rect(a, b, window.min, window.max);
+        let tri_hits = |a: DVec2, b: DVec2, c: DVec2| {
+            seg_hits(a, b)
+                || seg_hits(b, c)
+                || seg_hits(c, a)
+                || point_in_triangle((window.min + window.max) / 2.0, a, b, c)
+        };
+        let triangles_hit = |screen: &[Option<DVec2>], tris: &mut dyn Iterator<Item = &[u32]>| {
+            if window.crossing {
+                for t in tris {
+                    if let (Some(a), Some(b), Some(c)) = (
+                        screen[t[0] as usize],
+                        screen[t[1] as usize],
+                        screen[t[2] as usize],
+                    ) && tri_hits(a, b, c)
+                    {
+                        return true;
+                    }
+                }
+                false
+            } else {
+                all_inside(&mut tris.flat_map(|t| t.iter().map(|&i| screen[i as usize])))
+            }
+        };
+        let topo = filter.allows(EntityKind::Face)
+            || filter.allows(EntityKind::Edge)
+            || filter.allows(EntityKind::Vertex);
+        let mut out = Vec::new();
+        for (instance, mesh) in &self.geometry {
+            let screen: Vec<Option<DVec2>> = mesh.positions.iter().map(project).collect();
+            let whole = |out: &mut Vec<EntityRef>, body| {
+                if filter.allows(EntityKind::Body)
+                    && triangles_hit(&screen, &mut mesh.indices.chunks_exact(3))
+                {
+                    out.push(EntityRef::new(EntityKind::Body, body_node(body)));
+                }
+            };
+            if let Some(&body) = self.meshes.get(instance) {
+                whole(&mut out, body);
+                continue;
+            }
+            let Some(&body) = self.bodies.get(instance) else {
+                continue;
+            };
+            if !topo {
+                whole(&mut out, body);
+                continue;
+            }
+            if filter.allows(EntityKind::Face) {
+                let mut faces: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+                for (t, &face) in mesh.face_ids.iter().enumerate() {
+                    faces.entry(face).or_default().push(t);
+                }
+                for (face, tris) in faces {
+                    let mut tris = tris.iter().map(|&t| &mesh.indices[3 * t..3 * t + 3]);
+                    if triangles_hit(&screen, &mut tris) {
+                        out.push(topo_ref(EntityKind::Face, body, face));
+                    }
+                }
+            }
+            if filter.allows(EntityKind::Edge) {
+                for edge in &mesh.edges {
+                    let pts: Vec<_> = edge.points.iter().map(project).collect();
+                    let hit = if window.crossing {
+                        pts.windows(2).any(|w| match (w[0], w[1]) {
+                            (Some(a), Some(b)) => seg_hits(a, b),
+                            _ => false,
+                        }) || pts.iter().flatten().any(|&p| inside(p))
+                    } else {
+                        all_inside(&mut pts.into_iter())
+                    };
+                    if hit {
+                        out.push(topo_ref(EntityKind::Edge, body, edge.id));
+                    }
+                }
+            }
+            if filter.allows(EntityKind::Vertex) {
+                for v in &mesh.vertices {
+                    if project(&v.position).is_some_and(inside) {
+                        out.push(topo_ref(EntityKind::Vertex, body, v.id));
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// The scene item highlighting an entity, if it is drawn.
@@ -372,4 +495,171 @@ fn profile_mesh(geometry: &c360_model::SketchGeometry) -> Option<MeshData> {
 
 fn curve_id(id: SketchEntityId) -> u32 {
     id.0
+}
+
+/// Whether segment `a`–`b` touches the axis-aligned rectangle `lo`..`hi`
+/// (Liang–Barsky clipping).
+fn segment_hits_rect(
+    a: c360_render::glam::DVec2,
+    b: c360_render::glam::DVec2,
+    lo: c360_render::glam::DVec2,
+    hi: c360_render::glam::DVec2,
+) -> bool {
+    let d = b - a;
+    let (mut t0, mut t1) = (0.0_f64, 1.0_f64);
+    for (p, q) in [
+        (-d.x, a.x - lo.x),
+        (d.x, hi.x - a.x),
+        (-d.y, a.y - lo.y),
+        (d.y, hi.y - a.y),
+    ] {
+        if p == 0.0 {
+            if q < 0.0 {
+                return false;
+            }
+        } else {
+            let t = q / p;
+            if p < 0.0 {
+                t0 = t0.max(t);
+            } else {
+                t1 = t1.min(t);
+            }
+            if t0 > t1 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Whether `p` lies inside triangle `a b c` (either winding).
+fn point_in_triangle(
+    p: c360_render::glam::DVec2,
+    a: c360_render::glam::DVec2,
+    b: c360_render::glam::DVec2,
+    c: c360_render::glam::DVec2,
+) -> bool {
+    // A triangle that projects to a point or a line covers no area (and would otherwise
+    // pass the sign test for every point).
+    if (b - a).perp_dot(c - a).abs() < 1e-12 {
+        return false;
+    }
+    let side = |u: c360_render::glam::DVec2, v: c360_render::glam::DVec2| (v - u).perp_dot(p - u);
+    let (x, y, z) = (side(a, b), side(b, c), side(c, a));
+    (x >= 0.0 && y >= 0.0 && z >= 0.0) || (x <= 0.0 && y <= 0.0 && z <= 0.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shell::tests::box_document;
+    use crate::viewport::WindowPick;
+    use c360_render::glam::DVec2;
+
+    #[test]
+    fn window_selection_picks_what_lies_inside() {
+        let shell = Shell::new(box_document(), "Box");
+        let mut scene = Scene::new();
+        let mut sync = SceneSync::default();
+        assert!(sync.update(&mut scene, &shell));
+        let size = DVec2::new(800.0, 600.0);
+        let mut camera = c360_render::Camera::new();
+        camera.fit(scene.bounds().unwrap(), size);
+        let all = WindowPick {
+            min: DVec2::ZERO,
+            max: size,
+            crossing: false,
+            add: false,
+        };
+        let picked = sync.window_select(&all, &camera, size, SelectionFilter::ALL);
+        let count = |k| picked.iter().filter(|e| e.kind == k).count();
+        assert_eq!(
+            (
+                count(EntityKind::Face),
+                count(EntityKind::Edge),
+                count(EntityKind::Vertex)
+            ),
+            (6, 12, 8)
+        );
+        let bodies = SelectionFilter::of(&[EntityKind::Body]);
+        assert_eq!(sync.window_select(&all, &camera, size, bodies).len(), 1);
+
+        // A small window in the middle holds no whole face, but a crossing one touches.
+        let middle = WindowPick {
+            min: size * 0.45,
+            max: size * 0.55,
+            crossing: false,
+            add: false,
+        };
+        assert!(
+            sync.window_select(&middle, &camera, size, bodies)
+                .is_empty()
+        );
+        let crossing = WindowPick {
+            min: DVec2::ZERO,
+            max: size * 0.5,
+            crossing: true,
+            add: false,
+        };
+        assert_eq!(
+            sync.window_select(&crossing, &camera, size, bodies).len(),
+            1
+        );
+
+        // A small crossing window inside a face's outline, holding none of its
+        // corners, still touches the face and the body.
+        let inner = WindowPick {
+            crossing: true,
+            ..middle
+        };
+        assert_eq!(sync.window_select(&inner, &camera, size, bodies).len(), 1);
+        let picked = sync.window_select(&inner, &camera, size, SelectionFilter::ALL);
+        assert!(
+            picked.iter().any(|e| e.kind == EntityKind::Face),
+            "{picked:?}"
+        );
+        assert!(!picked.iter().any(|e| e.kind == EntityKind::Vertex));
+    }
+
+    #[test]
+    fn segments_and_triangles_against_a_rectangle() {
+        let (lo, hi) = (DVec2::new(0.0, 0.0), DVec2::new(10.0, 10.0));
+        // Straight through, no end inside.
+        assert!(segment_hits_rect(
+            DVec2::new(-5.0, 5.0),
+            DVec2::new(15.0, 5.0),
+            lo,
+            hi
+        ));
+        assert!(!segment_hits_rect(
+            DVec2::new(-5.0, 15.0),
+            DVec2::new(15.0, 15.0),
+            lo,
+            hi
+        ));
+        assert!(!segment_hits_rect(
+            DVec2::new(-5.0, 0.0),
+            DVec2::new(0.0, -5.0),
+            lo,
+            hi
+        ));
+        assert!(segment_hits_rect(
+            DVec2::new(-1.0, 4.0),
+            DVec2::new(4.0, -1.0),
+            lo,
+            hi
+        ));
+        let (a, b, c) = (
+            DVec2::new(-100.0, -100.0),
+            DVec2::new(100.0, -100.0),
+            DVec2::new(0.0, 100.0),
+        );
+        assert!(point_in_triangle(DVec2::new(5.0, 5.0), a, b, c));
+        assert!(point_in_triangle(DVec2::new(5.0, 5.0), a, c, b));
+        assert!(!point_in_triangle(DVec2::new(90.0, 90.0), a, b, c));
+        assert!(
+            !point_in_triangle(DVec2::new(90.0, 90.0), a, a, a),
+            "degenerate"
+        );
+    }
 }
