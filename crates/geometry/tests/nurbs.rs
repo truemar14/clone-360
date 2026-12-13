@@ -257,6 +257,25 @@ fn surface_derivatives_match_finite_differences() {
 }
 
 #[test]
+fn surface_eval_agrees_with_the_general_derivatives() {
+    let s = patch();
+    for (u, v) in [(0.0, 0.0), (0.2, 0.3), (0.5, 0.6), (1.0, 0.45), (0.45, 1.0)] {
+        let e = s.eval(u, v);
+        let d = s.derivatives(u, v, 2);
+        for (got, want) in [
+            (e.point.coords, d[0][0]),
+            (e.du, d[1][0]),
+            (e.dv, d[0][1]),
+            (e.duu, d[2][0]),
+            (e.duv, d[1][1]),
+            (e.dvv, d[0][2]),
+        ] {
+            assert_close3(&got, &want, 1e-9, "eval vs derivatives");
+        }
+    }
+}
+
+#[test]
 fn surface_knot_insertion_split_and_iso_curves() {
     let s = patch();
     let a = s.insert_knot_u(0.3, 1).insert_knot_v(0.6, 2);

@@ -62,7 +62,7 @@ pub enum ValidityIssue {
         /// The largest sampled distance.
         distance: f64,
     },
-    /// A coedge on a non-planar face has no p-curve.
+    /// A coedge on a non-planar analytic face has no p-curve.
     MissingPCurve {
         /// The coedge.
         coedge: CoedgeId,
@@ -402,7 +402,11 @@ impl Solid {
                         });
                     }
                     match &co.pcurve {
-                        None if !surface.is_planar() => {
+                        // Off a seam, projection stands in for a missing p-curve
+                        // on a NURBS face; on a seam it cannot tell the sides apart.
+                        None if !surface.is_planar()
+                            && (surface.is_analytic() || self.is_seam(c)) =>
+                        {
                             issues.push(ValidityIssue::MissingPCurve { coedge: c });
                         }
                         None => {}

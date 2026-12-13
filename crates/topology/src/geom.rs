@@ -17,12 +17,12 @@
 //!   with them.
 
 use std::f64::consts::TAU;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use c360_core_math::{Aabb3, Frame3, Interval, Point2, Point3, Similarity3, Vector2, Vector3};
 use c360_geometry::{
-    Circle3, Curve2, Curve3, Ellipse3, Line3, NurbsCurve2, NurbsCurve3, Surface, SurfaceDomain,
-    SurfaceEval,
+    Circle3, Curve2, Curve3, Ellipse3, Line3, NurbsCurve2, NurbsCurve3, NurbsSurface, Surface,
+    SurfaceDomain, SurfaceEval, SurfaceProjection,
 };
 
 /// How finely curved geometry is sampled for display, meshing and bounding boxes.
@@ -349,7 +349,9 @@ pub struct Torus {
 }
 
 /// The surface underlying a face.
-#[derive(Debug, Clone, Copy, PartialEq)]
+///
+/// Cloning is cheap: NURBS surfaces are shared behind an [`Arc`].
+#[derive(Debug, Clone, PartialEq)]
 pub enum FaceSurface {
     /// A plane.
     Plane(Plane),
@@ -361,7 +363,14 @@ pub enum FaceSurface {
     Sphere(Sphere),
     /// A torus.
     Torus(Torus),
+    /// A NURBS surface (lofts, sweeps along curves, imported B-spline faces), in its own
+    /// knot parameters. Never periodic: a closed NURBS face carries a seam edge like any
+    /// other, and its coedges always carry p-curves (or get them by projection).
+    Nurbs(Arc<NurbsSurface>),
 }
+
+/// The frame reported for surfaces that have none (NURBS).
+static WORLD_FRAME: LazyLock<Frame3> = LazyLock::new(Frame3::world);
 
 impl FaceSurface {
     /// The plane with the given frame.
@@ -377,7 +386,26 @@ impl FaceSurface {
             Self::Cone(s) => &s.frame,
             Self::Sphere(s) => &s.frame,
             Self::Torus(s) => &s.frame,
+            Self::Nurbs(_) => &WORLD_FRAME,
         }
+    }
+
+    /// A NURBS face surface.
+    pub fn nurbs(surface: NurbsSurface) -> Self {
+        Self::Nurbs(Arc::new(surface))
+    }
+
+    /// The NURBS surface, if this is one.
+    pub fn as_nurbs(&self) -> Option<&NurbsSurface> {
+        match self {
+            Self::Nurbs(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    /// Whether this is an analytic surface (anything but NURBS).
+    pub fn is_analytic(&self) -> bool {
+        !matches!(self, Self::Nurbs(_))
     }
 
     /// Whether this is a plane.
@@ -388,6 +416,9 @@ impl FaceSurface {
     /// The point at `(u, v)`.
     pub fn point_at(&self, uv: Point2) -> Point3 {
         let (u, v) = (uv.x, uv.y);
+        if let Self::Nurbs(s) = self {
+            return Surface::point_at(s.as_ref(), u, v);
+        }
         let f = self.frame();
         let (x, y, z) = (f.x.into_inner(), f.y.into_inner(), f.z.into_inner());
         match self {
@@ -403,12 +434,16 @@ impl FaceSurface {
                     + radial(f, u) * (s.major_radius + s.minor_radius * v.cos())
                     + z * (s.minor_radius * v.sin())
             }
+            Self::Nurbs(_) => unreachable!("handled above"),
         }
     }
 
     /// The unit natural normal (direction of `∂S/∂u × ∂S/∂v`) at `(u, v)`.
     pub fn normal_at(&self, uv: Point2) -> Vector3 {
         let (u, v) = (uv.x, uv.y);
+        if let Self::Nurbs(s) = self {
+            return nurbs_normal(s, u, v);
+        }
         let f = self.frame();
         let z = f.z.into_inner();
         match self {
@@ -420,12 +455,16 @@ impl FaceSurface {
                 if s.radius + v * sa < 0.0 { -n } else { n }
             }
             Self::Sphere(_) | Self::Torus(_) => radial(f, u) * v.cos() + z * v.sin(),
+            Self::Nurbs(_) => unreachable!("handled above"),
         }
     }
 
     /// The parameters of the surface point closest to `p` (exact for points on the
     /// surface). Periodic `u`, and torus `v`, are returned in `[0, 2π)`.
     pub fn param_of(&self, p: &Point3) -> Point2 {
+        if let Self::Nurbs(s) = self {
+            return nurbs_project(s, p).uv();
+        }
         let l = self.frame().to_local(p);
         let u = l.y.atan2(l.x).rem_euclid(TAU);
         let rho = l.x.hypot(l.y);
@@ -438,14 +477,24 @@ impl FaceSurface {
             }
             Self::Sphere(_) => Point2::new(u, l.z.atan2(rho)),
             Self::Torus(s) => Point2::new(u, l.z.atan2(rho - s.major_radius).rem_euclid(TAU)),
+            Self::Nurbs(_) => unreachable!("handled above"),
         }
     }
 
     /// A signed distance-like function that is zero exactly on the surface, positive on
     /// the side the natural normal points to, and has unit gradient on the surface
     /// (exact signed distance for planes, cylinders, spheres and tori; for cones, the
-    /// distance to the generator line in the half-plane through the axis).
+    /// distance to the generator line in the half-plane through the axis; for NURBS, the
+    /// signed distance to the surface extended past its edges by tangent planes).
     pub fn implicit(&self, p: &Point3) -> f64 {
+        if let Self::Nurbs(s) = self {
+            // Over the surface, the offset from the foot point is along the normal, so
+            // this is the signed distance. Past an edge the foot point is on the boundary
+            // and this is the distance to the tangent plane there: the surface extended
+            // by its tangent planes, which keeps the value continuous and its sign stable.
+            let pr = nurbs_project(s, p);
+            return (p - pr.point).dot(&self.normal_at(pr.uv()));
+        }
         let l = self.frame().to_local(p);
         let rho = l.x.hypot(l.y);
         match self {
@@ -457,6 +506,7 @@ impl FaceSurface {
             }
             Self::Sphere(s) => (l.x * l.x + l.y * l.y + l.z * l.z).sqrt() - s.radius,
             Self::Torus(s) => (rho - s.major_radius).hypot(l.z) - s.minor_radius,
+            Self::Nurbs(_) => unreachable!("handled above"),
         }
     }
 
@@ -472,6 +522,14 @@ impl FaceSurface {
         };
         let near = |a: f64, b: f64| (a - b).abs() <= tol;
         match (self, other) {
+            (Self::Nurbs(a), Self::Nurbs(b)) => {
+                Arc::ptr_eq(a, b)
+                    || same_nurbs(a, b, tol)
+                    || nurbs_lies_on(a, other, tol)
+                    || nurbs_lies_on(b, self, tol)
+            }
+            (Self::Nurbs(a), _) => nurbs_lies_on(a, other, tol),
+            (_, Self::Nurbs(b)) => nurbs_lies_on(b, self, tol),
             (Self::Plane(_), Self::Plane(_)) => {
                 parallel && za.dot(&(fb.origin - fa.origin)).abs() <= tol
             }
@@ -524,7 +582,7 @@ impl FaceSurface {
     /// unit direction; `None` for planes. A sphere's axis is its frame's `z`.
     pub fn axis(&self) -> Option<(Point3, Vector3)> {
         let f = self.frame();
-        (!self.is_planar()).then(|| (f.origin, f.z.into_inner()))
+        (!self.is_planar() && self.is_analytic()).then(|| (f.origin, f.z.into_inner()))
     }
 
     /// Distance from `p` to the (untrimmed) surface.
@@ -546,6 +604,7 @@ impl FaceSurface {
             Self::Cone(s) => (s.radius.abs().max(1e-3), 1.0),
             Self::Sphere(s) => (s.radius, s.radius),
             Self::Torus(s) => (s.major_radius + s.minor_radius, s.minor_radius),
+            Self::Nurbs(s) => nurbs_uv_scale(s),
         }
     }
 
@@ -577,12 +636,16 @@ impl FaceSurface {
                 arc_segments(s.major_radius + s.minor_radius, du, opts),
                 arc_segments(s.minor_radius, dv, opts),
             ),
+            Self::Nurbs(s) => nurbs_grid_steps(s, u_range, v_range, opts),
         }
     }
 
     /// Apply a similarity. Angular parameters are preserved; length parameters scale as
     /// [`param_scale`](Self::param_scale) says.
     pub fn transformed(&self, xf: &Similarity3) -> Self {
+        if let Self::Nurbs(n) = self {
+            return Self::Nurbs(Arc::new(Surface::transformed(n.as_ref(), xf)));
+        }
         let s = xf.scaling();
         let frame = self.frame().transformed_similarity(xf);
         match self {
@@ -605,6 +668,7 @@ impl FaceSurface {
                 major_radius: c.major_radius * s,
                 minor_radius: c.minor_radius * s,
             }),
+            Self::Nurbs(_) => unreachable!("handled above"),
         }
     }
 
@@ -613,13 +677,307 @@ impl FaceSurface {
         match self {
             Self::Plane(_) => (s, s),
             Self::Cylinder(_) | Self::Cone(_) => (1.0, s),
-            Self::Sphere(_) | Self::Torus(_) => (1.0, 1.0),
+            Self::Sphere(_) | Self::Torus(_) | Self::Nurbs(_) => (1.0, 1.0),
         }
     }
 }
 
+/// The unit normal of a NURBS surface, taking the limit from inside the domain where
+/// the surface is degenerate (a collapsed row of control points, a pole).
+fn nurbs_normal(s: &NurbsSurface, u: f64, v: f64) -> Vector3 {
+    if let Some(n) = Surface::normal_at(s, u, v) {
+        return n.into_inner();
+    }
+    let d = Surface::domain(s);
+    for f in [1e-5, 1e-3, 1e-2] {
+        let step =
+            |x: f64, r: Interval| r.clamp(x + if x >= r.mid() { -f } else { f } * r.length());
+        if let Some(n) = Surface::normal_at(s, step(u, d.u), step(v, d.v)) {
+            return n.into_inner();
+        }
+    }
+    Surface::normal_at(s, d.u.mid(), d.v.mid()).map_or_else(Vector3::z, |n| n.into_inner())
+}
+
+/// Closest point on a NURBS surface over its whole domain.
+///
+/// Booleans call this thousands of times, so instead of the geometry crate's dense
+/// sampling it starts Newton's method from the parameters (Greville abscissae) of the
+/// three control points nearest `p`, plus the domain centre, and keeps the best result.
+fn nurbs_project(s: &NurbsSurface, p: &Point3) -> SurfaceProjection {
+    let greville = |k: &c360_geometry::KnotVector, i: usize| {
+        let deg = k.degree();
+        let t = k.knots();
+        if deg == 0 {
+            return 0.5 * (t[i] + t[i + 1]);
+        }
+        t[i + 1..=i + deg].iter().sum::<f64>() / deg as f64
+    };
+    let (_, nv) = s.counts();
+    let mut near: Vec<(f64, usize)> = s
+        .control_points()
+        .iter()
+        .enumerate()
+        .map(|(k, c)| ((c - p).norm_squared(), k))
+        .collect();
+    let take = near.len().min(3);
+    near.select_nth_unstable_by(take - 1, |a, b| a.0.total_cmp(&b.0));
+    let d = Surface::domain(s);
+    let mut starts: Vec<(f64, f64)> = near[..take]
+        .iter()
+        .map(|&(_, k)| (greville(s.knots_u(), k / nv), greville(s.knots_v(), k % nv)))
+        .collect();
+    starts.push((d.u.mid(), d.v.mid()));
+    let mut best: Option<SurfaceProjection> = None;
+    for (u, v) in starts {
+        let (u, v) = nurbs_newton(s, p, u, v, d);
+        let point = Surface::point_at(s, u, v);
+        let distance = (point - p).norm();
+        if best.is_none_or(|b| distance < b.distance) {
+            best = Some(SurfaceProjection {
+                u,
+                v,
+                point,
+                distance,
+            });
+        }
+    }
+    best.expect("at least one start")
+}
+
+/// Minimise `|S(u, v) − p|²` from `(u, v)` with damped Newton steps, clamped to `d`.
+fn nurbs_newton(
+    s: &NurbsSurface,
+    p: &Point3,
+    mut u: f64,
+    mut v: f64,
+    d: SurfaceDomain,
+) -> (f64, f64) {
+    let eps_u = 1e-12 * d.u.length().max(1.0);
+    let eps_v = 1e-12 * d.v.length().max(1.0);
+    let dist2 = |u: f64, v: f64| (Surface::point_at(s, u, v) - p).norm_squared();
+    let mut current = dist2(u, v);
+    for _ in 0..30 {
+        let e = s.eval(u, v);
+        let r = e.point - p;
+        let g = c360_core_math::nalgebra::Vector2::new(r.dot(&e.du), r.dot(&e.dv));
+        let jtj = c360_core_math::nalgebra::Matrix2::new(
+            e.du.dot(&e.du),
+            e.du.dot(&e.dv),
+            e.du.dot(&e.dv),
+            e.dv.dot(&e.dv),
+        );
+        let h = jtj
+            + c360_core_math::nalgebra::Matrix2::new(
+                r.dot(&e.duu),
+                r.dot(&e.duv),
+                r.dot(&e.duv),
+                r.dot(&e.dvv),
+            );
+        let step = h
+            .cholesky()
+            .map(|c| c.solve(&-g))
+            .or_else(|| jtj.cholesky().map(|c| c.solve(&-g)))
+            .unwrap_or_else(|| -g / jtj.trace().max(1e-300));
+        let mut lambda = 1.0;
+        let mut accepted = None;
+        for _ in 0..12 {
+            let nu = d.u.clamp(u + lambda * step.x);
+            let nv = d.v.clamp(v + lambda * step.y);
+            let dd = dist2(nu, nv);
+            if dd <= current {
+                accepted = Some((nu, nv, dd));
+                break;
+            }
+            lambda *= 0.5;
+        }
+        let Some((nu, nv, dd)) = accepted else { break };
+        let done = (nu - u).abs() <= eps_u && (nv - v).abs() <= eps_v;
+        (u, v, current) = (nu, nv, dd);
+        if done {
+            break;
+        }
+    }
+    (u, v)
+}
+
+/// Whether every point of NURBS surface `s` lies on `other` (sampled at every knot
+/// span's ends and middle, or on a 9 × 9 grid when there are more). Two surfaces are
+/// coincident for a boolean when either lies on the other, whatever their extents.
+fn nurbs_lies_on(s: &NurbsSurface, other: &FaceSurface, tol: f64) -> bool {
+    let d = Surface::domain(s);
+    let ticks = |k: &c360_geometry::KnotVector, r: Interval| -> Vec<f64> {
+        let knots: Vec<f64> = k.distinct().iter().map(|(t, _)| *t).collect();
+        let out: Vec<f64> = knots
+            .windows(2)
+            .flat_map(|w| [w[0], 0.5 * (w[0] + w[1])])
+            .chain(std::iter::once(r.max))
+            .collect();
+        if out.len() > 9 {
+            (0..9).map(|i| r.lerp(i as f64 / 8.0)).collect()
+        } else {
+            out
+        }
+    };
+    let (us, vs) = (ticks(s.knots_u(), d.u), ticks(s.knots_v(), d.v));
+    us.iter().all(|&u| {
+        vs.iter()
+            .all(|&v| other.distance_to(&Surface::point_at(s, u, v)) <= tol)
+    })
+}
+
+/// Whether two NURBS surfaces are the same point set: equal knots and control nets within
+/// `tol`, or one the other with `u` or `v` (or both) reversed, or transposed.
+fn same_nurbs(a: &NurbsSurface, b: &NurbsSurface, tol: f64) -> bool {
+    let close = |x: &NurbsSurface, y: &NurbsSurface| {
+        x.counts() == y.counts()
+            && x.knots_u().degree() == y.knots_u().degree()
+            && x.knots_v().degree() == y.knots_v().degree()
+            && x.control_points()
+                .iter()
+                .zip(y.control_points())
+                .all(|(p, q)| (p - q).norm() <= tol)
+            && x.weights()
+                .iter()
+                .zip(y.weights())
+                .all(|(p, q)| (p - q).abs() <= 1e-9)
+            && {
+                // Same geometry needs the same knot spacing, up to an affine change.
+                let rel = |k: &[f64]| {
+                    let (lo, hi) = (k[0], k[k.len() - 1]);
+                    k.iter()
+                        .map(move |t| (t - lo) / (hi - lo).max(1e-300))
+                        .collect::<Vec<_>>()
+                };
+                let close_knots = |a: &[f64], b: &[f64]| {
+                    a.len() == b.len()
+                        && rel(a).iter().zip(rel(b)).all(|(x, y)| (x - y).abs() < 1e-9)
+                };
+                close_knots(x.knots_u().knots(), y.knots_u().knots())
+                    && close_knots(x.knots_v().knots(), y.knots_v().knots())
+            }
+    };
+    if close(a, b) {
+        return true;
+    }
+    let t = b.transposed();
+    [b, &t].into_iter().any(|c| {
+        let ru = reversed_u(c);
+        let rv = reversed_u(&c.transposed()).transposed();
+        let ruv = reversed_u(&rv);
+        [ru, rv, ruv].iter().any(|r| close(a, r))
+    }) || close(a, &t)
+}
+
+/// The same surface with `u` running the other way.
+fn reversed_u(s: &NurbsSurface) -> NurbsSurface {
+    let (nu, nv) = s.counts();
+    let idx = |i: usize, j: usize| (nu - 1 - i) * nv + j;
+    let points = (0..nu)
+        .flat_map(|i| (0..nv).map(move |j| (i, j)))
+        .map(|(i, j)| s.control_points()[idx(i, j)])
+        .collect();
+    let weights = (0..nu)
+        .flat_map(|i| (0..nv).map(move |j| (i, j)))
+        .map(|(i, j)| s.weights()[idx(i, j)])
+        .collect();
+    NurbsSurface::new(s.knots_u().reversed(), s.knots_v().clone(), points, weights)
+        .expect("a reordered valid net is valid")
+}
+
+/// Model units per unit of `u` and `v`: control-polygon length over the knot domain,
+/// averaged over the rows of the net.
+fn nurbs_uv_scale(s: &NurbsSurface) -> (f64, f64) {
+    let (nu, nv) = s.counts();
+    let pts = s.control_points();
+    let d = Surface::domain(s);
+    let mut lu = 0.0;
+    for j in 0..nv {
+        for i in 1..nu {
+            lu += (pts[i * nv + j] - pts[(i - 1) * nv + j]).norm();
+        }
+    }
+    let mut lv = 0.0;
+    for i in 0..nu {
+        for j in 1..nv {
+            lv += (pts[i * nv + j] - pts[i * nv + j - 1]).norm();
+        }
+    }
+    let su = lu / nv as f64 / d.u.length().max(1e-300);
+    let sv = lv / nu as f64 / d.v.length().max(1e-300);
+    let floor = 1e-6 * (su + sv).max(1e-12);
+    (su.max(floor), sv.max(floor))
+}
+
+/// Grid steps over `u_range × v_range`: enough for the iso-curves' own turning, for how
+/// far the normal turns along each direction (a twisted bilinear patch has straight
+/// iso-lines but a turning normal), and at least one per knot span crossed.
+fn nurbs_grid_steps(
+    s: &NurbsSurface,
+    u_range: (f64, f64),
+    v_range: (f64, f64),
+    opts: &SamplingTolerance,
+) -> (usize, usize) {
+    let d = Surface::domain(s);
+    let clamp = |r: (f64, f64), i: Interval| (i.clamp(r.0.min(r.1)), i.clamp(r.0.max(r.1)));
+    let (u0, u1) = clamp(u_range, d.u);
+    let (v0, v1) = clamp(v_range, d.v);
+    let spans = |k: &c360_geometry::KnotVector, a: f64, b: f64| {
+        k.distinct()
+            .iter()
+            .filter(|(t, _)| *t > a && *t < b)
+            .count()
+            + 1
+    };
+    let mut nu = spans(s.knots_u(), u0, u1);
+    let mut nv = spans(s.knots_v(), v0, v1);
+    if !(u1 > u0 && v1 > v0) {
+        return (nu, nv);
+    }
+    for k in 0..=2 {
+        let f = k as f64 / 2.0;
+        nu = nu.max(nurbs_segments(&s.iso_v(v0 + (v1 - v0) * f), u0, u1, opts));
+        nv = nv.max(nurbs_segments(&s.iso_u(u0 + (u1 - u0) * f), v0, v1, opts));
+    }
+    // Normal turning on a probe grid.
+    let m = 12;
+    let normals: Vec<Vector3> = (0..=m)
+        .flat_map(|i| (0..=m).map(move |j| (i, j)))
+        .map(|(i, j)| {
+            let u = u0 + (u1 - u0) * i as f64 / m as f64;
+            let v = v0 + (v1 - v0) * j as f64 / m as f64;
+            Surface::normal_at(s, u, v).map_or_else(Vector3::zeros, |n| n.into_inner())
+        })
+        .collect();
+    let n_at = |i: usize, j: usize| normals[i * (m + 1) + j];
+    let angle = |a: Vector3, b: Vector3| {
+        if a.norm() == 0.0 || b.norm() == 0.0 {
+            0.0
+        } else {
+            a.dot(&b).clamp(-1.0, 1.0).acos()
+        }
+    };
+    let (mut turn_u, mut turn_v) = (0.0f64, 0.0f64);
+    for a in 0..=m {
+        let (mut tu, mut tv) = (0.0, 0.0);
+        for b in 0..m {
+            tu += angle(n_at(b, a), n_at(b + 1, a));
+            tv += angle(n_at(a, b), n_at(a, b + 1));
+        }
+        turn_u = turn_u.max(tu);
+        turn_v = turn_v.max(tv);
+    }
+    let by_turn = |t: f64| (t / opts.angle.max(1e-6)).ceil() as usize * opts.subdivisions.max(1);
+    nu = nu.max(by_turn(turn_u));
+    nv = nv.max(by_turn(turn_v));
+    (nu.min(512), nv.min(512))
+}
+
 impl Surface for FaceSurface {
     fn domain(&self) -> SurfaceDomain {
+        if let Self::Nurbs(s) = self {
+            return s.domain();
+        }
         let all = Interval::UNBOUNDED;
         let turn = Interval::new(0.0, TAU);
         match self {
@@ -630,11 +988,12 @@ impl Surface for FaceSurface {
                 Interval::new(-std::f64::consts::FRAC_PI_2, std::f64::consts::FRAC_PI_2),
             ),
             Self::Torus(_) => SurfaceDomain::new(turn, turn),
+            Self::Nurbs(_) => unreachable!("handled above"),
         }
     }
 
     fn period_u(&self) -> Option<f64> {
-        (!self.is_planar()).then_some(TAU)
+        (!self.is_planar() && self.is_analytic()).then_some(TAU)
     }
 
     fn period_v(&self) -> Option<f64> {
@@ -642,6 +1001,9 @@ impl Surface for FaceSurface {
     }
 
     fn eval(&self, u: f64, v: f64) -> SurfaceEval {
+        if let Self::Nurbs(s) = self {
+            return s.eval(u, v);
+        }
         let f = self.frame();
         let (x, y, z) = (f.x.into_inner(), f.y.into_inner(), f.z.into_inner());
         let point = self.point_at(Point2::new(u, v));
@@ -675,7 +1037,7 @@ impl Surface for FaceSurface {
                 let b = s.minor_radius;
                 (s.major_radius + b * cv, -b * sv, -b * cv, b * cv, -b * sv)
             }
-            Self::Plane(_) => unreachable!(),
+            Self::Plane(_) | Self::Nurbs(_) => unreachable!(),
         };
         SurfaceEval {
             point,
@@ -688,6 +1050,9 @@ impl Surface for FaceSurface {
     }
 
     fn bounding_box(&self, domain: SurfaceDomain) -> Aabb3 {
+        if let Self::Nurbs(s) = self {
+            return s.bounding_box(domain);
+        }
         let nat = self.domain();
         let u = if self.period_u().is_some() {
             domain.u
@@ -734,7 +1099,7 @@ impl Surface for FaceSurface {
                                 let base = s.major_radius * c;
                                 (base + s.minor_radius * l, base + s.minor_radius * h)
                             }
-                            Self::Plane(_) => unreachable!(),
+                            Self::Plane(_) | Self::Nurbs(_) => unreachable!(),
                         };
                         lo = lo.min(l);
                         hi = hi.max(h);
@@ -746,6 +1111,13 @@ impl Surface for FaceSurface {
             b.max[i] = f.origin[i] + hi;
         }
         b
+    }
+
+    fn sample_hint(&self) -> (usize, usize) {
+        match self {
+            Self::Nurbs(s) => s.sample_hint(),
+            _ => (16, 16),
+        }
     }
 
     fn transformed(&self, xf: &Similarity3) -> Self {
@@ -795,6 +1167,61 @@ mod tests {
                 minor_radius: 1.0,
             }),
         ]
+    }
+
+    fn nurbs() -> FaceSurface {
+        use c360_geometry::KnotVector;
+        let k = KnotVector::new(2, vec![0.0, 0.0, 0.0, 1.0, 2.0, 2.0, 2.0]).unwrap();
+        let mut pts = Vec::new();
+        for i in 0..4 {
+            for j in 0..4 {
+                let (x, y) = (i as f64, j as f64);
+                pts.push(Point3::new(x, y, 0.3 * (x * 0.8).sin() * (y * 0.6).cos()));
+            }
+        }
+        FaceSurface::nurbs(NurbsSurface::bspline(k.clone(), k, pts).unwrap())
+    }
+
+    #[test]
+    fn nurbs_faces_answer_like_analytic_ones() {
+        let s = nurbs();
+        let tol = Tolerance::DEFAULT;
+        for uv in [
+            Point2::new(0.3, 0.4),
+            Point2::new(1.7, 1.1),
+            Point2::new(1.0, 0.0),
+        ] {
+            let p = s.point_at(uv);
+            assert!(
+                tol.points_coincide(&s.point_at(s.param_of(&p)), &p),
+                "{uv:?}"
+            );
+            assert!(s.distance_to(&p) < 1e-9);
+            let n = s.normal_at(uv);
+            assert!((s.implicit(&(p + n * 0.01)) - 0.01).abs() < 1e-6);
+            assert!((s.implicit(&(p - n * 0.01)) + 0.01).abs() < 1e-6);
+            let h = 1e-6;
+            let su = (s.point_at(uv + Vector2::new(h, 0.0))
+                - s.point_at(uv - Vector2::new(h, 0.0)))
+                / (2.0 * h);
+            let sv = (s.point_at(uv + Vector2::new(0.0, h))
+                - s.point_at(uv - Vector2::new(0.0, h)))
+                / (2.0 * h);
+            assert!((su.cross(&sv).normalize() - n).norm() < 1e-6);
+        }
+        let xf = Similarity3::new(
+            Vector3::new(1.0, -2.0, 0.5),
+            Vector3::new(0.1, 0.2, 0.3),
+            2.5,
+        );
+        let uv = Point2::new(0.9, 0.3);
+        let moved = s.transformed(&xf);
+        assert_eq!(s.param_scale(2.5), (1.0, 1.0));
+        assert!(tol.points_coincide(&moved.point_at(uv), &xf.transform_point(&s.point_at(uv))));
+        assert!(s.same_surface(&nurbs(), 1e-9) && !s.same_surface(&moved, 1e-6));
+        let (nu, nv) = s.grid_steps((0.0, 2.0), (0.0, 2.0), &SamplingTolerance::new(0.01, 0.2));
+        assert!(nu >= 2 && nv >= 2, "{nu} {nv}");
+        assert!(s.axis().is_none() && Surface::period_u(&s).is_none());
     }
 
     #[test]

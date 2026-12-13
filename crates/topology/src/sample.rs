@@ -50,7 +50,7 @@ impl Solid {
 
     /// The loop as a closed polyline on `surface` (the first point is not repeated at the
     /// end). Parameter-space positions come from the coedges' p-curves, or by projection
-    /// on planes. A vertex loop yields an empty boundary.
+    /// on planes and NURBS surfaces. A vertex loop yields an empty boundary.
     pub fn loop_boundary(
         &self,
         l: LoopId,
@@ -62,7 +62,12 @@ impl Solid {
         let uv_of =
             |c: CoedgeId, t: f64, p: &Point3| match (&self.coedge(c).pcurve, surface.is_planar()) {
                 (Some(pc), _) => Ok(pc.uv_at(t)),
+                // Planes, and NURBS surfaces away from a seam, have one parameter pair per
+                // point, so projection is unambiguous.
                 (None, true) => Ok(surface.param_of(p)),
+                (None, false) if !surface.is_analytic() && !self.is_seam(c) => {
+                    Ok(surface.param_of(p))
+                }
                 (None, false) => Err(TopologyError::MissingPCurve(c)),
             };
         for (k, &c) in coedges.iter().enumerate() {

@@ -261,7 +261,7 @@ fn merge_group(members: &[&Kept], pieces: &[Piece], pool: &Pool, tol: f64) -> Op
         regions
             .into_iter()
             .map(|r| Kept {
-                surface: base.surface,
+                surface: base.surface.clone(),
                 same_sense: base.same_sense,
                 cycles: r.cycles,
                 center: base.center,
@@ -454,7 +454,7 @@ fn face_out(
         }
     }
     Ok(FaceOut {
-        surface: f.surface,
+        surface: f.surface.clone(),
         same_sense: f.same_sense,
         loops,
         orig: f.orig.clone(),
@@ -573,7 +573,7 @@ fn emit(
             }
             loops.push(specs);
         }
-        out.push(solid.add_face(shell, f.surface, f.same_sense, &loops)?);
+        out.push(solid.add_face(shell, f.surface.clone(), f.same_sense, &loops)?);
     }
     Ok(out)
 }

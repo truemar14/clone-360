@@ -10,12 +10,14 @@ use c360_topology::{EdgeId, FaceId, Solid};
 use crate::{InputRef, KernelError};
 
 /// Parameter periods of a surface: `u` is an angle on every surface of revolution, `v`
-/// also on a torus.
+/// also on a torus; planes and NURBS surfaces have none.
 pub(crate) fn periods(s: &FaceSurface) -> (Option<f64>, Option<f64>) {
     match s {
-        FaceSurface::Plane(_) => (None, None),
+        FaceSurface::Plane(_) | FaceSurface::Nurbs(_) => (None, None),
         FaceSurface::Torus(_) => (Some(TAU), Some(TAU)),
-        _ => (Some(TAU), None),
+        FaceSurface::Cylinder(_) | FaceSurface::Cone(_) | FaceSurface::Sphere(_) => {
+            (Some(TAU), None)
+        }
     }
 }
 

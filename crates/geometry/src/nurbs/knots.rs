@@ -4,6 +4,9 @@ use c360_core_math::Interval;
 
 use crate::GeometryError;
 
+/// Highest degree the allocation-free evaluation paths handle.
+pub(crate) const FAST_DEGREE: usize = 15;
+
 /// A clamped (open) knot vector of a given degree: the first and last knots each repeat
 /// `degree + 1` times, so the spline interpolates its end control points.
 ///
@@ -206,6 +209,74 @@ impl KnotVector {
         (0..=n)
             .map(|k| if k > p { vec![0.0; p + 1] } else { deriv(k) })
             .collect()
+    }
+
+    /// [`basis_derivatives`](Self::basis_derivatives) up to order 2 without allocating,
+    /// for degrees up to [`FAST_DEGREE`]: `out[k][j]`, `k ≤ 2`, `j ≤ degree`. Returns
+    /// `false` (leaving `out` untouched) for higher degrees.
+    pub(crate) fn basis_derivatives2(
+        &self,
+        span: usize,
+        t: f64,
+        out: &mut [[f64; FAST_DEGREE + 1]; 3],
+    ) -> bool {
+        let p = self.degree;
+        if p > FAST_DEGREE {
+            return false;
+        }
+        let u = &self.knots;
+        let mut table = [[0.0f64; FAST_DEGREE + 1]; FAST_DEGREE + 1];
+        table[0][0] = 1.0;
+        for q in 1..=p {
+            for j in 0..=q {
+                let i = span + j - q;
+                let mut v = 0.0;
+                if j >= 1 {
+                    let d = u[i + q] - u[i];
+                    if d != 0.0 {
+                        v += (t - u[i]) / d * table[q - 1][j - 1];
+                    }
+                }
+                if j < q {
+                    let d = u[i + q + 1] - u[i + 1];
+                    if d != 0.0 {
+                        v += (u[i + q + 1] - t) / d * table[q - 1][j];
+                    }
+                }
+                table[q][j] = v;
+            }
+        }
+        for (k, row_out) in out.iter_mut().enumerate() {
+            if k > p {
+                row_out[..=p].fill(0.0);
+                continue;
+            }
+            let mut cur = [0.0f64; FAST_DEGREE + 1];
+            cur[..=p - k].copy_from_slice(&table[p - k][..=p - k]);
+            for q in (p - k + 1)..=p {
+                let mut row = [0.0f64; FAST_DEGREE + 1];
+                for (j, slot) in row.iter_mut().enumerate().take(q + 1) {
+                    let i = span + j - q;
+                    let mut v = 0.0;
+                    if j >= 1 {
+                        let d = u[i + q] - u[i];
+                        if d != 0.0 {
+                            v += cur[j - 1] / d;
+                        }
+                    }
+                    if j < q {
+                        let d = u[i + q + 1] - u[i + 1];
+                        if d != 0.0 {
+                            v -= cur[j] / d;
+                        }
+                    }
+                    *slot = q as f64 * v;
+                }
+                cur = row;
+            }
+            row_out[..=p].copy_from_slice(&cur[..=p]);
+        }
+        true
     }
 
     /// The vector with `t` inserted `times` times (no validation of the multiplicity).

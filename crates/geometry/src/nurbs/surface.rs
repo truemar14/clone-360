@@ -5,7 +5,7 @@ use std::f64::consts::TAU;
 use c360_core_math::{Aabb3, Interval, Point3, Similarity3, Transform3, UnitVector3, Vector3};
 
 use super::curve::NurbsCurve3;
-use super::knots::{KnotVector, binomial};
+use super::knots::{FAST_DEGREE, KnotVector, binomial};
 use crate::surface::{SurfaceDomain, SurfaceEval, clip_domain};
 use crate::{Circle3, GeometryError, Surface};
 use c360_core_math::Frame3;
@@ -249,6 +249,72 @@ impl NurbsSurface {
         s
     }
 
+    /// Point and derivatives up to order 2 without allocating; `None` above
+    /// [`FAST_DEGREE`].
+    #[allow(clippy::needless_range_loop)] // Index arithmetic mirrors the formulas.
+    fn eval_fast(&self, u: f64, v: f64) -> Option<SurfaceEval> {
+        let (p, q) = (self.knots_u.degree(), self.knots_v.degree());
+        let mut bu = [[0.0; FAST_DEGREE + 1]; 3];
+        let mut bv = [[0.0; FAST_DEGREE + 1]; 3];
+        let su = self.knots_u.span(u);
+        let sv = self.knots_v.span(v);
+        if !(self.knots_u.basis_derivatives2(su, u, &mut bu)
+            && self.knots_v.basis_derivatives2(sv, v, &mut bv))
+        {
+            return None;
+        }
+        let nv = self.knots_v.count();
+        // Homogeneous sums a[k][l] = Σ N⁽ᵏ⁾ M⁽ˡ⁾ w P and w[k][l] = Σ N⁽ᵏ⁾ M⁽ˡ⁾ w, k + l ≤ 2.
+        let mut a = [[Vector3::zeros(); 3]; 3];
+        let mut w = [[0.0f64; 3]; 3];
+        for i in 0..=p {
+            let row = (su - p + i) * nv;
+            for j in 0..=q {
+                let idx = row + sv - q + j;
+                let wt = self.weights[idx];
+                let pt = self.points[idx].coords * wt;
+                for k in 0..3 {
+                    let nk = bu[k][i];
+                    if nk == 0.0 {
+                        continue;
+                    }
+                    for l in 0..(3 - k) {
+                        let c = nk * bv[l][j];
+                        a[k][l] += pt * c;
+                        w[k][l] += wt * c;
+                    }
+                }
+            }
+        }
+        // Rational derivatives (The NURBS Book, A4.4) for n = 2.
+        let mut s = [[Vector3::zeros(); 3]; 3];
+        for k in 0..3 {
+            for l in 0..(3 - k) {
+                let mut v = a[k][l];
+                for j in 1..=l {
+                    v -= s[k][l - j] * (binomial(l, j) * w[0][j]);
+                }
+                for i in 1..=k {
+                    v -= s[k - i][l] * (binomial(k, i) * w[i][0]);
+                    let mut v2 = Vector3::zeros();
+                    for j in 1..=l {
+                        v2 += s[k - i][l - j] * (binomial(l, j) * w[i][j]);
+                    }
+                    v -= v2 * binomial(k, i);
+                }
+                s[k][l] = v / w[0][0];
+            }
+        }
+        Some(SurfaceEval {
+            point: Point3::from(s[0][0]),
+            du: s[1][0],
+            dv: s[0][1],
+            duu: s[2][0],
+            duv: s[1][1],
+            dvv: s[0][2],
+        })
+    }
+
     fn insert_u_once(&self, t: f64) -> Self {
         let (nu, nv) = self.counts();
         let mut cols: Vec<NurbsCurve3> = Vec::with_capacity(nv);
@@ -428,6 +494,9 @@ impl Surface for NurbsSurface {
     }
 
     fn eval(&self, u: f64, v: f64) -> SurfaceEval {
+        if let Some(e) = self.eval_fast(u, v) {
+            return e;
+        }
         let d = self.derivatives(u, v, 2);
         SurfaceEval {
             point: Point3::from(d[0][0]),
