@@ -2,12 +2,13 @@
 //!
 //! An import stores what it read inside the design, so a `.c360` file never depends on
 //! the file it was imported from. [`ImportPayload`] says what kind of data that is; a
-//! mesh (Insert Mesh: STL, OBJ, 3MF) regenerates into a [`MeshBody`](crate::regen::MeshBody).
+//! mesh (Insert Mesh: STL, OBJ, 3MF) regenerates into a [`MeshBody`](crate::regen::MeshBody);
+//! exact geometry (Import STEP) is kept as STEP text and regenerates into solid bodies.
 //!
 //! Mesh arrays are stored packed, as base64 of little-endian numbers, so a mesh of a
 //! hundred thousand triangles stays a few megabytes of JSON rather than tens.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use serde::{Deserialize, Serialize};
 
@@ -26,6 +27,106 @@ pub struct ImportFeature {
 pub enum ImportPayload {
     /// A triangle mesh, in model space and millimetres. Regenerates into a mesh body.
     Mesh(MeshData),
+    /// Exact B-rep bodies, stored as STEP (AP242) text in model space and millimetres.
+    /// Regenerates into solid bodies, one per stored solid, in file order.
+    Step(StepData),
+}
+
+/// Solid bodies kept as STEP text. Decoding happens once and is shared by every clone, so
+/// regenerating a design does not parse the text again.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct StepData {
+    /// The STEP file text.
+    #[serde(with = "shared_text")]
+    pub text: Arc<String>,
+    #[serde(skip)]
+    decoded: Arc<OnceLock<Result<Arc<StepBodies>, String>>>,
+}
+
+/// The bodies decoded from [`StepData`].
+#[derive(Debug, Clone)]
+pub struct StepBodies {
+    /// Each body's name and solid, in file order.
+    pub bodies: Vec<(String, c360_kernel::Solid)>,
+    /// What the translator could not bring across.
+    pub warnings: Vec<String>,
+}
+
+impl StepData {
+    /// Bodies from STEP text.
+    pub fn new(text: String) -> Self {
+        Self {
+            text: Arc::new(text),
+            decoded: Arc::default(),
+        }
+    }
+
+    /// Store `bodies` (name and solid, in model space and millimetres) as STEP text in
+    /// one product named `name`. The text is deterministic (fixed timestamp), so the same
+    /// bodies always give the same design data.
+    pub fn from_bodies(name: &str, bodies: &[(&str, &c360_kernel::Solid)]) -> Result<Self, String> {
+        let refs: Vec<_> = bodies
+            .iter()
+            .map(|(name, solid)| c360_step::topo::BodyRef {
+                name,
+                solid,
+                color: None,
+            })
+            .collect();
+        let brep = c360_step::topo::exchange_from_bodies(name, &refs).map_err(|e| e.to_string())?;
+        let options = c360_step::WriteOptions {
+            name: name.to_string(),
+            timestamp: Some("2026-01-01T00:00:00".into()),
+            ..c360_step::WriteOptions::default()
+        };
+        let text = c360_step::write_step_string(&brep, &options).map_err(|e| e.to_string())?;
+        Ok(Self::new(text))
+    }
+
+    /// The decoded bodies, or why the text could not be read.
+    pub fn bodies(&self) -> Result<Arc<StepBodies>, String> {
+        self.decoded
+            .get_or_init(|| {
+                let result = c360_step::import_bodies(&self.text).map_err(|e| e.to_string())?;
+                Ok(Arc::new(StepBodies {
+                    bodies: result
+                        .bodies
+                        .into_iter()
+                        .map(|b| (b.name, b.solid))
+                        .collect(),
+                    warnings: result.warnings,
+                }))
+            })
+            .clone()
+    }
+}
+
+impl PartialEq for StepData {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.text, &other.text) || self.text == other.text
+    }
+}
+
+impl std::fmt::Debug for StepData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StepData")
+            .field("bytes", &self.text.len())
+            .finish_non_exhaustive()
+    }
+}
+
+mod shared_text {
+    use std::sync::Arc;
+
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(text: &Arc<String>, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(text)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Arc<String>, D::Error> {
+        String::deserialize(d).map(Arc::new)
+    }
 }
 
 /// An indexed triangle mesh in model space (mm). Triangles wind counter-clockwise seen
@@ -208,6 +309,83 @@ mod tests {
         assert!(json.contains("\"mesh\""), "{json}");
         let back: ImportFeature = serde_json::from_str(&json).unwrap();
         assert_eq!(back, feature);
+    }
+
+    #[test]
+    fn step_payload_regenerates_named_bodies_and_survives_json() {
+        use c360_core_math::{Frame3, Tolerance, Vector3};
+        use c360_kernel::{ModelingKernel, Primitive, RustKernel};
+
+        let kernel = RustKernel;
+        let cube = kernel
+            .primitive(
+                &Primitive::Box {
+                    frame: Frame3::world(),
+                    size: Vector3::new(10.0, 20.0, 30.0),
+                },
+                Tolerance::DEFAULT,
+            )
+            .unwrap()
+            .solid;
+        let pin = kernel
+            .primitive(
+                &Primitive::Cylinder {
+                    frame: Frame3::world(),
+                    radius: 2.0,
+                    height: 50.0,
+                },
+                Tolerance::DEFAULT,
+            )
+            .unwrap()
+            .solid;
+        let data = StepData::from_bodies("Bracket", &[("Plate", &cube), ("Pin", &pin)]).unwrap();
+        // Deterministic: the same bodies give the same text.
+        let again = StepData::from_bodies("Bracket", &[("Plate", &cube), ("Pin", &pin)]).unwrap();
+        assert_eq!(data.text, again.text);
+
+        let mut doc = crate::Document::new();
+        let component = doc.root_component();
+        let id = doc
+            .add_feature(crate::Feature {
+                name: String::new(),
+                component,
+                kind: crate::FeatureKind::Import(ImportFeature {
+                    source: "bracket.step".into(),
+                    payload: ImportPayload::Step(data.clone()),
+                }),
+            })
+            .unwrap();
+        let regen = crate::regenerate(&doc, &kernel);
+        assert_eq!(regen.bodies.len(), 2);
+        assert_eq!(regen.status(id), &crate::FeatureStatus::Ok);
+        let names: Vec<String> = regen.bodies.iter().map(|b| doc.body_name(b.id)).collect();
+        assert_eq!(names, ["Plate", "Pin"]);
+        let volume: f64 = regen
+            .bodies
+            .iter()
+            .map(|b| {
+                kernel
+                    .mass_properties(&b.solid, Tolerance::DEFAULT)
+                    .unwrap()
+                    .volume
+            })
+            .sum();
+        let expected = 6000.0 + std::f64::consts::PI * 4.0 * 50.0;
+        assert!((volume - expected).abs() < 1e-5 * expected, "{volume}");
+        assert_eq!(doc.feature(id).unwrap().feature.kind.type_name(), "STEP");
+
+        let feature = ImportFeature {
+            source: "bracket.step".into(),
+            payload: ImportPayload::Step(data),
+        };
+        let json = serde_json::to_string(&feature).unwrap();
+        assert!(json.contains("\"step\""), "{json}");
+        let back: ImportFeature = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, feature);
+
+        // Text that is not STEP is an error at regeneration, not a panic.
+        let broken = StepData::new("not a step file".into());
+        assert!(broken.bodies().is_err());
     }
 
     #[test]

@@ -1,18 +1,23 @@
-//! Mesh export (File › Export, 3D Print) and mesh import (Insert Mesh).
+//! Export (File › Export, 3D Print), mesh import (Insert Mesh) and STEP import.
 //!
 //! Export tessellates the chosen bodies at the chosen refinement and hands the triangles
-//! to `c360_io`'s STL, OBJ or 3MF writer. Insert Mesh reads a mesh file, lets the user
-//! say what unit and up axis it was made in, and adds an `Import` timeline feature that
-//! carries the triangles inside the design, so the design does not depend on the file.
+//! to `c360_io`'s STL, OBJ or 3MF writer, or hands the exact bodies to its STEP writer.
+//! Insert Mesh reads a mesh file, lets the user say what unit and up axis it was made
+//! in, and adds an `Import` timeline feature that carries the triangles inside the
+//! design, so the design does not depend on the file. Import STEP does the same with
+//! exact bodies, which the feature keeps as STEP text.
 //!
 //! The file dialogs need the window, so the shell posts a [`MeshFileRequest`] and the app
 //! answers it with [`pick_file`].
 
 use std::path::{Path, PathBuf};
 
+use c360_core_math::nalgebra::UnitQuaternion;
+use c360_core_math::{Similarity3, Vector3};
 use c360_io::{ExchangeDocument, ExportOptions, Format, ImportOptions, LengthUnit as IoUnit};
+use c360_kernel::Solid;
 use c360_kernel::{ModelingKernel, TessellationParams};
-use c360_model::{BodyId, MeshData, Regeneration};
+use c360_model::{BodyId, MeshData, Regeneration, StepData};
 
 use crate::units::LengthUnit;
 
@@ -28,11 +33,22 @@ pub enum ExportFormat {
     StlAscii,
     /// Wavefront OBJ.
     Obj,
+    /// STEP AP242: exact bodies, the current standard (Fusion, Onshape, FreeCAD read it).
+    StepAp242,
+    /// STEP AP214: exact bodies, for older programs.
+    StepAp214,
 }
 
 impl ExportFormat {
     /// Every format, in menu order.
-    pub const ALL: [Self; 4] = [Self::ThreeMf, Self::StlBinary, Self::StlAscii, Self::Obj];
+    pub const ALL: [Self; 6] = [
+        Self::ThreeMf,
+        Self::StlBinary,
+        Self::StlAscii,
+        Self::Obj,
+        Self::StepAp242,
+        Self::StepAp214,
+    ];
 
     /// Menu label.
     pub fn label(self) -> &'static str {
@@ -41,6 +57,8 @@ impl ExportFormat {
             Self::StlBinary => "STL (Binary)",
             Self::StlAscii => "STL (ASCII)",
             Self::Obj => "OBJ",
+            Self::StepAp242 => "STEP (AP242)",
+            Self::StepAp214 => "STEP (AP214)",
         }
     }
 
@@ -50,7 +68,13 @@ impl ExportFormat {
             Self::ThreeMf => Format::ThreeMf,
             Self::StlBinary | Self::StlAscii => Format::Stl,
             Self::Obj => Format::Obj,
+            Self::StepAp242 | Self::StepAp214 => Format::Step,
         }
+    }
+
+    /// True for STEP, which writes exact bodies (no tessellation, so no refinement).
+    pub fn is_step(self) -> bool {
+        matches!(self, Self::StepAp242 | Self::StepAp214)
     }
 
     /// File extension, without the dot.
@@ -140,6 +164,8 @@ impl ExportSettings {
 pub enum MeshFileRequest {
     /// Insert Mesh: ask for a mesh file to read.
     Import,
+    /// Import STEP: ask for a STEP file to read.
+    ImportStep,
     /// Export: ask where to write `bodies`, suggesting `file_name`.
     Export {
         /// The bodies to write.
@@ -162,6 +188,10 @@ pub fn pick_file(frame: &eframe::Frame, request: &MeshFileRequest) -> Option<Pat
                 &["stl", "STL", "obj", "OBJ", "3mf", "3MF"],
             )
             .pick_file(),
+        MeshFileRequest::ImportStep => dialog
+            .set_title("Import STEP")
+            .add_filter("STEP (STP, STEP)", &["step", "stp", "STEP", "STP"])
+            .pick_file(),
         MeshFileRequest::Export {
             settings,
             file_name,
@@ -182,6 +212,7 @@ pub fn with_extension(path: &Path, format: ExportFormat) -> PathBuf {
     let ext = format.extension();
     match path.extension().and_then(|e| e.to_str()) {
         Some(e) if e.eq_ignore_ascii_case(ext) => path.to_owned(),
+        Some(e) if format.is_step() && e.eq_ignore_ascii_case("stp") => path.to_owned(),
         _ => {
             let mut s = path.as_os_str().to_owned();
             s.push(".");
@@ -250,11 +281,61 @@ pub fn exchange_document(
     Ok(doc)
 }
 
+/// The rotation between the model (Y up) and a Z-up file: file Z becomes model Y, i.e.
+/// (x, y, z) -> (x, z, -y), a quarter turn about X. Its inverse goes back.
+fn z_up_to_model() -> Similarity3 {
+    Similarity3::from_parts(
+        Default::default(),
+        UnitQuaternion::from_axis_angle(&Vector3::x_axis(), -std::f64::consts::FRAC_PI_2),
+        1.0,
+    )
+}
+
+/// The exact solid bodies among `bodies`, as a STEP-ready exchange document named
+/// `document_name`, with `up` as the file's up axis. Mesh bodies cannot be written to
+/// STEP; their names come back as the second value so the caller can say so.
+pub fn step_document(
+    regen: &Regeneration,
+    bodies: &[BodyId],
+    up: UpAxis,
+    document_name: &str,
+    name: impl Fn(BodyId) -> String,
+) -> Result<(ExchangeDocument, Vec<String>), String> {
+    let mut solids: Vec<(String, Solid)> = Vec::new();
+    let mut skipped = Vec::new();
+    for &id in bodies {
+        if let Some(body) = regen.body(id) {
+            let mut solid = body.solid.clone();
+            if up == UpAxis::Z {
+                solid
+                    .transform(&z_up_to_model().inverse())
+                    .map_err(|e| format!("could not place {}: {e}", name(id)))?;
+            }
+            solids.push((name(id), solid));
+        } else if regen.mesh(id).is_some() {
+            skipped.push(name(id));
+        } else {
+            return Err(format!("{} no longer exists", name(id)));
+        }
+    }
+    if solids.is_empty() {
+        return Err("STEP holds exact bodies only, and mesh bodies cannot be written to it".into());
+    }
+    let refs: Vec<(&str, &Solid)> = solids.iter().map(|(n, s)| (n.as_str(), s)).collect();
+    let doc =
+        c360_io::step::document_from_bodies(document_name, &refs).map_err(|e| e.to_string())?;
+    Ok((doc, skipped))
+}
+
 /// Write `doc` to `path` in `settings`' format and unit.
 pub fn write(path: &Path, doc: &ExchangeDocument, settings: &ExportSettings) -> Result<(), String> {
     let options = ExportOptions {
         unit: io_unit(settings.unit),
         ascii: settings.format == ExportFormat::StlAscii,
+        step_schema: match settings.format {
+            ExportFormat::StepAp214 => c360_io::StepSchema::Ap214,
+            _ => c360_io::StepSchema::Ap242,
+        },
         ..ExportOptions::default()
     };
     c360_io::export_with(with_extension(path, settings.format), doc, &options)
@@ -374,6 +455,83 @@ impl LoadedMesh {
             }
         }
         MeshData::new(positions, self.triangles.clone())
+    }
+}
+
+/// A STEP file read for Import STEP, before it is placed.
+#[derive(Debug, Clone)]
+pub struct LoadedStep {
+    /// File name, for the feature's `source`.
+    pub source: String,
+    /// Product or solid name and the solid, in the file's own axes, in millimetres.
+    pub bodies: Vec<(String, Solid)>,
+    /// What the translator could not bring across.
+    pub warnings: Vec<String>,
+    /// The unit the file declared (bodies are already converted to millimetres).
+    pub declared_unit: Option<IoUnit>,
+}
+
+impl LoadedStep {
+    /// Read a STEP file: every solid of every part, assemblies flattened.
+    pub fn read(path: &Path) -> Result<Self, String> {
+        let doc =
+            c360_io::import_with(path, &ImportOptions::default()).map_err(|e| e.to_string())?;
+        let result = c360_io::step::bodies_from_document(&doc);
+        let mut warnings = doc.warnings;
+        warnings.extend(result.warnings);
+        if result.bodies.is_empty() {
+            let why = warnings
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "the file holds no solid bodies".into());
+            return Err(why);
+        }
+        let source = path
+            .file_name()
+            .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+        let bodies = result
+            .bodies
+            .into_iter()
+            .map(|b| (b.name, b.solid))
+            .collect();
+        Ok(Self {
+            source,
+            bodies,
+            warnings,
+            declared_unit: doc.source_unit,
+        })
+    }
+
+    /// Size of the bounding box of every body, in mm, in the file's axes.
+    pub fn size(&self) -> [f64; 3] {
+        let mut b = c360_core_math::Aabb3::EMPTY;
+        for (_, s) in &self.bodies {
+            b = b.union(&s.bounding_box());
+        }
+        if b.is_empty() {
+            return [0.0; 3];
+        }
+        let d = b.max - b.min;
+        [d.x, d.y, d.z]
+    }
+
+    /// The bodies in model space (Y up), stored as STEP text for the `Import` feature.
+    pub fn placed(&self, up: UpAxis) -> Result<StepData, String> {
+        let mut solids = Vec::with_capacity(self.bodies.len());
+        for (name, solid) in &self.bodies {
+            let mut solid = solid.clone();
+            if up == UpAxis::Z {
+                solid
+                    .transform(&z_up_to_model())
+                    .map_err(|e| format!("could not place {name}: {e}"))?;
+            }
+            solids.push((name.as_str(), solid));
+        }
+        let refs: Vec<(&str, &Solid)> = solids.iter().map(|(n, s)| (*n, s)).collect();
+        let stem = Path::new(&self.source)
+            .file_stem()
+            .map_or_else(String::new, |s| s.to_string_lossy().into_owned());
+        StepData::from_bodies(&stem, &refs)
     }
 }
 

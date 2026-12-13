@@ -16,7 +16,7 @@ through a shared triangle-mesh type.
 | Format | Direction | Priority | Milestone | Build on | License of dependency |
 |---|---|---|---|---|---|
 | Native project (`.c360`, working name) | read/write | P0 | M0 (empty), M1+ (full) | `serde`, `serde_json`, `postcard`, `zip` | MIT OR Apache-2.0 / MIT |
-| STEP AP214 and AP242 (also read AP203) | read/write | P0 | M3 | `step-p21` / `ruststep` for Part 21, our own entity mapping (forked from `truck-stepio`) | Apache-2.0 |
+| STEP AP214 and AP242 (also read AP203) | read/write | P0 | M3 | our own Part 21 parser/writer and entity mapping (`c360-step`) | none |
 | STL (binary and ASCII) | read/write | P0 | M2 | `stl_io` | MIT |
 | DXF (sketches, flat patterns, drawings) | read/write | P0 | M1 | `dxf` (ixmilia) | MIT |
 | 3MF | read/write | P1 | M3 | `threemf` (extended) or `lib3mf` | 0BSD / MIT |
@@ -183,6 +183,38 @@ Plan: own the translator. Parse with `step-p21`, map a curated entity subset
 names) to our B-rep, and test against the NIST CAx-IF test models, files
 exported from Fusion, FreeCAD and Onshape, and OCCT's output. AP242 PMI
 (semantic GD&T) is P2.
+
+### As built (December 2026)
+
+The translator is our own crate, `c360-step` (no third-party STEP dependency): a
+streaming Part 21 parser and writer (`p21`), the entity mapping to a neutral B-rep
+exchange model (`read`, `write`, `brep`), and conversion to and from kernel solids
+(`topo`, with seam healing in `heal`).
+
+- Read: AP203, AP214, AP242. Products and names, assemblies (NAUO with
+  `ITEM_DEFINED_TRANSFORMATION`, `MAPPED_ITEM`), units (SI prefixes, inch, foot,
+  degree), surface colours (`STYLED_ITEM`), manifold and faceted B-reps, voids, shell
+  based surface models. Geometry: lines, circles, ellipses, B-spline curves and
+  surfaces (rational, unclamped and periodic knot vectors are clamped), planes,
+  cylinders, cones, spheres, tori, surfaces of linear extrusion and revolution (mapped
+  to analytic surfaces when they are one), trimmed and surface curves.
+- STEP has no parameter-space curves; every coedge on a curved face gets a p-curve fitted
+  from projected samples, and faces that other systems write without seams (full
+  spheres and tori, cylinder bands, caps, spheres with holes) get seams first.
+- Write: AP242 (default) or AP214, in mm, µm, cm, m, inch or foot; one product with one
+  manifold solid per body; colours and assemblies are supported by the writer.
+- In the app: File › Import STEP adds an `Import` timeline feature that keeps the
+  bodies as STEP text inside the design (regenerated from it, so the `.c360` file does
+  not depend on the original); File › Export offers STEP (AP242) and STEP (AP214).
+  Both default to Z up (rotated to and from the app's Y up), with Y up available.
+- Not yet: PMI, layers, OFFSET_CURVE/OFFSET_SURFACE, colours and assembly structure of
+  imported files inside a design (bodies are flattened into one feature and drawn in the
+  default colour), and some faces from files with loose tolerances.
+
+Checked: FreeCAD 1.0.2 reads our STEP of each of 17 test parts and assemblies with the
+same volume and area as its own file to 9 significant digits (`tests/step.rs` keeps six
+FreeCAD-written fixtures). Onshape and Fusion 360 have not been checked yet (both need
+an account).
 
 ## STL
 
