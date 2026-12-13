@@ -206,6 +206,42 @@ pub enum ProjectedCurve {
     },
 }
 
+impl ProjectedCurve {
+    /// Whether `self` and `other` are the same curve on the sketch plane (a line in
+    /// either direction), within `tol` mm.
+    pub fn same_as(&self, other: &ProjectedCurve, tol: f64) -> bool {
+        let eq = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).hypot(a[1] - b[1]) <= tol;
+        match (*self, *other) {
+            (Self::Line { start: a, end: b }, Self::Line { start: c, end: d }) => {
+                (eq(a, c) && eq(b, d)) || (eq(a, d) && eq(b, c))
+            }
+            (
+                Self::Arc {
+                    center: a,
+                    start: b,
+                    end: c,
+                },
+                Self::Arc {
+                    center: d,
+                    start: e,
+                    end: f,
+                },
+            ) => eq(a, d) && eq(b, e) && eq(c, f),
+            (
+                Self::Circle {
+                    center: a,
+                    radius: r,
+                },
+                Self::Circle {
+                    center: b,
+                    radius: s,
+                },
+            ) => eq(a, b) && (r - s).abs() <= tol,
+            _ => false,
+        }
+    }
+}
+
 /// A body edge projected onto the sketch plane (Project): regeneration moves the curve's
 /// points, and a circle's radius, to where the edge projects now.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -276,10 +312,36 @@ impl SketchData {
         curve
     }
 
-    /// Move projected curve `curve` to `at`. False when it is a different kind of curve.
-    pub fn move_projection(&mut self, curve: SketchEntityId, at: &ProjectedCurve) -> bool {
+    /// Where projected curve `curve` is stored now.
+    pub fn projected_curve(&self, curve: SketchEntityId) -> Option<ProjectedCurve> {
+        let at = |p: SketchEntityId| self.point(p).map(|p| [p.x, p.y]);
+        Some(match self.curve(curve)? {
+            SketchCurve::Line { start, end } => ProjectedCurve::Line {
+                start: at(*start)?,
+                end: at(*end)?,
+            },
+            SketchCurve::Arc { center, start, end } => ProjectedCurve::Arc {
+                center: at(*center)?,
+                start: at(*start)?,
+                end: at(*end)?,
+            },
+            SketchCurve::Circle { center, radius } => ProjectedCurve::Circle {
+                center: at(*center)?,
+                radius: *radius,
+            },
+            SketchCurve::Spline { .. } => return None,
+        })
+    }
+
+    /// Move projected curve `curve` to `at`. Fails when the curve is gone or is a
+    /// different kind of curve.
+    pub fn move_projection(
+        &mut self,
+        curve: SketchEntityId,
+        at: &ProjectedCurve,
+    ) -> Result<(), String> {
         let Some(SketchEntity::Curve { curve: c, .. }) = self.entities.get_mut(&curve) else {
-            return false;
+            return Err("its sketch curve is gone".into());
         };
         let moves: Vec<(SketchEntityId, [f64; 2])> = match (c, *at) {
             (SketchCurve::Line { start, end }, ProjectedCurve::Line { start: a, end: b }) => {
@@ -303,12 +365,12 @@ impl SketchData {
                 *radius = r;
                 vec![(*center, c0)]
             }
-            _ => return false,
+            _ => return Err("its edge changed shape".into()),
         };
         for (p, at) in moves {
             self.set_point(p, at);
         }
-        true
+        Ok(())
     }
 
     /// Add a line between two new points; returns the line id.

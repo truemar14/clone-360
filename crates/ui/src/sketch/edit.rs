@@ -39,6 +39,11 @@ pub fn edit_sketch<T>(
     let params_before: BTreeSet<_> = data.parameters().into_iter().collect();
     doc.transaction(label, |doc| {
         let value = f(doc, &mut data).map_err(ModelError::Invalid)?;
+        // Check the edit against projected edges where the model has them now, as shown;
+        // writing back then stores those positions.
+        if let Some(moved) = regen.update_projections(&data, &frame, &mut Vec::new()) {
+            data = moved;
+        }
         let values: Vec<Option<f64>> = data
             .dimensions
             .iter()

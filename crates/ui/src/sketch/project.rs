@@ -35,16 +35,29 @@ impl SketchSession {
             };
             match project_edge(&b.solid, edge, &frame) {
                 Ok(at) => adds.push((r, at)),
-                Err(m) => skipped = Some(m),
+                Err(m) => skipped = Some(m.to_lowercase()),
             }
         }
         if adds.is_empty() {
             *cx.message = Some(skipped.unwrap_or_else(|| "Nothing to project".into()));
             return;
         }
-        // Each edge is projected once.
+        // Each edge is projected once, and two edges landing on the same curve (the top
+        // and bottom of a face square to the sketch) give one.
         if let Some(data) = self.data(cx.document) {
-            adds.retain(|(r, _)| !data.projections.iter().any(|p| p.edge == *r));
+            let mut taken: Vec<_> = data
+                .projections
+                .iter()
+                .filter_map(|p| data.projected_curve(p.curve))
+                .collect();
+            adds.retain(|(r, at)| {
+                let fresh = !data.projections.iter().any(|p| p.edge == *r)
+                    && !taken.iter().any(|t| t.same_as(at, 1e-6));
+                if fresh {
+                    taken.push(*at);
+                }
+                fresh
+            });
         }
         if adds.is_empty() {
             *cx.message = Some("That is already projected".into());

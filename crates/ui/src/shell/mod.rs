@@ -1319,6 +1319,121 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn projected_edges_merge_and_follow_the_model_through_edits() {
+        use c360_model::sketch::ProjectedCurve;
+        let ctx = egui::Context::default();
+        let mut shell = Shell::new(box_document(), "Box");
+        let height = match &shell
+            .document
+            .feature(shell.document.timeline()[1])
+            .unwrap()
+            .feature
+            .kind
+        {
+            c360_model::FeatureKind::Extrude(e) => match e.extent {
+                c360_model::feature::ExtrudeExtent::Distance { distance } => distance,
+                _ => unreachable!(),
+            },
+            _ => unreachable!(),
+        };
+        // Sketch on the front (XY) plane; the box's side face at x = 40 is square to it.
+        shell.selection.pick(
+            EntityRef::new(
+                EntityKind::Construction,
+                crate::design::origin_node(crate::design::OriginItem::Plane(
+                    c360_model::naming::OriginPlane::XY,
+                )),
+            ),
+            PickMode::Replace,
+        );
+        shell.run_id(&ctx, "sketch_project");
+        let feature = shell.sketch.as_ref().unwrap().feature;
+        let body = &shell.regen.bodies[0];
+        let (face, _) = body
+            .solid
+            .faces()
+            .find(|(f, data)| match body.solid.face_surface(*f) {
+                Some(c360_topology::geom::FaceSurface::Plane(p)) => {
+                    let z = if data.same_sense {
+                        p.frame.z
+                    } else {
+                        -p.frame.z
+                    };
+                    z.x > 0.999
+                }
+                _ => false,
+            })
+            .unwrap();
+        let side = crate::design::topo_ref(EntityKind::Face, body.id, face.index());
+        let mut message = None;
+        let mut session = shell.sketch.take().unwrap();
+        session.project(
+            side,
+            &mut SketchContext {
+                document: &mut shell.document,
+                regen: &shell.regen,
+                message: &mut message,
+            },
+        );
+        shell.sketch = Some(session);
+        shell.sync();
+        assert!(
+            message.as_deref().is_some_and(|m| m.contains("left out")),
+            "{message:?}"
+        );
+        let data = |shell: &Shell| match &shell.document.feature(feature).unwrap().feature.kind {
+            c360_model::FeatureKind::Sketch(d) => d.clone(),
+            _ => unreachable!(),
+        };
+        let d = data(&shell);
+        assert_eq!(
+            d.projections.len(),
+            1,
+            "the two vertical edges give one line"
+        );
+        let line_at = |d: &c360_model::sketch::SketchData, h: f64| {
+            let at = d.projected_curve(d.projections[0].curve).unwrap();
+            let want = ProjectedCurve::Line {
+                start: [40.0, 0.0],
+                end: [40.0, h],
+            };
+            at.same_as(&want, 1e-9)
+        };
+        assert!(line_at(&d, 10.0));
+
+        // The box grows: the shown line follows, and the next sketch edit stores it.
+        shell
+            .document
+            .set_parameter_expression(height, "15 mm")
+            .unwrap();
+        shell.sync();
+        let g = &shell.regen.sketches[&feature];
+        let shown = g.point(match d.curve(d.projections[0].curve) {
+            Some(c360_model::sketch::SketchCurve::Line { start, end }) => {
+                if d.point(*start).unwrap().y > 5.0 {
+                    *start
+                } else {
+                    *end
+                }
+            }
+            _ => unreachable!(),
+        });
+        assert!((shown.unwrap().y - 15.0).abs() < 1e-9, "{shown:?}");
+        crate::sketch::edit_sketch(
+            &mut shell.document,
+            &shell.regen,
+            feature,
+            "Point",
+            |_, d| {
+                d.add_point(5.0, 5.0);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(line_at(&data(&shell), 15.0));
+    }
+
+    #[test]
     fn create_sketch_on_a_selected_plane_opens_sketch_mode() {
         use crate::design::{OriginItem, origin_node};
         use c360_model::naming::OriginPlane;

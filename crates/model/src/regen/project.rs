@@ -6,7 +6,7 @@ use c360_core_math::{Frame3, Point3};
 use c360_topology::geom::EdgeCurve;
 use c360_topology::{EdgeId, Solid};
 
-use super::Regen;
+use super::{Regen, Regeneration};
 use crate::sketch::{ProjectedCurve, SketchData};
 
 /// Where edge `edge` of `solid` lands on the sketch plane `frame`, projecting along the
@@ -54,11 +54,11 @@ pub fn project_edge(solid: &Solid, edge: EdgeId, frame: &Frame3) -> Result<Proje
     }
 }
 
-impl Regen<'_> {
-    /// `data` with each projected edge moved to where it projects onto `frame` now, or
-    /// `None` when it has no projections. An edge that is gone or no longer projects
-    /// keeps its last position, with a warning.
-    pub(super) fn update_projections(
+impl Regeneration {
+    /// `data` with each projected edge moved to where it projects onto `frame` in this
+    /// regeneration, or `None` when it has no projections. An edge that is gone or no
+    /// longer projects stays where the sketch stores it, with a warning.
+    pub fn update_projections(
         &self,
         data: &SketchData,
         frame: &Frame3,
@@ -70,25 +70,32 @@ impl Regen<'_> {
         let mut out = data.clone();
         for (i, p) in data.projections.iter().enumerate() {
             let moved = self
-                .out
                 .resolve_edge(&p.edge)
                 .ok_or_else(|| "its edge no longer exists".to_string())
                 .and_then(|(body, edge, _)| {
-                    let solid = &self.out.body(body).ok_or("its body is gone")?.solid;
+                    let solid = &self.body(body).ok_or("its body is gone")?.solid;
                     project_edge(solid, edge, frame).map_err(|e| e.to_lowercase())
                 })
-                .and_then(|at| {
-                    out.move_projection(p.curve, &at)
-                        .then_some(())
-                        .ok_or_else(|| "its edge changed shape".to_string())
-                });
+                .and_then(|at| out.move_projection(p.curve, &at));
             if let Err(e) = moved {
                 warnings.push(format!(
-                    "projected edge {} keeps its last position: {e}",
+                    "projected edge {} stays where it was stored: {e}",
                     i + 1
                 ));
             }
         }
         Some(out)
+    }
+}
+
+impl Regen<'_> {
+    /// [`Regeneration::update_projections`] against the model built so far.
+    pub(super) fn update_projections(
+        &self,
+        data: &SketchData,
+        frame: &Frame3,
+        warnings: &mut Vec<String>,
+    ) -> Option<SketchData> {
+        self.out.update_projections(data, frame, warnings)
     }
 }
