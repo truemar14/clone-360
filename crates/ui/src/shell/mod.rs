@@ -343,6 +343,20 @@ impl Shell {
         }
     }
 
+    /// Activate the component of a browser row (the root row activates the root).
+    pub fn activate_component_row(&mut self, ctx: &egui::Context, id: crate::design::NodeId) {
+        let component = match crate::design::node_occurrence(id) {
+            Some(occ) => self.document.occurrence(occ).map(|o| o.component),
+            None if id == crate::design::node::ROOT => Some(self.document.root_component()),
+            None => None,
+        };
+        let Some(component) = component else { return };
+        if let Err(e) = self.document.set_active_component(component) {
+            self.notify(ctx, crate::design::sentence(&e.to_string()));
+        }
+        self.refresh_view();
+    }
+
     /// Run a document edit; on failure, show the error in the status bar.
     pub fn edit_document(
         &mut self,
@@ -480,7 +494,8 @@ impl Shell {
             .map(|(f, p)| (*f, *p))
             .collect();
         self.plane_pick = Some(
-            PlanePick::new(extent, self.document.root_component()).with_construction(construction),
+            PlanePick::new(extent, self.document.active_component())
+                .with_construction(construction),
         );
         // A leftover message would hide the "select a plane" prompt.
         self.message = None;
@@ -511,7 +526,7 @@ impl Shell {
     fn start_sketch(&mut self, ctx: &egui::Context, plane: c360_model::PlaneRef) {
         self.cancel_active();
         self.plane_pick = None;
-        let component = self.document.root_component();
+        let component = self.document.active_component();
         let result = self.document.add_feature(c360_model::Feature {
             name: String::new(),
             component,
@@ -1026,18 +1041,33 @@ impl Shell {
             .filter_map(|e| crate::design::node_feature(e.id))
             .filter(|f| self.document.feature(*f).is_some())
             .collect();
-        let skipped = targets.len() - features.len();
+        // Components delete their occurrence (and an unused component definition).
+        let occurrences: Vec<_> = targets
+            .iter()
+            .filter_map(|e| crate::design::component_occurrence(*e))
+            .collect();
+        let skipped = targets.len() - features.len() - occurrences.len();
         let result = self.document.transaction("Delete", |doc| {
-            features.iter().try_for_each(|f| doc.delete_feature(*f))
+            features.iter().try_for_each(|f| doc.delete_feature(*f))?;
+            occurrences.iter().try_for_each(|o| {
+                // A parent deleted first takes its children with it.
+                if doc.occurrence(*o).is_some() {
+                    doc.delete_occurrence(*o)
+                } else {
+                    Ok(())
+                }
+            })
         });
         self.selection.clear();
         self.sync();
         let text = match result {
             Err(e) => e.to_string(),
-            Ok(()) if skipped == 0 => format!("Deleted {} item(s)", features.len()),
+            Ok(()) if skipped == 0 => {
+                format!("Deleted {} item(s)", features.len() + occurrences.len())
+            }
             Ok(()) => format!(
                 "Deleted {} item(s); {skipped} can only be removed by deleting their feature in the timeline",
-                features.len()
+                features.len() + occurrences.len()
             ),
         };
         self.notify(ctx, text);

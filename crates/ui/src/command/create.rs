@@ -167,6 +167,16 @@ pub struct CreateCommand {
 }
 
 impl CreateCommand {
+    /// Whether the Operation is New Component.
+    fn new_component(&self) -> bool {
+        let field = match self.kind {
+            CreateType::Sweep => sw::OPERATION,
+            CreateType::Loft => lo::OPERATION,
+            _ => return false,
+        };
+        self.form.choice(field) == super::assemble::NEW_COMPONENT
+    }
+
     /// A new feature of `kind`.
     pub fn new(spec: &'static CommandSpec, kind: CreateType) -> Self {
         Self {
@@ -746,7 +756,7 @@ impl CreateCommand {
                 .document
                 .add_feature(Feature {
                     name: String::new(),
-                    component: cx.document.root_component(),
+                    component: cx.document.active_component(),
                     kind,
                 })
                 .map(|id| {
@@ -838,7 +848,7 @@ fn plane_ref(e: EntityRef, doc: &Document, regen: &Regeneration) -> Option<Plane
     }
     if let Some(OriginItem::Plane(plane)) = design::origin_item(e.id) {
         return Some(PlaneRef::Origin {
-            component: doc.root_component(),
+            component: doc.active_component(),
             plane,
         });
     }
@@ -947,6 +957,12 @@ impl Command for CreateCommand {
         }
         self.validate(cx.design)?;
         self.drop_unused_params(cx.document);
+        if self.new_component()
+            && let Some(id) = self.preview
+            && let Err(e) = super::assemble::into_new_component(cx.document, id)
+        {
+            return Err(CommandError::Unavailable(sentence(&e.to_string())));
+        }
         if let Some(marker) = self.restore_marker.take() {
             let _ = cx
                 .document

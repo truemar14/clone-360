@@ -136,8 +136,68 @@ fn p3(p: [f64; 3]) -> Point3 {
     Point3::new(p[0], p[1], p[2])
 }
 
-/// Measure one entity. `name` gives browser names of bodies and features.
+impl Shape {
+    /// The shape moved by a rigid motion.
+    fn moved(&self, xf: &c360_core_math::Rigid3) -> Self {
+        match self {
+            Self::Point(p) => Self::Point(xf * p),
+            Self::Polyline(ps) => Self::Polyline(ps.iter().map(|p| xf * p).collect()),
+            Self::Triangles(ts) => Self::Triangles(ts.iter().map(|t| t.map(|p| xf * p)).collect()),
+            Self::Plane { origin, normal } => Self::Plane {
+                origin: xf * origin,
+                normal: xf * normal,
+            },
+            Self::Line { origin, direction } => Self::Line {
+                origin: xf * origin,
+                direction: xf * direction,
+            },
+        }
+    }
+}
+
+impl Measured {
+    /// The measurement of the same entity moved by a rigid motion (another placed copy
+    /// of its component).
+    fn moved(mut self, xf: &c360_core_math::Rigid3) -> Self {
+        self.shape = self.shape.moved(xf);
+        for (_, q) in &mut self.facts {
+            match q {
+                Quantity::Point(p) => *p = xf * *p,
+                Quantity::Direction(d) => *d = xf * *d,
+                _ => {}
+            }
+        }
+        self.normal = self.normal.map(|n| xf * n);
+        self.direction = self.direction.map(|d| xf * d);
+        self
+    }
+}
+
+/// Measure one entity. `name` gives browser names of bodies and features. A pick on
+/// another placed copy of a component is measured where that copy is.
 pub fn measure(
+    entity: EntityRef,
+    regen: &Regeneration,
+    kernel: &dyn ModelingKernel,
+    cache: &mut MeshCache,
+    name: impl Fn(EntityRef) -> String,
+) -> Option<Measured> {
+    let measured = measure_stored(entity, regen, kernel, cache, name)?;
+    if entity.instance == 0 {
+        return Some(measured);
+    }
+    let body = match entity.kind {
+        EntityKind::Body => design::node_body(entity.id),
+        _ => design::topo_of(entity).map(|(b, _)| b),
+    }?;
+    let component = regen
+        .body(body)
+        .map(|b| b.component)
+        .or_else(|| regen.mesh(body).map(|m| m.component))?;
+    Some(measured.moved(&regen.instance_offset(component, entity.instance as usize)))
+}
+
+fn measure_stored(
     entity: EntityRef,
     regen: &Regeneration,
     kernel: &dyn ModelingKernel,

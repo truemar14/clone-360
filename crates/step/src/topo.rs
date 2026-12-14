@@ -400,6 +400,111 @@ pub fn bodies_from_exchange(b: &BrepExchange) -> ImportResult {
     result
 }
 
+/// One product of an assembly read for import: its own bodies, in its own coordinates.
+#[derive(Debug, Clone, Default)]
+pub struct ImportedPart {
+    /// The product's name.
+    pub name: String,
+    /// Bodies that converted, in the product's coordinates.
+    pub bodies: Vec<ImportedBody>,
+}
+
+/// One placement of a product inside another.
+#[derive(Debug, Clone)]
+pub struct ImportedOccurrence {
+    /// Index of the containing product in [`AssemblyImport::parts`].
+    pub parent: usize,
+    /// Index of the placed product.
+    pub child: usize,
+    /// Maps child coordinates into parent coordinates.
+    pub placement: Rigid3,
+    /// Instance name from the file.
+    pub name: String,
+}
+
+/// A STEP file's product structure with each product's bodies converted once, for
+/// importing it as components (each product a component, each placement an occurrence).
+#[derive(Debug, Clone, Default)]
+pub struct AssemblyImport {
+    /// Products, indexed like the file's.
+    pub parts: Vec<ImportedPart>,
+    /// Placements of products in products.
+    pub occurrences: Vec<ImportedOccurrence>,
+    /// Products nothing places (the top-level assemblies or parts).
+    pub roots: Vec<usize>,
+    /// Bodies that could not be converted, and why.
+    pub warnings: Vec<String>,
+}
+
+impl AssemblyImport {
+    /// Whether the file is an assembly (some product places another).
+    pub fn is_assembly(&self) -> bool {
+        !self.occurrences.is_empty()
+    }
+}
+
+/// Read the product structure of `b`, converting each product's bodies once. Files
+/// without products give one unnamed part holding every solid.
+pub fn assembly_from_exchange(b: &BrepExchange) -> AssemblyImport {
+    let mut out = AssemblyImport::default();
+    let convert = |sid: SolidId, product_name: &str, out: &mut AssemblyImport| {
+        let solid = &b.solids[sid.index()];
+        let base = if !solid.name.is_empty() {
+            solid.name.clone()
+        } else if !product_name.is_empty() {
+            product_name.to_string()
+        } else {
+            "Body".into()
+        };
+        match solid_from_exchange(b, sid) {
+            Ok(topo) => Some(ImportedBody {
+                name: base,
+                solid: topo,
+                color: solid.color.or_else(|| first_face_color(b, solid)),
+            }),
+            Err(e) => {
+                out.warnings.push(format!("{base} was not imported: {e}"));
+                None
+            }
+        }
+    };
+    if b.products.is_empty() {
+        let mut part = ImportedPart::default();
+        for i in 0..b.solids.len() {
+            if let Some(body) = convert(SolidId(i as u32), "", &mut out) {
+                part.bodies.push(body);
+            }
+        }
+        out.parts.push(part);
+        out.roots.push(0);
+        return out;
+    }
+    for product in &b.products {
+        let mut part = ImportedPart {
+            name: product.name.clone(),
+            bodies: Vec::new(),
+        };
+        for s in &product.solids {
+            if let Some(body) = convert(*s, &product.name, &mut out) {
+                part.bodies.push(body);
+            }
+        }
+        out.parts.push(part);
+    }
+    out.occurrences = b
+        .occurrences
+        .iter()
+        .map(|o| ImportedOccurrence {
+            parent: o.parent.index(),
+            child: o.child.index(),
+            placement: o.placement,
+            name: o.name.clone(),
+        })
+        .collect();
+    out.roots = b.root_products().iter().map(|p| p.index()).collect();
+    out
+}
+
 fn first_face_color(b: &BrepExchange, s: &Solid) -> Option<Rgb> {
     let shells: Vec<ShellId> = match &s.kind {
         SolidKind::Manifold { outer, .. } => vec![*outer],

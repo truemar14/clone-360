@@ -118,6 +118,14 @@ pub struct DocumentData {
     /// object keys must be strings and [`BodyId`] is a struct.
     #[serde(default, with = "body_name_pairs")]
     pub body_names: BTreeMap<BodyId, String>,
+    /// Bodies moved out of the component of the feature that made them (New Component
+    /// from bodies, Create Components from Bodies), as `{body, component}` pairs.
+    #[serde(default, with = "body_component_pairs")]
+    pub body_components: BTreeMap<BodyId, ComponentId>,
+    /// The component new features go into (Fusion's activated component); `None` or a
+    /// component that no longer exists means the root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_component: Option<ComponentId>,
     /// Id allocator, saved so ids stay unique after reload.
     pub ids: IdAllocator,
 }
@@ -150,6 +158,37 @@ mod body_name_pairs {
     }
 }
 
+mod body_component_pairs {
+    use std::collections::BTreeMap;
+
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    use crate::ids::{BodyId, ComponentId};
+
+    #[derive(Serialize, Deserialize)]
+    struct Pair {
+        body: BodyId,
+        component: ComponentId,
+    }
+
+    pub(super) fn serialize<S: Serializer>(
+        map: &BTreeMap<BodyId, ComponentId>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(
+            map.iter()
+                .map(|(&body, &component)| Pair { body, component }),
+        )
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<BTreeMap<BodyId, ComponentId>, D::Error> {
+        let pairs = Vec::<Pair>::deserialize(deserializer)?;
+        Ok(pairs.into_iter().map(|p| (p.body, p.component)).collect())
+    }
+}
+
 impl DocumentData {
     fn new() -> Self {
         let mut ids = IdAllocator::default();
@@ -162,6 +201,8 @@ impl DocumentData {
             timeline: Vec::new(),
             marker: 0,
             body_names: BTreeMap::new(),
+            body_components: BTreeMap::new(),
+            active_component: None,
             ids,
         }
     }
@@ -613,6 +654,153 @@ impl Document {
         })
     }
 
+    /// The component new features go into: the activated component, or the root.
+    pub fn active_component(&self) -> ComponentId {
+        self.data
+            .active_component
+            .filter(|c| self.data.components.contains(*c))
+            .unwrap_or_else(|| self.data.components.root())
+    }
+
+    /// Activate a component, as Fusion's browser radio button does. Activation is saved
+    /// with the design but is not an undoable edit, and does not change the revision.
+    pub fn set_active_component(&mut self, id: ComponentId) -> Result<(), ModelError> {
+        if !self.data.components.contains(id) {
+            return Err(ComponentError::NotFound(id).into());
+        }
+        self.data.active_component = (id != self.data.components.root()).then_some(id);
+        Ok(())
+    }
+
+    /// The component a body belongs to: the one it was moved to, or its feature's.
+    pub fn body_component(&self, body: BodyId) -> Option<ComponentId> {
+        self.data
+            .body_components
+            .get(&body)
+            .copied()
+            .filter(|c| self.data.components.contains(*c))
+            .or_else(|| self.feature(body.feature).map(|n| n.feature.component))
+    }
+
+    /// Place another occurrence of an existing component inside `parent` (Copy and
+    /// Paste, Insert of a component already in the design).
+    pub fn add_occurrence(
+        &mut self,
+        parent: ComponentId,
+        component: ComponentId,
+        placement: Placement,
+    ) -> Result<OccurrenceId, ModelError> {
+        if component == self.data.components.root() {
+            return Err(ComponentError::Root.into());
+        }
+        if !self.data.components.contains(component) {
+            return Err(ComponentError::NotFound(component).into());
+        }
+        let mut parent_def = self
+            .data
+            .components
+            .get(parent)
+            .ok_or(ComponentError::NotFound(parent))?
+            .clone();
+        let occ = self.data.ids.occurrence();
+        parent_def.occurrences.push(Occurrence {
+            id: occ,
+            component,
+            placement,
+            grounded: false,
+            visible: true,
+        });
+        self.apply(
+            "Paste component",
+            Change::ReplaceComponent(Box::new(parent_def)),
+        )?;
+        Ok(occ)
+    }
+
+    /// Create a component inside `parent` and move `bodies` into it. The new occurrence
+    /// sits where the bodies' current component sits, so nothing moves on screen.
+    pub fn new_component_from_bodies(
+        &mut self,
+        parent: ComponentId,
+        name: &str,
+        bodies: &[BodyId],
+        placement: Placement,
+    ) -> Result<(ComponentId, OccurrenceId), ModelError> {
+        self.transaction("New component", |doc| {
+            let (id, occ) = doc.add_component(parent, name)?;
+            if placement != Placement::IDENTITY {
+                doc.set_occurrence_placement(occ, placement)?;
+            }
+            for &body in bodies {
+                doc.apply(
+                    "New component",
+                    Change::SetBodyComponent {
+                        body,
+                        component: Some(id),
+                    },
+                )?;
+            }
+            Ok((id, occ))
+        })
+    }
+
+    /// Move a body into another component (or, with `None`, back to its feature's).
+    pub fn set_body_component(
+        &mut self,
+        body: BodyId,
+        component: Option<ComponentId>,
+    ) -> Result<(), ModelError> {
+        self.apply("Move body", Change::SetBodyComponent { body, component })
+    }
+
+    /// Ground or unground an occurrence: a grounded occurrence never moves with joints
+    /// or drags.
+    pub fn set_occurrence_grounded(
+        &mut self,
+        occ: OccurrenceId,
+        grounded: bool,
+    ) -> Result<(), ModelError> {
+        self.edit_occurrence(occ, if grounded { "Ground" } else { "Unground" }, |o| {
+            o.grounded = grounded;
+        })
+    }
+
+    /// Show or hide an occurrence.
+    pub fn set_occurrence_visible(
+        &mut self,
+        occ: OccurrenceId,
+        visible: bool,
+    ) -> Result<(), ModelError> {
+        self.edit_occurrence(occ, "Show/hide component", |o| o.visible = visible)
+    }
+
+    /// The occurrence with id `occ`.
+    pub fn occurrence(&self, occ: OccurrenceId) -> Option<&Occurrence> {
+        let (parent, i) = self.data.components.find_occurrence(occ)?;
+        self.data.components.get(parent)?.occurrences.get(i)
+    }
+
+    fn edit_occurrence(
+        &mut self,
+        occ: OccurrenceId,
+        label: &str,
+        f: impl FnOnce(&mut Occurrence),
+    ) -> Result<(), ModelError> {
+        let (parent, index) = self
+            .data
+            .components
+            .find_occurrence(occ)
+            .ok_or(ComponentError::OccurrenceNotFound(occ))?;
+        let mut def = self
+            .data
+            .components
+            .get(parent)
+            .expect("found above")
+            .clone();
+        f(&mut def.occurrences[index]);
+        self.apply(label, Change::ReplaceComponent(Box::new(def)))
+    }
+
     /// Rename a component.
     pub fn rename_component(&mut self, id: ComponentId, name: &str) -> Result<(), ModelError> {
         let mut def = self
@@ -672,7 +860,12 @@ impl Document {
                 .data
                 .features
                 .values()
-                .any(|n| n.feature.component == removed.component);
+                .any(|n| n.feature.component == removed.component)
+                || doc
+                    .data
+                    .body_components
+                    .values()
+                    .any(|c| *c == removed.component);
             if !still_placed && !has_features {
                 doc.apply(
                     "Delete component",

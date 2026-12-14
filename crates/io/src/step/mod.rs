@@ -4,6 +4,7 @@
 //! [`Exporter`] traits and converts between kernel bodies and [`ExchangeDocument`]s.
 
 use c360_step::topo::{self, BodyRef, ImportResult};
+pub use c360_step::topo::{AssemblyImport, ImportedOccurrence, ImportedPart};
 use c360_step::{Schema, StepError, StepUnit, WriteOptions};
 use c360_topology::Solid;
 
@@ -114,6 +115,12 @@ pub fn document_from_bodies(
         brep,
         ..Default::default()
     })
+}
+
+/// The product structure of an imported document, each product's bodies converted once
+/// in its own coordinates (for importing an assembly as components).
+pub fn assembly_from_document(document: &ExchangeDocument) -> topo::AssemblyImport {
+    topo::assembly_from_exchange(&document.brep)
 }
 
 /// Kernel bodies for every placed solid of an imported document; solids that cannot be

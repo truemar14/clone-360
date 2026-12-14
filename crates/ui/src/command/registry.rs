@@ -106,9 +106,13 @@ const SKETCH_GEOM: &[K] = &[K::SketchEntity, K::Vertex];
 const PATTERN_OBJECTS: &[K] = &[K::Body, K::Feature];
 /// Pattern directions: origin axes and sketch lines.
 const DIRECTION_AXIS: &[K] = &[K::Construction, K::SketchEntity];
-/// The operations of features that add or remove material (no New Component yet).
-const FEATURE_OPERATION: InputSpec =
-    choice("Operation", &["Join", "Cut", "Intersect", "New Body"], 3);
+/// The operations of features that add or remove material. New Component (index 4)
+/// builds a new body and moves the feature into a new component when the command ends.
+const FEATURE_OPERATION: InputSpec = choice(
+    "Operation",
+    &["Join", "Cut", "Intersect", "New Body", "New Component"],
+    3,
+);
 /// The sizes in [`c360_model::threads::SIZES`], in the same order.
 pub const THREAD_SIZES: &[&str] = &[
     "M1.6x0.35",
@@ -224,14 +228,14 @@ const COMMANDS: &[Builder] = &[
         feature(
             F::Component,
             &[
-                choice("Type", &["Standard", "Sheet Metal"], 0),
                 text("Name", "Component"),
+                sel("From Bodies", &[K::Body], 0, None),
                 toggle("Activate", true),
             ],
         ),
     )
     .promoted()
-    .tip("Creates a new empty component in the active design."),
+    .tip("Creates a component in the active component, empty or from the picked bodies."),
     spec(
         "create_sketch",
         "Create Sketch",
@@ -264,7 +268,7 @@ const COMMANDS: &[Builder] = &[
                 len("Distance 2", "10 mm"),
                 ang("Taper Angle", "0 deg"),
                 toggle("Flip", false),
-                choice("Operation", &["Join", "Cut", "Intersect", "New Body"], 3),
+                FEATURE_OPERATION,
             ],
         ),
     )
@@ -284,7 +288,7 @@ const COMMANDS: &[Builder] = &[
                 choice("Type", &["Full", "Angle", "Symmetric", "Two Sides"], 0),
                 ang("Angle", "90 deg"),
                 ang("Angle 2", "90 deg"),
-                choice("Operation", &["Join", "Cut", "Intersect", "New Body"], 3),
+                FEATURE_OPERATION,
             ],
         ),
     )
@@ -744,34 +748,19 @@ const COMMANDS: &[Builder] = &[
         feature(
             F::Move,
             &[
-                choice(
-                    "Move Object",
-                    &["Bodies", "Components", "Faces", "Sketch Objects"],
-                    0,
-                ),
-                many(
-                    "Objects",
-                    &[K::Body, K::Component, K::Face, K::SketchEntity],
-                ),
-                choice(
-                    "Move Type",
-                    &[
-                        "Free Move",
-                        "Translate",
-                        "Rotate",
-                        "Point to Point",
-                        "Point to Position",
-                    ],
-                    1,
-                ),
+                choice("Move Object", &["Bodies", "Components"], 0),
+                many("Objects", &[K::Body, K::Component]),
+                choice("Move Type", &["Translate", "Rotate"], 0),
                 len("X Distance", "0 mm"),
                 len("Y Distance", "0 mm"),
                 len("Z Distance", "0 mm"),
+                sel("Axis", AXIS, 0, Some(1)),
+                ang("Angle", "0 deg"),
                 toggle("Create Copy", false),
             ],
         ),
     )
-    .tip("Moves or copies bodies, components, faces or sketch objects."),
+    .tip("Moves or copies bodies or components by a distance or about an axis."),
     spec(
         "align",
         "Align",
@@ -850,6 +839,15 @@ const COMMANDS: &[Builder] = &[
         action(Action::ComputeAll),
     ),
     // ---------------------------------------------------------------- SOLID › ASSEMBLE
+    spec(
+        "create_components_from_bodies",
+        "Create Components from Bodies",
+        i::PACKAGE,
+        SOLID,
+        "ASSEMBLE",
+        feature(F::Component, &[many("Bodies", &[K::Body])]),
+    )
+    .tip("Turns each picked body into a component of its own."),
     spec(
         "joint",
         "Joint",

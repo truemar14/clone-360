@@ -39,5 +39,7 @@ pub use ids::{BodyId, ComponentId, FeatureId, OccurrenceId, ParamId, SketchEntit
 pub use import::{ImportFeature, ImportPayload, MeshData, StepBodies, StepData};
 pub use naming::{AxisRef, PlaneRef, PointRef, TopoRef};
 pub use params::{Parameter, ParameterTable};
-pub use regen::{Body, FeatureStatus, MeshBody, Regeneration, SketchGeometry, regenerate};
+pub use regen::{
+    Body, FeatureStatus, Instance, MeshBody, Regeneration, SketchGeometry, regenerate,
+};
 pub use units::{Dimension, Unit};
