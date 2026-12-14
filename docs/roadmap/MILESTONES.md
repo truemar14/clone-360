@@ -248,14 +248,14 @@ bill of materials, linked external components.
       slider, cylindrical, pin-slot, planar and ball. Picking joint origins
       snaps to edge centers, face centers and vertices, with flip and offset.
 - [x] As-built joint connects two components in their current position.
-- [ ] Joint limits (min, max, rest) stop motion at the limits.
-- [ ] Drag a jointed component with the mouse and it moves only along its
+- [x] Joint limits (min, max, rest) stop motion at the limits.
+- [x] Drag a jointed component with the mouse and it moves only along its
       free degrees of freedom; the rest of the mechanism follows.
 - [x] Drive Joints sets a joint angle or distance numerically.
 - [x] Motion Link couples two joints (gear ratio, rack and pinion).
-- [ ] Animate a joint and play it back in the viewport (motion study).
+- [x] Animate a joint and play it back in the viewport (motion study).
 - [x] Rigid Group locks several components together.
-- [ ] Enable contact between two components and they stop instead of
+- [x] Enable contact between two components and they stop instead of
       passing through each other while dragged.
 - [ ] Insert another native design as a linked component. Edit the source
       design, and the assembly offers to update to the new version.

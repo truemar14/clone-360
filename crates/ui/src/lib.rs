@@ -68,6 +68,8 @@ pub struct Clone360App {
     viewport: ViewportPanel,
     scene: SceneSync,
     ctx: egui::Context,
+    /// The scene epoch and selection state the viewport's draggable set was built for.
+    draggable_for: Option<(u64, bool)>,
 }
 
 impl Clone360App {
@@ -92,7 +94,28 @@ impl Clone360App {
             viewport: ViewportPanel::new(render_state),
             scene: SceneSync::default(),
             ctx: cc.egui_ctx.clone(),
+            draggable_for: None,
         })
+    }
+
+    /// Move a component with a left drag in the viewport.
+    fn handle_drag(&mut self, drag: viewport::BodyDrag) {
+        use c360_core_math::{Point3, Vector3};
+        let point = |p: c360_render::glam::DVec3| Point3::new(p.x, p.y, p.z);
+        let vector = |v: c360_render::glam::DVec3| Vector3::new(v.x, v.y, v.z);
+        match drag {
+            viewport::BodyDrag::Start { hit, forward } => {
+                if let Some(e) = self.scene.entity(hit.item, SelectionFilter::ALL) {
+                    self.shell.begin_drag(e, point(hit.point), vector(forward));
+                }
+            }
+            viewport::BodyDrag::Move {
+                ray: (origin, direction),
+            } => {
+                self.shell.drag_to(point(origin), vector(direction));
+            }
+            viewport::BodyDrag::End => self.shell.end_drag(Some(&self.ctx)),
+        }
     }
 
     /// The document being edited.
@@ -360,6 +383,27 @@ impl eframe::App for Clone360App {
                 .shell
                 .active_command()
                 .is_none_or(|c| c.window_selection());
+        // Components that a left drag moves, and the joint animation.
+        let key = (self.shell.scene_epoch(), self.viewport.window_select);
+        if self.draggable_for != Some(key) {
+            self.draggable_for = Some(key);
+            self.viewport.draggable = if key.1 {
+                self.scene.draggable(&self.shell)
+            } else {
+                Default::default()
+            };
+        }
+        if self.shell.animating() {
+            let dt = ui.input(|i| f64::from(i.stable_dt));
+            self.shell.tick_motion(dt);
+            ui.ctx().request_repaint();
+        }
+        if self
+            .scene
+            .apply_motion(&mut self.viewport.scene_mut(), &self.shell)
+        {
+            ui.ctx().request_repaint();
+        }
         let shell = &mut self.shell;
         let panel = &mut self.viewport;
         let scene = &self.scene;
@@ -399,6 +443,10 @@ impl eframe::App for Clone360App {
                 response
             });
         let response = viewport.inner;
+        if let Some(drag) = response.drag {
+            self.handle_drag(drag);
+            ui.ctx().request_repaint();
+        }
         if let Some((hit, toggle)) = response.click
             && !self.shell.sketch_owns_viewport()
         {

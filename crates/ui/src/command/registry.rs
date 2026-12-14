@@ -877,6 +877,7 @@ const COMMANDS: &[Builder] = &[
                 toggle("Flip", false),
                 text("Minimum", ""),
                 text("Maximum", ""),
+                text("Rest", ""),
             ],
         ),
     )
@@ -960,6 +961,30 @@ const COMMANDS: &[Builder] = &[
         ),
     )
     .tip("Couples two joints: gears, rack and pinion, lead screws."),
+    spec(
+        "animate_joint",
+        "Animate Joint",
+        i::PLAY,
+        SOLID,
+        "ASSEMBLE",
+        action(Action::AnimateJoint),
+    )
+    .tip("Plays the selected joint's motion back and forth; Esc stops it."),
+    spec(
+        "contact_set",
+        "New Contact Set",
+        i::STACK,
+        SOLID,
+        "ASSEMBLE",
+        feature(
+            F::Joint,
+            &[
+                sel("Components", &[K::Component], 2, None),
+                toggle("Include Child Components", true),
+            ],
+        ),
+    )
+    .tip("Stops the picked components from passing through each other when dragged or animated."),
     // ---------------------------------------------------------------- CONSTRUCT
     spec(
         "offset_plane",

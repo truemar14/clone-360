@@ -12,7 +12,9 @@ use serde::{Deserialize, Serialize};
 use crate::component::Placement;
 use crate::ids::{BodyId, ComponentId, FeatureId, ParamId, SketchEntityId};
 use crate::import::{ImportFeature, ImportPayload};
-use crate::joint::{JointFeature, JointOriginFeature, MotionLinkFeature, RigidGroupFeature};
+use crate::joint::{
+    ContactSetFeature, JointFeature, JointOriginFeature, MotionLinkFeature, RigidGroupFeature,
+};
 use crate::naming::{AxisRef, PlaneRef, PointRef, TopoRef};
 use crate::sketch::{ProfileRef, SketchData};
 use crate::units::Dimension;
@@ -662,6 +664,8 @@ pub enum FeatureKind {
     RigidGroup(RigidGroupFeature),
     /// Two joint motions coupled at a ratio.
     MotionLink(MotionLinkFeature),
+    /// Components that may not pass through each other.
+    ContactSet(ContactSetFeature),
 }
 
 impl FeatureKind {
@@ -696,6 +700,7 @@ impl FeatureKind {
             FeatureKind::JointOrigin(_) => "JointOrigin",
             FeatureKind::RigidGroup(_) => "RigidGroup",
             FeatureKind::MotionLink(_) => "MotionLink",
+            FeatureKind::ContactSet(_) => "ContactSet",
         }
     }
 }
@@ -1007,7 +1012,7 @@ impl Feature {
                     c.length(off);
                 }
             }
-            FeatureKind::RigidGroup(_) => {}
+            FeatureKind::RigidGroup(_) | FeatureKind::ContactSet(_) => {}
             FeatureKind::MotionLink(l) => {
                 c.features.insert(l.first.joint);
                 c.features.insert(l.second.joint);

@@ -21,6 +21,7 @@ mod browser;
 mod command_dialog;
 mod dialogs;
 mod exchange;
+pub mod motion;
 mod navbar;
 mod palette;
 mod side_panels;
@@ -167,6 +168,8 @@ pub struct Shell {
     exchange: exchange::ExchangeState,
     /// The section view kept after Section Analysis, until removed.
     section: Option<command::SectionDef>,
+    /// A component drag or joint animation in progress.
+    motion: Option<motion::Motion>,
 }
 
 impl Default for Shell {
@@ -220,6 +223,7 @@ impl Shell {
             about: about::AboutState::default(),
             exchange: exchange::ExchangeState::default(),
             section: None,
+            motion: None,
         }
     }
 
@@ -229,6 +233,7 @@ impl Shell {
         self.cancel_active();
         self.reset_exchange();
         self.section = None;
+        self.motion = None;
         self.selection.clear();
         self.sketch = None;
         self.plane_pick = None;
@@ -849,6 +854,22 @@ impl Shell {
                 }
                 self.delete_selection(ctx);
             }
+            Action::AnimateJoint => {
+                self.cancel_active();
+                let joint = self.selection.selected().iter().find_map(|e| {
+                    match crate::command::joints::joint_feature(*e, &self.document) {
+                        Some((id, c360_model::FeatureKind::Joint(_))) => Some(id),
+                        _ => None,
+                    }
+                });
+                let Some(id) = joint else {
+                    self.notify(ctx, "Select a joint in the browser first");
+                    return;
+                };
+                if let Err(e) = self.animate_joint(id) {
+                    self.notify(ctx, crate::design::sentence(&e));
+                }
+            }
             Action::SelectionFilters => self.filter_menu_open = true,
             Action::Select => {
                 self.cancel_active();
@@ -1155,6 +1176,11 @@ impl Shell {
 
     fn handle_dialog_keys(&mut self, ctx: &egui::Context) {
         if self.active.is_none() && !self.palette.open {
+            if self.motion.is_some()
+                && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+            {
+                self.stop_motion();
+            }
             self.handle_sketch_keys(ctx);
         }
         if self.active.is_none() || self.palette.open {

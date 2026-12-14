@@ -26,6 +26,8 @@ pub const SKETCH_COLOR: [f32; 3] = [0.20, 0.32, 0.55];
 #[derive(Debug, Default)]
 pub struct SceneSync {
     epoch: u64,
+    /// The scene and motion epochs last drawn by [`SceneSync::apply_motion`].
+    motion: (u64, u64),
     /// Solid bodies: the body each scene instance draws, and which placed copy of the
     /// body's component it is (0 for the first, see [`EntityRef::instance`]).
     bodies: BTreeMap<InstanceId, (BodyId, u32)>,
@@ -199,6 +201,55 @@ impl SceneSync {
         }
         self.add_construction(scene, shell);
         true
+    }
+
+    /// Draw the bodies of moving components (a drag or Animate Joint) where the motion
+    /// has them. Returns whether any transform changed.
+    pub fn apply_motion(&mut self, scene: &mut Scene, shell: &Shell) -> bool {
+        let key = (self.epoch, shell.motion_epoch());
+        if key.1 == 0 || self.motion == key {
+            return false;
+        }
+        self.motion = key;
+        let Some(worlds) = shell.motion_worlds() else {
+            return false;
+        };
+        let regen = &shell.regen;
+        let component = |body: BodyId| {
+            regen
+                .body(body)
+                .map(|b| b.component)
+                .or_else(|| regen.mesh(body).map(|m| m.component))
+        };
+        for (&instance, &(body, tag)) in self.bodies.iter().chain(&self.meshes) {
+            let Some(primary) = component(body).and_then(|c| regen.primary_instance(c)) else {
+                continue;
+            };
+            let index = if tag == 0 { primary } else { tag as usize };
+            let (Some(world), Some(stored)) = (worlds.get(index), regen.instances.get(primary))
+            else {
+                continue;
+            };
+            if let Some(i) = scene.instance_mut(instance) {
+                i.transform = nalgebra_affine(&(world * stored.world.inverse()));
+            }
+        }
+        true
+    }
+
+    /// The body instances a left drag may move: copies of components that are placed
+    /// and not grounded.
+    pub fn draggable(&self, shell: &Shell) -> std::collections::BTreeSet<InstanceId> {
+        self.bodies
+            .iter()
+            .chain(&self.meshes)
+            .filter(|(_, (body, copy))| {
+                shell.draggable(
+                    EntityRef::new(EntityKind::Body, body_node(*body)).on_instance(*copy),
+                )
+            })
+            .map(|(&i, _)| i)
+            .collect()
     }
 
     /// The solid body drawn by a scene instance.

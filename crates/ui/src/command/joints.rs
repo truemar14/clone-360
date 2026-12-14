@@ -35,6 +35,7 @@ pub(crate) mod jt {
     pub const FLIP: usize = 5;
     pub const MIN: usize = 6;
     pub const MAX: usize = 7;
+    pub const REST: usize = 8;
 }
 
 /// Field indices of As-built Joint.
@@ -355,6 +356,10 @@ impl JointCommand {
             .set_text(jt::MIN, &l.min.map(|v| shown(v, angle)).unwrap_or_default());
         cmd.form
             .set_text(jt::MAX, &l.max.map(|v| shown(v, angle)).unwrap_or_default());
+        cmd.form.set_text(
+            jt::REST,
+            &l.rest.map(|v| shown(v, angle)).unwrap_or_default(),
+        );
         Some(cmd)
     }
 
@@ -444,11 +449,18 @@ impl JointCommand {
                 {
                     return Err("the minimum is above the maximum".into());
                 }
+                let rest = limit_value(cx.document, self.form.text(jt::REST), first_angle)?;
+                if let Some(r) = rest
+                    && (min.is_some_and(|a| r < a) || max.is_some_and(|b| r > b))
+                {
+                    return Err("the rest position is outside the limits".into());
+                }
                 let mut limits = base.map(|b| b.limits.clone()).unwrap_or_default();
                 if !kind.dofs().is_empty() {
                     limits.resize(kind.dofs().len(), DofLimits::default());
                     limits[0].min = min;
                     limits[0].max = max;
+                    limits[0].rest = rest;
                 } else {
                     limits.clear();
                 }
@@ -680,9 +692,10 @@ enum SimpleKind {
     JointOrigin,
     RigidGroup,
     MotionLink,
+    ContactSet,
 }
 
-/// Joint Origin, Rigid Group or Motion Link.
+/// Joint Origin, Rigid Group, Motion Link or Contact Set.
 #[derive(Debug)]
 pub struct AssemblyFeatureCommand {
     form: DialogCommand,
@@ -696,6 +709,7 @@ impl AssemblyFeatureCommand {
             "joint_origin" => SimpleKind::JointOrigin,
             "rigid_group" => SimpleKind::RigidGroup,
             "motion_link" => SimpleKind::MotionLink,
+            "contact_set" => SimpleKind::ContactSet,
             _ => return None,
         };
         Some(Self {
@@ -736,7 +750,7 @@ impl AssemblyFeatureCommand {
                     }),
                 ))
             }
-            SimpleKind::RigidGroup => {
+            SimpleKind::RigidGroup | SimpleKind::ContactSet => {
                 let children = self.form.toggle(1);
                 let mut paths: Vec<Vec<OccurrenceId>> = Vec::new();
                 for e in self.form.picked(0) {
@@ -764,10 +778,14 @@ impl AssemblyFeatureCommand {
                 if paths.len() < 2 {
                     return Err("pick two or more components".into());
                 }
-                Ok((
-                    doc.active_component(),
-                    FeatureKind::RigidGroup(RigidGroupFeature { occurrences: paths }),
-                ))
+                let kind = if self.kind == SimpleKind::ContactSet {
+                    FeatureKind::ContactSet(c360_model::joint::ContactSetFeature {
+                        occurrences: paths,
+                    })
+                } else {
+                    FeatureKind::RigidGroup(RigidGroupFeature { occurrences: paths })
+                };
+                Ok((doc.active_component(), kind))
             }
             SimpleKind::MotionLink => {
                 let joints: Vec<(FeatureId, JointType)> = self
@@ -1330,5 +1348,57 @@ mod tests {
         set_locked(&mut shell.document, joint, true).unwrap();
         shell.sync();
         assert!(shell.regen.joints[&joint].solver.locked);
+    }
+
+    #[test]
+    fn a_contact_set_lets_touching_components_turn_and_a_joint_keeps_its_rest() {
+        let (mut shell, base, post) = two_blocks();
+        let mut set =
+            AssemblyFeatureCommand::for_command(registry::find("contact_set").unwrap()).unwrap();
+        select(
+            &mut shell,
+            &[design::component_ref(base), design::component_ref(post)],
+        );
+        run(&mut shell, &mut set, |c, cx| c.begin(cx));
+        commit(&mut shell, &mut set);
+        assert_eq!(shell.regen.contacts.values().next().unwrap().len(), 2);
+
+        let mut cmd = JointCommand::new(registry::find("joint").unwrap());
+        let one = face_pick(&shell, post, -Vector3::y());
+        let two = face_pick(&shell, base, Vector3::y());
+        run(&mut shell, &mut cmd, |c, cx| {
+            c.begin(cx);
+            c.form_mut().focus(jt::ONE, cx);
+        });
+        select(&mut shell, &[one]);
+        run(&mut shell, &mut cmd, |c, cx| {
+            c.form_mut().sync_selection(cx);
+            c.form_mut().focus(jt::TWO, cx);
+        });
+        select(&mut shell, &[two]);
+        run(&mut shell, &mut cmd, |c, cx| {
+            c.form_mut().sync_selection(cx);
+            c.form_mut().set_choice(jt::TYPE, 1);
+            c.form_mut().set_text(jt::MIN, "-90 deg");
+            c.form_mut().set_text(jt::MAX, "90 deg");
+            c.form_mut().set_text(jt::REST, "30 deg");
+        });
+        commit(&mut shell, &mut cmd);
+        let joint = *shell.regen.joints.keys().next().unwrap();
+        let FeatureKind::Joint(j) = &shell.document.feature(joint).unwrap().feature.kind else {
+            panic!("not a joint");
+        };
+        let rest = j.limits[0].rest.unwrap();
+        assert!((rest - 30f64.to_radians()).abs() < 1e-9, "{rest}");
+
+        // The post sits face to face on the base: touching is not passing through, so
+        // the contact set does not stop it turning.
+        shell.animate_joint(joint).unwrap();
+        let before = shell.motion_worlds().unwrap();
+        for _ in 0..5 {
+            assert!(shell.tick_motion(0.1).unwrap().starts_with("Animating"));
+        }
+        assert_ne!(shell.motion_worlds().unwrap(), before);
+        shell.stop_motion();
     }
 }

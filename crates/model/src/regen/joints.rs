@@ -338,6 +338,21 @@ impl Regen<'_> {
         Ok(Vec::new())
     }
 
+    pub(super) fn contact_set(
+        &mut self,
+        id: FeatureId,
+        c: &crate::joint::ContactSetFeature,
+    ) -> super::Outcome {
+        if c.occurrences.len() < 2 {
+            return Err("a contact set needs two or more components".into());
+        }
+        for p in &c.occurrences {
+            self.path_component(p)?;
+        }
+        self.out.contacts.insert(id, c.occurrences.clone());
+        Ok(Vec::new())
+    }
+
     pub(super) fn motion_link(&mut self, id: FeatureId, l: &MotionLinkFeature) -> super::Outcome {
         for side in [l.first, l.second] {
             let j = self
@@ -431,6 +446,7 @@ impl Regeneration {
             groups: self.groups.values().cloned().collect(),
             links: self.links.values().cloned().collect(),
             scale: self.assembly_scale,
+            pulls: Vec::new(),
         }
     }
 }

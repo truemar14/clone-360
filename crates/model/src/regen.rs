@@ -291,6 +291,8 @@ pub struct Regeneration {
     pub groups: BTreeMap<FeatureId, crate::assembly::SolverGroup>,
     /// Every motion link that computed.
     pub links: BTreeMap<FeatureId, crate::assembly::SolverLink>,
+    /// Every contact set that computed: the occurrence paths that may not interfere.
+    pub contacts: BTreeMap<FeatureId, Vec<Vec<crate::ids::OccurrenceId>>>,
     /// Occurrences the joints moved away from their stored placement (in their parent).
     pub solved: BTreeMap<crate::ids::OccurrenceId, Rigid3>,
     /// The value of every motion of every joint, in the order of `JointType::dofs`.
@@ -819,6 +821,7 @@ pub fn regenerate(doc: &Document, kernel: &dyn ModelingKernel) -> Regeneration {
                 FeatureKind::JointOrigin(o) => regen.joint_origin(id, component, o),
                 FeatureKind::RigidGroup(g) => regen.rigid_group(id, g),
                 FeatureKind::MotionLink(l) => regen.motion_link(id, l),
+                FeatureKind::ContactSet(c) => regen.contact_set(id, c),
                 other => Err(format!("{} is not supported yet", other.type_name())),
             };
             match result {
