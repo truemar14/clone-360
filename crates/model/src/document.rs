@@ -834,6 +834,24 @@ impl Document {
         self.apply("Move component", Change::ReplaceComponent(Box::new(def)))
     }
 
+    /// Move several occurrences at once (one undo step), for example to where the joint
+    /// solver put them. Each placement is relative to the occurrence's parent.
+    pub fn set_occurrence_placements(
+        &mut self,
+        label: &str,
+        placements: &BTreeMap<OccurrenceId, c360_core_math::Rigid3>,
+    ) -> Result<(), ModelError> {
+        if placements.is_empty() {
+            return Ok(());
+        }
+        self.transaction(label, |doc| {
+            for (occ, p) in placements {
+                doc.set_occurrence_placement(*occ, Placement::from_isometry(p))?;
+            }
+            Ok(())
+        })
+    }
+
     /// Remove an occurrence. If it was the component's last occurrence and no feature
     /// belongs to the component, the component definition is removed too.
     pub fn delete_occurrence(&mut self, occ: OccurrenceId) -> Result<(), ModelError> {

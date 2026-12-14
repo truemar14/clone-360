@@ -529,6 +529,7 @@ pub fn feature_kind(kind: &c360_model::FeatureKind) -> FeatureKind {
             FeatureKind::Construction
         }
         M::Import(_) => FeatureKind::Import,
+        M::Joint(_) | M::JointOrigin(_) | M::RigidGroup(_) | M::MotionLink(_) => FeatureKind::Joint,
     }
 }
 

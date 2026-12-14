@@ -16,6 +16,7 @@
 //!   the `c360_kernel::ModelingKernel` trait, so the kernel can be swapped.
 //! - The document is UI-agnostic: `ui` observes it, `io` wraps its serialized form.
 
+pub mod assembly;
 pub mod component;
 pub mod document;
 pub mod expr;
@@ -23,6 +24,7 @@ pub mod feature;
 pub mod history;
 pub mod ids;
 pub mod import;
+pub mod joint;
 pub mod naming;
 pub mod params;
 pub mod regen;
