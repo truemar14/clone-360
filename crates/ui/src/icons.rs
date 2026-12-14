@@ -74,6 +74,10 @@ pub const CHAT_CIRCLE_TEXT: &str = "\u{E16E}";
 pub const CHECK: &str = "\u{E182}";
 /// Phosphor `circle` glyph.
 pub const CIRCLE: &str = "\u{E18A}";
+/// Radio button (the active component).
+pub const RADIO_BUTTON: &str = "\u{EB08}";
+/// Push pin (a grounded component).
+pub const PUSH_PIN: &str = "\u{E3E2}";
 /// Phosphor `circle-dashed` glyph.
 pub const CIRCLE_DASHED: &str = "\u{E602}";
 /// Phosphor `circle-half` glyph.

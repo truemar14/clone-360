@@ -587,7 +587,7 @@ impl ModifyCommand {
                 .document
                 .add_feature(Feature {
                     name: String::new(),
-                    component: cx.document.root_component(),
+                    component: cx.document.active_component(),
                     kind,
                 })
                 .map(|id| {
@@ -707,7 +707,7 @@ fn plane_ref(pick: &Pick, doc: &Document) -> Option<PlaneRef> {
         Pick::Fixed(e) if e.kind == EntityKind::Construction => {
             if let Some(design::OriginItem::Plane(plane)) = design::origin_item(e.id) {
                 return Some(PlaneRef::Origin {
-                    component: doc.root_component(),
+                    component: doc.active_component(),
                     plane,
                 });
             }

@@ -18,7 +18,7 @@ mod project;
 pub use project::project_edge;
 
 use c360_core_math::nalgebra::{Isometry3, UnitQuaternion};
-use c360_core_math::{Aabb3, Frame3, Point2, Point3, Similarity3, Tolerance, Vector3};
+use c360_core_math::{Aabb3, Frame3, Point2, Point3, Rigid3, Similarity3, Tolerance, Vector3};
 use c360_geometry::Circle2;
 use c360_kernel::{
     Axis, BooleanOp, Extent, KernelError, ModelingKernel, Profile as KernelProfile,
@@ -85,10 +85,13 @@ pub struct Body {
     pub id: BodyId,
     /// The component the body belongs to.
     pub component: ComponentId,
-    /// The B-rep, in model space.
+    /// The B-rep, in model space: placed where the component's first occurrence puts it.
     pub solid: Solid,
     /// The persistent name of every face (see [`names`]).
     pub faces: FaceNames,
+    /// Where the component's first occurrence sits in the world. `solid` is the body as
+    /// the component's features built it (component space) moved by this placement.
+    pub placement: Rigid3,
 }
 
 /// A triangle-mesh body (from Insert Mesh). Mesh bodies are shown, measured and
@@ -99,8 +102,33 @@ pub struct MeshBody {
     pub id: BodyId,
     /// The component the body belongs to.
     pub component: ComponentId,
-    /// The triangles, in model space.
+    /// The triangles, in model space (placed like [`Body::solid`]).
     pub mesh: crate::import::MeshData,
+    /// Where the component's first occurrence sits in the world.
+    pub placement: Rigid3,
+}
+
+/// One placed copy of a component in the assembly. The root component has one instance,
+/// at index 0, with an empty path; every occurrence path below it adds one.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Instance {
+    /// The chain of occurrences from the root (empty for the root itself).
+    pub path: Vec<crate::ids::OccurrenceId>,
+    /// The component placed.
+    pub component: ComponentId,
+    /// Its placement in the world.
+    pub world: Rigid3,
+    /// Whether it is drawn: its occurrence and every parent occurrence are visible.
+    pub visible: bool,
+    /// Whether its own occurrence is grounded (the root always is).
+    pub grounded: bool,
+}
+
+impl Instance {
+    /// The occurrence this instance is (its last path element), or `None` for the root.
+    pub fn occurrence(&self) -> Option<crate::ids::OccurrenceId> {
+        self.path.last().copied()
+    }
 }
 
 /// A closed region of a solved sketch, with the reference features use to name it.
@@ -252,6 +280,8 @@ pub struct Regeneration {
     pub points: BTreeMap<FeatureId, Point3>,
     /// The outcome of every timeline feature.
     pub status: BTreeMap<FeatureId, FeatureStatus>,
+    /// Every placed copy of every component, depth first from the root (index 0).
+    pub instances: Vec<Instance>,
 }
 
 impl Body {
@@ -272,6 +302,41 @@ impl Regeneration {
         self.meshes.iter().find(|b| b.id == id)
     }
 
+    /// The instances of `component`, with their indices into [`Regeneration::instances`].
+    pub fn instances_of(&self, component: ComponentId) -> impl Iterator<Item = (usize, &Instance)> {
+        self.instances
+            .iter()
+            .enumerate()
+            .filter(move |(_, i)| i.component == component)
+    }
+
+    /// The first instance of `component` (where its bodies are placed).
+    pub fn primary_instance(&self, component: ComponentId) -> Option<usize> {
+        self.instances_of(component).next().map(|(i, _)| i)
+    }
+
+    /// The instance of occurrence `occ`.
+    pub fn occurrence_instance(&self, occ: crate::ids::OccurrenceId) -> Option<usize> {
+        self.instances
+            .iter()
+            .position(|i| i.occurrence() == Some(occ))
+    }
+
+    /// How instance `instance` of a body's component is placed relative to the body as
+    /// stored (its component's first instance). Identity for the first instance, and for
+    /// an index that is not an instance of that component.
+    pub fn instance_offset(&self, component: ComponentId, instance: usize) -> Rigid3 {
+        let Some(primary) = self.primary_instance(component) else {
+            return Rigid3::identity();
+        };
+        match self.instances.get(instance) {
+            Some(i) if i.component == component => {
+                i.world * self.instances[primary].world.inverse()
+            }
+            _ => Rigid3::identity(),
+        }
+    }
+
     /// The outcome of a feature (rolled back if it was not computed).
     pub fn status(&self, id: FeatureId) -> &FeatureStatus {
         self.status.get(&id).unwrap_or(&FeatureStatus::RolledBack)
@@ -284,6 +349,16 @@ impl Regeneration {
             _ => None,
         })
     }
+}
+
+/// `frame` moved by a rigid motion.
+pub fn transform_frame(frame: &Frame3, xf: &Rigid3) -> Frame3 {
+    Frame3::new(
+        xf * frame.origin,
+        xf * frame.z.into_inner(),
+        xf * frame.x.into_inner(),
+    )
+    .unwrap_or(*frame)
 }
 
 /// The model-space frame of an origin plane. The app is Y-up like Fusion 360: XY faces
@@ -681,13 +756,16 @@ fn kernel_message(e: &KernelError) -> String {
 
 /// Run the timeline of `doc` through the sketch solver and `kernel`.
 pub fn regenerate(doc: &Document, kernel: &dyn ModelingKernel) -> Regeneration {
+    let instances = instances(doc);
     let mut regen = Regen {
         doc,
         kernel,
         tol: Tolerance::DEFAULT,
         recorded: BTreeMap::new(),
+        component: doc.root_component(),
         out: Regeneration {
             revision: doc.revision(),
+            instances,
             ..Regeneration::default()
         },
     };
@@ -701,6 +779,7 @@ pub fn regenerate(doc: &Document, kernel: &dyn ModelingKernel) -> Regeneration {
             FeatureStatus::Suppressed
         } else {
             let component = node.feature.component;
+            regen.component = component;
             let result = match &node.feature.kind {
                 FeatureKind::Sketch(s) => regen.sketch(id, s),
                 FeatureKind::Extrude(e) => regen.extrude(id, component, e),
@@ -720,6 +799,7 @@ pub fn regenerate(doc: &Document, kernel: &dyn ModelingKernel) -> Regeneration {
                 FeatureKind::RectangularPattern(p) => regen.rectangular_pattern(id, component, p),
                 FeatureKind::CircularPattern(p) => regen.circular_pattern(id, component, p),
                 FeatureKind::Mirror(m) => regen.mirror(id, component, m),
+                FeatureKind::Move(m) => regen.move_bodies(id, component, m),
                 other => Err(format!("{} is not supported yet", other.type_name())),
             };
             match result {
@@ -730,7 +810,35 @@ pub fn regenerate(doc: &Document, kernel: &dyn ModelingKernel) -> Regeneration {
         };
         regen.out.status.insert(id, status);
     }
+    regen.place_bodies();
     regen.out
+}
+
+/// Every placed copy of every component, from the document's occurrence placements.
+fn instances(doc: &Document) -> Vec<Instance> {
+    let tree = doc.components();
+    tree.flatten()
+        .into_iter()
+        .map(|(path, component, world)| {
+            let mut visible = true;
+            let mut grounded = path.is_empty();
+            for (i, occ) in path.iter().enumerate() {
+                if let Some(o) = doc.occurrence(*occ) {
+                    visible &= o.visible;
+                    if i + 1 == path.len() {
+                        grounded = o.grounded;
+                    }
+                }
+            }
+            Instance {
+                path,
+                component,
+                world,
+                visible,
+                grounded,
+            }
+        })
+        .collect()
 }
 
 type Outcome = Result<Vec<String>, String>;
@@ -739,6 +847,8 @@ struct Regen<'a> {
     doc: &'a Document,
     kernel: &'a dyn ModelingKernel,
     tol: Tolerance,
+    /// The component of the feature being computed.
+    component: ComponentId,
     /// The tools of each feature, grouped by how they were combined, for patterns and
     /// mirrors.
     recorded: BTreeMap<FeatureId, Vec<features::Recorded>>,
@@ -752,7 +862,11 @@ impl Regen<'_> {
 
     fn plane(&self, r: &PlaneRef) -> Result<Frame3, String> {
         match r {
-            PlaneRef::Origin { plane, .. } => Ok(origin_plane_frame(*plane)),
+            PlaneRef::Origin { plane, component } => {
+                // Another component's origin plane, seen from this feature's component.
+                let to_here = self.between(*component, self.component);
+                Ok(transform_frame(&origin_plane_frame(*plane), &to_here))
+            }
             PlaneRef::Construction(f) => self
                 .out
                 .planes
@@ -764,10 +878,17 @@ impl Regen<'_> {
                     .out
                     .resolve_face(r)
                     .ok_or("its face no longer exists")?;
-                let solid = &self.out.body(body).ok_or("its body is gone")?.solid;
+                let found = self.out.body(body).ok_or("its body is gone")?;
+                let solid = &found.solid;
+                // A face of another component's body is seen where that component sits
+                // now, in this feature's component space (Fusion's in-context reference).
+                let to_here = self.between(found.component, self.component);
                 match solid.face_surface(face) {
                     Some(c360_topology::geom::FaceSurface::Plane(p)) => {
-                        let frame = p.frame;
+                        let mut frame = p.frame;
+                        if to_here != Rigid3::identity() {
+                            frame = transform_frame(&frame, &to_here);
+                        }
                         let z = if solid.face(face).same_sense {
                             frame.z
                         } else {
@@ -799,6 +920,7 @@ impl Regen<'_> {
                     },
                     component,
                     mesh: mesh.clone(),
+                    placement: Rigid3::identity(),
                 });
             }
             crate::import::ImportPayload::Step(step) => {
@@ -1000,6 +1122,97 @@ impl Regen<'_> {
         let direction = c360_core_math::UnitVector3::try_new(direction, 1e-12)
             .ok_or("the axis has no length")?;
         Ok(Axis { origin, direction })
+    }
+
+    /// Move (or copy) bodies by a rigid motion given in the feature's component space.
+    fn move_bodies(
+        &mut self,
+        id: FeatureId,
+        component: ComponentId,
+        m: &crate::feature::MoveFeature,
+    ) -> Outcome {
+        use crate::feature::MoveTransform;
+        let motion: Rigid3 = match &m.transform {
+            MoveTransform::Translate { x, y, z } => {
+                Rigid3::translation(self.value(*x)?, self.value(*y)?, self.value(*z)?)
+            }
+            MoveTransform::Rotate { axis, angle } => {
+                let a = self.axis(axis)?;
+                let turn = c360_core_math::nalgebra::UnitQuaternion::from_axis_angle(
+                    &a.direction,
+                    self.value(*angle)?,
+                );
+                let o = a.origin.coords;
+                Rigid3::translation(o.x, o.y, o.z)
+                    * Rigid3::from_parts(Default::default(), turn)
+                    * Rigid3::translation(-o.x, -o.y, -o.z)
+            }
+            MoveTransform::Free(p) => p.to_isometry(),
+        };
+        if m.bodies.is_empty() {
+            return Err("there is nothing to move".into());
+        }
+        let mut copies: Vec<(ComponentId, Solid)> = Vec::new();
+        let mut mesh_copies: Vec<(ComponentId, crate::import::MeshData)> = Vec::new();
+        for b in &m.bodies {
+            let solid_index = self.out.bodies.iter().position(|x| x.id == *b);
+            let mesh_index = self.out.meshes.iter().position(|x| x.id == *b);
+            let body_component = match (solid_index, mesh_index) {
+                (Some(i), _) => self.out.bodies[i].component,
+                (None, Some(i)) => self.out.meshes[i].component,
+                (None, None) => return Err("a body to move no longer exists".into()),
+            };
+            // The motion as seen in the body's own component.
+            let there = self.between(component, body_component);
+            let local = there * motion * there.inverse();
+            let xf = Similarity3::from_isometry(local, 1.0);
+            if let Some(i) = solid_index {
+                let mut solid = self.out.bodies[i].solid.clone();
+                solid
+                    .transform(&xf)
+                    .map_err(|e| format!("the body could not be moved ({e})"))?;
+                if m.copy {
+                    copies.push((body_component, solid));
+                } else {
+                    self.out.bodies[i].solid = solid;
+                }
+            } else if let Some(i) = mesh_index {
+                let moved: Vec<[f64; 3]> = self.out.meshes[i]
+                    .mesh
+                    .positions
+                    .iter()
+                    .map(|p| {
+                        let q = local * Point3::from(*p);
+                        [q.x, q.y, q.z]
+                    })
+                    .collect();
+                let mut mesh = self.out.meshes[i].mesh.clone();
+                mesh.positions = std::sync::Arc::new(moved);
+                if m.copy {
+                    mesh_copies.push((body_component, mesh));
+                } else {
+                    self.out.meshes[i].mesh = mesh;
+                }
+            }
+        }
+        // Name every copy in one pass so each face of the feature has its own name.
+        let (components, solids): (Vec<ComponentId>, Vec<Solid>) = copies.into_iter().unzip();
+        for (c, named) in components.into_iter().zip(names::imported(id, solids)) {
+            self.add_bodies(id, c, vec![named]);
+        }
+        for (n, (c, mesh)) in mesh_copies.into_iter().enumerate() {
+            self.out.meshes.push(MeshBody {
+                id: BodyId {
+                    feature: id,
+                    // After any solid copies of the same feature.
+                    index: 0x8000 + n as u32,
+                },
+                component: c,
+                mesh,
+                placement: Rigid3::identity(),
+            });
+        }
+        Ok(Vec::new())
     }
 
     fn revolve(&mut self, id: FeatureId, component: ComponentId, r: &RevolveFeature) -> Outcome {
@@ -1254,6 +1467,95 @@ impl Regen<'_> {
         merged
     }
 
+    /// The rigid motion taking component `from`'s space to component `to`'s, through the
+    /// world placements of their first instances.
+    fn between(&self, from: ComponentId, to: ComponentId) -> Rigid3 {
+        if from == to {
+            return Rigid3::identity();
+        }
+        let world = |c| {
+            self.out
+                .primary_instance(c)
+                .map_or_else(Rigid3::identity, |i| self.out.instances[i].world)
+        };
+        world(to).inverse() * world(from)
+    }
+
+    /// Move every body from its component's space to where the component's first
+    /// instance sits; drop bodies of components that are not placed anywhere.
+    fn place_bodies(&mut self) {
+        let world = |out: &Regeneration, c| out.primary_instance(c).map(|i| out.instances[i].world);
+        let mut bodies = std::mem::take(&mut self.out.bodies);
+        bodies.retain_mut(|b| {
+            let Some(w) = world(&self.out, b.component) else {
+                return false;
+            };
+            b.placement = w;
+            if w != Rigid3::identity() {
+                let xf = Similarity3::from_isometry(w, 1.0);
+                // A rigid motion cannot fail on a valid solid; keep it unplaced if it does.
+                let _ = b.solid.transform(&xf);
+            }
+            true
+        });
+        self.out.bodies = bodies;
+        let mut meshes = std::mem::take(&mut self.out.meshes);
+        meshes.retain_mut(|m| {
+            let Some(w) = world(&self.out, m.component) else {
+                return false;
+            };
+            m.placement = w;
+            if w != Rigid3::identity() {
+                let moved: Vec<[f64; 3]> = m
+                    .mesh
+                    .positions
+                    .iter()
+                    .map(|p| {
+                        let q = w * Point3::from(*p);
+                        [q.x, q.y, q.z]
+                    })
+                    .collect();
+                m.mesh.positions = std::sync::Arc::new(moved);
+            }
+            true
+        });
+        self.out.meshes = meshes;
+        // Sketches and construction geometry of placed components are shown where the
+        // component sits too.
+        let component_of = |f: &FeatureId| self.doc.feature(*f).map(|n| n.feature.component);
+        let mut placements: BTreeMap<FeatureId, Rigid3> = BTreeMap::new();
+        let ids = self
+            .out
+            .sketches
+            .keys()
+            .chain(self.out.planes.keys())
+            .chain(self.out.axes.keys())
+            .chain(self.out.points.keys());
+        for f in ids {
+            if let Some(w) = component_of(f).and_then(|c| world(&self.out, c))
+                && w != Rigid3::identity()
+            {
+                placements.insert(*f, w);
+            }
+        }
+        for (f, w) in placements {
+            if let Some(g) = self.out.sketches.get_mut(&f) {
+                g.frame = transform_frame(&g.frame, &w);
+            }
+            if let Some(p) = self.out.planes.get_mut(&f) {
+                *p = transform_frame(p, &w);
+            }
+            if let Some(a) = self.out.axes.get_mut(&f) {
+                a.origin = w * a.origin;
+                a.direction =
+                    c360_core_math::UnitVector3::new_normalize(w * a.direction.into_inner());
+            }
+            if let Some(p) = self.out.points.get_mut(&f) {
+                *p = w * *p;
+            }
+        }
+    }
+
     fn add_bodies(&mut self, feature: FeatureId, component: ComponentId, solids: Vec<Named>) {
         // A feature that adds bodies twice (a pattern of several features) numbers on.
         let first = self
@@ -1265,14 +1567,25 @@ impl Regen<'_> {
             .max()
             .unwrap_or(0);
         for (index, named) in solids.into_iter().enumerate() {
+            let id = BodyId {
+                feature,
+                index: first + index as u32,
+            };
+            // Bodies moved to another component (New Component from bodies) go there.
+            let component = self
+                .doc
+                .data()
+                .body_components
+                .get(&id)
+                .copied()
+                .filter(|c| self.doc.components().contains(*c))
+                .unwrap_or(component);
             self.out.bodies.push(Body {
-                id: BodyId {
-                    feature,
-                    index: first + index as u32,
-                },
+                id,
                 component,
                 solid: named.solid,
                 faces: named.names,
+                placement: Rigid3::identity(),
             });
         }
     }

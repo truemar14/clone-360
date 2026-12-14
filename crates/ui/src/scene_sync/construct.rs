@@ -52,6 +52,14 @@ fn origin_shape(item: OriginItem) -> Shape {
     }
 }
 
+fn moved(shape: Shape, xf: &c360_core_math::Rigid3) -> Shape {
+    match shape {
+        Shape::Point(p) => Shape::Point(xf * p),
+        Shape::Axis(o, d) => Shape::Axis(xf * o, xf * d),
+        Shape::Plane(f) => Shape::Plane(c360_model::regen::transform_frame(&f, xf)),
+    }
+}
+
 const ORIGIN: [OriginItem; 7] = [
     OriginItem::Point,
     OriginItem::Axis(OriginAxis::X),
@@ -117,13 +125,20 @@ impl SceneSync {
     /// Add the origin and the visible construction geometry to `scene`.
     pub(super) fn add_construction(&mut self, scene: &mut Scene, shell: &Shell) {
         let s = display_size(&shell.regen);
+        // The origin shown is the active component's, where its first copy sits.
+        let active = shell
+            .regen
+            .primary_instance(shell.document.active_component())
+            .map_or_else(c360_core_math::Rigid3::identity, |i| {
+                shell.regen.instances[i].world
+            });
         for item in ORIGIN {
             let node = origin_node(item);
             let in_browser = shell.design.is_visible(node);
             let (quad, curves) = self.add_shape(
                 scene,
                 node,
-                origin_shape(item),
+                moved(origin_shape(item), &active),
                 s,
                 (ORIGIN_COLOR, 0.12),
                 in_browser,

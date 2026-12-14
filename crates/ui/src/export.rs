@@ -266,14 +266,41 @@ pub fn exchange_document(
         } else {
             return Err(format!("{} no longer exists", name(id)));
         }
-        if up == UpAxis::Z {
-            // Model Y up becomes file Z up: (x, y, z) -> (x, -z, y), the inverse of the
-            // rotation Insert Mesh applies, and a proper rotation (winding is kept).
-            for p in &mut mesh.positions {
-                *p = c360_core_math::Point3::new(p.x, -p.z, p.y);
+        // Every other shown copy of the body's component goes out as a mesh of its own.
+        let component = regen
+            .body(id)
+            .map(|b| b.component)
+            .or_else(|| regen.mesh(id).map(|m| m.component));
+        let mut copies = vec![mesh];
+        if let Some(c) = component
+            && let Some(primary) = regen.primary_instance(c)
+        {
+            for (index, instance) in regen.instances_of(c) {
+                if index == primary || !instance.visible {
+                    continue;
+                }
+                let offset = regen.instance_offset(c, index);
+                let mut copy = copies[0].clone();
+                copy.name = format!("{} ({})", copies[0].name, copies.len() + 1);
+                for p in &mut copy.positions {
+                    *p = offset * *p;
+                }
+                for n in &mut copy.normals {
+                    *n = offset * *n;
+                }
+                copies.push(copy);
             }
         }
-        doc.meshes.push(mesh);
+        for mut mesh in copies {
+            if up == UpAxis::Z {
+                // Model Y up becomes file Z up: (x, y, z) -> (x, -z, y), the inverse of
+                // the rotation Insert Mesh applies, and a proper rotation (winding is kept).
+                for p in &mut mesh.positions {
+                    *p = c360_core_math::Point3::new(p.x, -p.z, p.y);
+                }
+            }
+            doc.meshes.push(mesh);
+        }
     }
     if doc.meshes.is_empty() {
         return Err("there are no bodies to export".into());
@@ -469,6 +496,8 @@ pub struct LoadedStep {
     pub warnings: Vec<String>,
     /// The unit the file declared (bodies are already converted to millimetres).
     pub declared_unit: Option<IoUnit>,
+    /// The product structure, when the file is an assembly: imported as components.
+    pub assembly: Option<c360_io::step::AssemblyImport>,
 }
 
 impl LoadedStep {
@@ -477,6 +506,8 @@ impl LoadedStep {
         let doc =
             c360_io::import_with(path, &ImportOptions::default()).map_err(|e| e.to_string())?;
         let result = c360_io::step::bodies_from_document(&doc);
+        let assembly =
+            Some(c360_io::step::assembly_from_document(&doc)).filter(|a| a.is_assembly());
         let mut warnings = doc.warnings;
         warnings.extend(result.warnings);
         if result.bodies.is_empty() {
@@ -499,7 +530,122 @@ impl LoadedStep {
             bodies,
             warnings,
             declared_unit: doc.source_unit,
+            assembly,
         })
+    }
+
+    /// The file's name without its extension.
+    pub fn stem(&self) -> String {
+        Path::new(&self.source)
+            .file_stem()
+            .map_or_else(String::new, |s| s.to_string_lossy().into_owned())
+    }
+
+    /// Add the file to `doc` as components inside `parent`: one component per product
+    /// (holding an Import feature with that product's bodies, in its own coordinates)
+    /// and one occurrence per placement, under a top component named after the file.
+    /// Returns the number of components made.
+    pub fn import_as_components(
+        &self,
+        doc: &mut c360_model::Document,
+        parent: c360_model::ComponentId,
+        up: UpAxis,
+    ) -> Result<usize, String> {
+        use std::collections::HashMap;
+        let assembly = self
+            .assembly
+            .as_ref()
+            .ok_or("the file is not an assembly")?;
+        let top_placement = if up == UpAxis::Z {
+            let s = z_up_to_model();
+            c360_model::Placement::from_isometry(&s.isometry)
+        } else {
+            c360_model::Placement::IDENTITY
+        };
+        let source = self.source.clone();
+        let add_bodies = |doc: &mut c360_model::Document,
+                          component: c360_model::ComponentId,
+                          part: usize|
+         -> Result<(), String> {
+            let part = &assembly.parts[part];
+            if part.bodies.is_empty() {
+                return Ok(());
+            }
+            let refs: Vec<(&str, &Solid)> = part
+                .bodies
+                .iter()
+                .map(|b| (b.name.as_str(), &b.solid))
+                .collect();
+            let data = StepData::from_bodies(&part.name, &refs)?;
+            doc.add_feature(c360_model::Feature {
+                name: String::new(),
+                component,
+                kind: c360_model::FeatureKind::Import(c360_model::ImportFeature {
+                    source: source.clone(),
+                    payload: c360_model::ImportPayload::Step(data),
+                }),
+            })
+            .map_err(|e| e.to_string())?;
+            Ok(())
+        };
+        let name_of = |part: usize| {
+            let n = assembly.parts[part].name.trim();
+            if n.is_empty() {
+                format!("Part{}", part + 1)
+            } else {
+                n.to_owned()
+            }
+        };
+        doc.transaction("Import STEP", |doc| {
+            let fail = |e: String| c360_model::ModelError::Invalid(e);
+            let top_name = match assembly.roots.as_slice() {
+                [only] => name_of(*only),
+                _ => self.stem(),
+            };
+            let (top, top_occ) = doc.add_component(parent, &top_name)?;
+            doc.set_occurrence_placement(top_occ, top_placement)?;
+            let mut components: HashMap<usize, c360_model::ComponentId> = HashMap::new();
+            let mut made = 1;
+            // (product, its component, depth)
+            let mut stack: Vec<(usize, c360_model::ComponentId, usize)> = Vec::new();
+            match assembly.roots.as_slice() {
+                [only] => {
+                    components.insert(*only, top);
+                    stack.push((*only, top, 0));
+                }
+                roots => {
+                    for &r in roots.iter().rev() {
+                        let (c, _) = doc.add_component(top, &name_of(r))?;
+                        made += 1;
+                        components.insert(r, c);
+                        stack.push((r, c, 0));
+                    }
+                }
+            }
+            while let Some((part, component, depth)) = stack.pop() {
+                add_bodies(doc, component, part).map_err(fail)?;
+                if depth > 64 {
+                    continue;
+                }
+                for o in assembly.occurrences.iter().filter(|o| o.parent == part) {
+                    let placement = c360_model::Placement::from_isometry(&o.placement);
+                    match components.get(&o.child) {
+                        Some(&c) => {
+                            doc.add_occurrence(component, c, placement)?;
+                        }
+                        None => {
+                            let (c, occ) = doc.add_component(component, &name_of(o.child))?;
+                            made += 1;
+                            doc.set_occurrence_placement(occ, placement)?;
+                            components.insert(o.child, c);
+                            stack.push((o.child, c, depth + 1));
+                        }
+                    }
+                }
+            }
+            Ok(made)
+        })
+        .map_err(|e| e.to_string())
     }
 
     /// Size of the bounding box of every body, in mm, in the file's axes.

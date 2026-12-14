@@ -153,3 +153,33 @@ fn designs_that_cannot_be_reopened_are_not_saved() {
         assert!(err.contains("cannot be saved"), "{err}");
     }
 }
+
+#[test]
+fn components_round_trip() {
+    use c360_model::Placement;
+    let mut doc = design();
+    let root = doc.root_component();
+    let body = BodyId {
+        feature: doc.timeline()[1],
+        index: 0,
+    };
+    let (part, occ) = doc
+        .new_component_from_bodies(root, "Part", &[body], Placement::IDENTITY)
+        .unwrap();
+    doc.set_occurrence_placement(
+        occ,
+        Placement {
+            translation: [10.0, 20.0, 30.0],
+            ..Placement::IDENTITY
+        },
+    )
+    .unwrap();
+    doc.set_occurrence_grounded(occ, true).unwrap();
+    doc.add_occurrence(root, part, Placement::IDENTITY).unwrap();
+    doc.set_active_component(part).unwrap();
+    let back = round_trip(&doc).unwrap();
+    assert_eq!(back.data().components, doc.data().components);
+    assert_eq!(back.data().body_components, doc.data().body_components);
+    assert_eq!(back.active_component(), part);
+    assert_eq!(back.body_component(body), Some(part));
+}

@@ -33,6 +33,14 @@ enum RowAction {
     StartRename(NodeId),
     CommitRename(NodeId, String),
     CancelRename,
+    /// Make a component the active one (Fusion's radio button).
+    Activate(NodeId),
+    /// Ground or unground an occurrence.
+    Ground(NodeId, bool),
+    /// Place another occurrence of a component next to this one.
+    Duplicate(NodeId),
+    /// Run a command with this row selected.
+    Run(NodeId, &'static str),
 }
 
 pub(super) fn show(shell: &mut Shell, ui: &mut egui::Ui) {
@@ -198,6 +206,44 @@ fn row(
         text_color
     };
     row_ui.label(RichText::new(node.kind.icon()).size(13.0).color(icon_color));
+    if node.kind == crate::design::NodeKind::Component {
+        let active = design.active_component == node.id;
+        let radio = row_ui
+            .add(
+                egui::Button::new(
+                    RichText::new(if active {
+                        icons::RADIO_BUTTON
+                    } else {
+                        icons::CIRCLE
+                    })
+                    .size(12.0)
+                    .color(if active {
+                        palette.accent
+                    } else {
+                        palette.text_weak
+                    }),
+                )
+                .frame(false)
+                .min_size(Vec2::new(14.0, ROW_HEIGHT)),
+            )
+            .on_hover_text(if active {
+                "Active component"
+            } else {
+                "Activate: new features go into this component"
+            });
+        if radio.clicked() && !active {
+            actions.push(RowAction::Activate(node.id));
+        }
+        if design.grounded.contains(&node.id) {
+            row_ui
+                .label(
+                    RichText::new(icons::PUSH_PIN)
+                        .size(12.0)
+                        .color(palette.text_weak),
+                )
+                .on_hover_text("Grounded");
+        }
+    }
 
     match &mut state.renaming {
         Some((id, buffer)) if *id == node.id => {
@@ -240,6 +286,49 @@ fn row(
         actions.push(RowAction::StartRename(node.id));
     }
     response.context_menu(|ui| {
+        if node.kind == crate::design::NodeKind::Component {
+            if design.active_component != node.id && ui.button("Activate Component").clicked() {
+                actions.push(RowAction::Activate(node.id));
+                ui.close();
+            }
+            if node.id != crate::design::node::ROOT {
+                let grounded = design.grounded.contains(&node.id);
+                if ui
+                    .button(if grounded { "Unground" } else { "Ground" })
+                    .clicked()
+                {
+                    actions.push(RowAction::Ground(node.id, !grounded));
+                    ui.close();
+                }
+                if ui.button("Move/Copy").clicked() {
+                    actions.push(RowAction::Run(node.id, "move_copy"));
+                    ui.close();
+                }
+                if ui.button("Copy and Paste").clicked() {
+                    actions.push(RowAction::Duplicate(node.id));
+                    ui.close();
+                }
+                if ui.button("Delete").clicked() {
+                    actions.push(RowAction::Run(node.id, "delete"));
+                    ui.close();
+                }
+            }
+            ui.separator();
+        }
+        if matches!(
+            node.kind,
+            crate::design::NodeKind::Body | crate::design::NodeKind::MeshBody
+        ) {
+            if ui.button("Create Components from Bodies").clicked() {
+                actions.push(RowAction::Run(node.id, "create_components_from_bodies"));
+                ui.close();
+            }
+            if ui.button("Move/Copy").clicked() {
+                actions.push(RowAction::Run(node.id, "move_copy"));
+                ui.close();
+            }
+            ui.separator();
+        }
         if node.renamable() && ui.button("Rename").clicked() {
             actions.push(RowAction::StartRename(node.id));
             ui.close();
@@ -273,11 +362,23 @@ fn rename(shell: &mut Shell, ctx: &egui::Context, id: NodeId, name: &str) {
     if name.is_empty() || shell.design.root.find(id).is_some_and(|n| n.name == name) {
         return;
     }
+    // Occurrence rows show "Name:2"; the number is not part of the component's name.
+    let name = match crate::design::node_occurrence(id) {
+        Some(_) => match name.rsplit_once(':') {
+            Some((base, n)) if !base.is_empty() && n.parse::<u32>().is_ok() => base,
+            _ => name,
+        },
+        None => name,
+    };
     if id == crate::design::node::ROOT {
         shell.document_name = name.to_owned();
         shell.refresh_view();
     } else if let Some(feature) = crate::design::node_feature(id) {
         shell.edit_document(ctx, |d| d.rename_feature(feature, name));
+    } else if let Some(occ) = crate::design::node_occurrence(id) {
+        if let Some(component) = shell.document.occurrence(occ).map(|o| o.component) {
+            shell.edit_document(ctx, |d| d.rename_component(component, name));
+        }
     } else if let Some(body) = crate::design::node_body(id) {
         shell.edit_document(ctx, |d| d.rename_body(body, Some(name)));
     }
@@ -329,6 +430,33 @@ fn apply(shell: &mut Shell, ctx: &egui::Context, actions: Vec<RowAction>) {
                 rename(shell, ctx, id, name.trim());
             }
             RowAction::CancelRename => shell.browser.renaming = None,
+            RowAction::Activate(id) => shell.activate_component_row(ctx, id),
+            RowAction::Ground(id, grounded) => {
+                if let Some(occ) = crate::design::node_occurrence(id) {
+                    shell.edit_document(ctx, |d| d.set_occurrence_grounded(occ, grounded));
+                }
+            }
+            RowAction::Duplicate(id) => {
+                if let Some(occ) = crate::design::node_occurrence(id) {
+                    shell.edit_document(ctx, |d| {
+                        crate::command::assemble::move_occurrence(
+                            d,
+                            occ,
+                            &c360_core_math::Rigid3::identity(),
+                            true,
+                        )
+                        .map(|_| ())
+                    });
+                    shell.notify(ctx, "Pasted a copy in place; use Move/Copy to place it");
+                }
+            }
+            RowAction::Run(id, command) => {
+                if let Some(entity) = shell.design.root.find(id).and_then(BrowserNode::entity) {
+                    shell.selection.clear();
+                    shell.selection.pick(entity, PickMode::Add);
+                }
+                shell.run_id(ctx, command);
+            }
         }
     }
     // Clear browser-driven pre-highlight when the pointer leaves the tree; the viewport

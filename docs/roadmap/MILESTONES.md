@@ -241,7 +241,7 @@ bill of materials, linked external components.
 
 ### Acceptance checklist
 
-- [ ] Create components, nest them, and see the hierarchy in the browser.
+- [x] Create components, nest them, and see the hierarchy in the browser.
       Activate a component to edit it in context.
 - [ ] Ground a component; it stays fixed while others move.
 - [ ] Create each joint type between two components: rigid, revolute,

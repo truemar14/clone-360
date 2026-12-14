@@ -212,6 +212,24 @@ impl Shell {
         let Some((step, up)) = self.exchange.step.take() else {
             return;
         };
+        if step.assembly.is_some() {
+            let parent = self.document.active_component();
+            let result = step.import_as_components(&mut self.document, parent, up);
+            self.sync();
+            match result {
+                Ok(made) => self.notify(
+                    ctx,
+                    format!(
+                        "Imported {} as an assembly of {made} component(s), {} bodies placed",
+                        step.source,
+                        step.bodies.len()
+                    ),
+                ),
+                Err(e) => self.notify(ctx, format!("Could not import {}: {e}", step.source)),
+            }
+            self.request_view(super::ViewRequest::FitAll);
+            return;
+        }
         let data = match step.placed(up) {
             Ok(data) => data,
             Err(e) => {
@@ -219,7 +237,7 @@ impl Shell {
                 return;
             }
         };
-        let component = self.document.root_component();
+        let component = self.document.active_component();
         let source = step.source.clone();
         let before = self.document.timeline().len();
         self.edit_document(ctx, |doc| {
@@ -263,7 +281,7 @@ impl Shell {
             return;
         };
         let data = mesh.placed(&placement);
-        let component = self.document.root_component();
+        let component = self.document.active_component();
         let triangles = data.triangles.len();
         let source = mesh.source.clone();
         let before = self.document.timeline().len();
@@ -637,6 +655,72 @@ mod tests {
 
     fn temp(name: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!("c360-exchange-{}-{name}", std::process::id()))
+    }
+
+    #[test]
+    fn a_step_assembly_imports_as_components() {
+        use c360_io::brep::{Occurrence, Product, ProductId};
+        let ctx = egui::Context::default();
+        let source = Shell::new(box_document(), "Box");
+        let solid = source.regen.bodies[0].solid.clone();
+        // One part (the box) placed twice in an assembly, 100 mm apart.
+        let mut doc =
+            c360_io::step::document_from_bodies("Bracket", &[("Bracket", &solid)]).unwrap();
+        let part = ProductId(0);
+        let top = doc.brep.add_product(Product {
+            id: "ASM".into(),
+            name: "Frame".into(),
+            ..Product::default()
+        });
+        for (i, x) in [0.0, 100.0].into_iter().enumerate() {
+            doc.brep.occurrences.push(Occurrence {
+                parent: top,
+                child: part,
+                placement: c360_core_math::Rigid3::translation(x, 0.0, 0.0),
+                name: format!("Bracket:{}", i + 1),
+            });
+        }
+        let path = temp("assembly.step");
+        export::write(
+            &path,
+            &doc,
+            &ExportSettings {
+                format: ExportFormat::StepAp242,
+                ..ExportSettings::default()
+            },
+        )
+        .unwrap();
+        let written = export::with_extension(&path, ExportFormat::StepAp242);
+
+        let mut shell = Shell::new(c360_model::Document::new(), "Empty");
+        shell.begin_import_step(&ctx, &written);
+        std::fs::remove_file(&written).ok();
+        let (step, _) = shell.exchange.step.as_ref().expect("dialog open");
+        assert!(step.assembly.is_some(), "read as an assembly");
+        shell.exchange.step.as_mut().unwrap().1 = UpAxis::Y;
+        shell.finish_import_step(&ctx);
+        // Frame (the top) holds two occurrences of Bracket; the body is stored once.
+        let names: Vec<&str> = shell
+            .document
+            .components()
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect();
+        assert!(
+            names.contains(&"Frame") && names.contains(&"Bracket"),
+            "{names:?}"
+        );
+        assert_eq!(shell.regen.bodies.len(), 1);
+        let bracket = shell.regen.bodies[0].component;
+        let copies: Vec<usize> = shell.regen.instances_of(bracket).map(|(i, _)| i).collect();
+        assert_eq!(copies.len(), 2);
+        let offset = shell.regen.instance_offset(bracket, copies[1]);
+        assert!((offset.translation.vector.x - 100.0).abs() < 1e-9);
+        // One undo takes the whole import back.
+        shell.document.undo().unwrap();
+        shell.sync();
+        assert!(shell.regen.bodies.is_empty());
+        assert_eq!(shell.document.components().iter().count(), 1);
     }
 
     #[test]

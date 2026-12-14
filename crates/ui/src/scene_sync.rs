@@ -7,6 +7,7 @@
 
 use std::collections::BTreeMap;
 
+use c360_core_math::Transform3;
 use c360_kernel::{ModelingKernel, TessellationParams};
 use c360_model::{BodyId, FeatureId, SketchEntityId};
 use c360_render::{BodyStyle, Curve, CurveSet, CurveSetId, InstanceId, MeshData, Scene, SceneItem};
@@ -25,9 +26,11 @@ pub const SKETCH_COLOR: [f32; 3] = [0.20, 0.32, 0.55];
 #[derive(Debug, Default)]
 pub struct SceneSync {
     epoch: u64,
-    bodies: BTreeMap<InstanceId, BodyId>,
+    /// Solid bodies: the body each scene instance draws, and which placed copy of the
+    /// body's component it is (0 for the first, see [`EntityRef::instance`]).
+    bodies: BTreeMap<InstanceId, (BodyId, u32)>,
     /// Mesh bodies; any pick on one selects the whole body.
-    meshes: BTreeMap<InstanceId, BodyId>,
+    meshes: BTreeMap<InstanceId, (BodyId, u32)>,
     /// What each body and mesh body instance draws, for window selection.
     geometry: BTreeMap<InstanceId, MeshData>,
     sketches: BTreeMap<CurveSetId, FeatureId>,
@@ -92,7 +95,11 @@ impl SceneSync {
 
         let kernel = shell.kernel();
         for body in &shell.regen.bodies {
-            if !shell.design.is_visible(body_node(body.id)) {
+            if !shell.design.is_visible_in_component(body_node(body.id)) {
+                continue;
+            }
+            let copies = placed_copies(shell, body.component);
+            if copies.is_empty() {
                 continue;
             }
             let params = TessellationParams::for_solid(&body.solid);
@@ -103,31 +110,43 @@ impl SceneSync {
                     continue;
                 }
             };
-            match scene
-                .add_mesh(&mesh)
-                .and_then(|m| scene.add_instance(m, Default::default(), BodyStyle::default()))
-            {
-                Ok(instance) => {
-                    self.bodies.insert(instance, body.id);
-                    self.geometry.insert(instance, mesh);
+            let Ok(mesh_id) = scene.add_mesh(&mesh).inspect_err(|e| {
+                log::error!("body {} rejected by the renderer: {e}", body.id);
+            }) else {
+                continue;
+            };
+            for (tag, offset) in copies {
+                match scene.add_instance(mesh_id, offset, BodyStyle::default()) {
+                    Ok(instance) => {
+                        self.bodies.insert(instance, (body.id, tag));
+                        self.geometry.insert(instance, transformed(&mesh, &offset));
+                    }
+                    Err(e) => log::error!("body {} rejected by the renderer: {e}", body.id),
                 }
-                Err(e) => log::error!("body {} rejected by the renderer: {e}", body.id),
             }
         }
         for body in &shell.regen.meshes {
-            if !shell.design.is_visible(body_node(body.id)) {
+            if !shell.design.is_visible_in_component(body_node(body.id)) {
+                continue;
+            }
+            let copies = placed_copies(shell, body.component);
+            if copies.is_empty() {
                 continue;
             }
             let mesh = mesh_body_data(&body.mesh);
-            match scene
-                .add_mesh(&mesh)
-                .and_then(|m| scene.add_instance(m, Default::default(), BodyStyle::default()))
-            {
-                Ok(instance) => {
-                    self.meshes.insert(instance, body.id);
-                    self.geometry.insert(instance, mesh);
+            let Ok(mesh_id) = scene.add_mesh(&mesh).inspect_err(|e| {
+                log::error!("mesh body {} rejected by the renderer: {e}", body.id);
+            }) else {
+                continue;
+            };
+            for (tag, offset) in copies {
+                match scene.add_instance(mesh_id, offset, BodyStyle::default()) {
+                    Ok(instance) => {
+                        self.meshes.insert(instance, (body.id, tag));
+                        self.geometry.insert(instance, transformed(&mesh, &offset));
+                    }
+                    Err(e) => log::error!("mesh body {} rejected by the renderer: {e}", body.id),
                 }
-                Err(e) => log::error!("mesh body {} rejected by the renderer: {e}", body.id),
             }
         }
         let active = shell.design.active_sketch;
@@ -184,15 +203,25 @@ impl SceneSync {
 
     /// The solid body drawn by a scene instance.
     pub fn body(&self, instance: InstanceId) -> Option<BodyId> {
+        self.bodies.get(&instance).map(|(b, _)| *b)
+    }
+
+    /// The solid body and placed copy drawn by a scene instance.
+    fn body_copy(&self, instance: InstanceId) -> Option<(BodyId, u32)> {
         self.bodies.get(&instance).copied()
     }
 
-    /// The scene instance drawing a solid or mesh body.
+    /// The scene instance drawing a solid or mesh body (its first placed copy).
     pub fn instance(&self, body: BodyId) -> Option<InstanceId> {
+        self.instance_of(body, 0)
+    }
+
+    /// The scene instance drawing one placed copy of a solid or mesh body.
+    pub fn instance_of(&self, body: BodyId, copy: u32) -> Option<InstanceId> {
         self.bodies
             .iter()
             .chain(&self.meshes)
-            .find(|(_, b)| **b == body)
+            .find(|(_, b)| **b == (body, copy))
             .map(|(i, _)| *i)
     }
 
@@ -218,21 +247,25 @@ impl SceneSync {
             | SceneItem::Vertex { instance: i, .. } => self.meshes.get(&i),
             SceneItem::Curve { .. } => None,
         };
-        if let Some(&body) = mesh_instance {
+        if let Some(&(body, copy)) = mesh_instance {
             // A mesh body has no faces or edges to pick; it is a body or nothing.
             return filter
                 .allows(EntityKind::Body)
-                .then(|| EntityRef::new(EntityKind::Body, body_node(body)));
+                .then(|| EntityRef::new(EntityKind::Body, body_node(body)).on_instance(copy));
         }
-        let (body, kind, index) = match item {
-            SceneItem::Body(i) => (self.body(i)?, EntityKind::Body, 0),
+        let ((body, copy), kind, index) = match item {
+            SceneItem::Body(i) => (self.body_copy(i)?, EntityKind::Body, 0),
             SceneItem::Face { instance, face } if self.profiles.contains_key(&instance) => {
                 return Some(design::profile_ref(self.profiles[&instance], face as usize));
             }
-            SceneItem::Face { instance, face } => (self.body(instance)?, EntityKind::Face, face),
-            SceneItem::Edge { instance, edge } => (self.body(instance)?, EntityKind::Edge, edge),
+            SceneItem::Face { instance, face } => {
+                (self.body_copy(instance)?, EntityKind::Face, face)
+            }
+            SceneItem::Edge { instance, edge } => {
+                (self.body_copy(instance)?, EntityKind::Edge, edge)
+            }
             SceneItem::Vertex { instance, vertex } => {
-                (self.body(instance)?, EntityKind::Vertex, vertex)
+                (self.body_copy(instance)?, EntityKind::Vertex, vertex)
             }
             SceneItem::Curve { set, curve } => {
                 let sketch = *self.sketches.get(&set)?;
@@ -244,9 +277,9 @@ impl SceneSync {
             }
         };
         if kind == EntityKind::Body || !filter.allows(kind) && filter.allows(EntityKind::Body) {
-            return Some(EntityRef::new(EntityKind::Body, body_node(body)));
+            return Some(EntityRef::new(EntityKind::Body, body_node(body)).on_instance(copy));
         }
-        Some(topo_ref(kind, body, index))
+        Some(topo_ref(kind, body, index).on_instance(copy))
     }
 
     /// What a window selection picks: entities the filter allows whose points all lie in
@@ -310,22 +343,22 @@ impl SceneSync {
         let mut out = Vec::new();
         for (instance, mesh) in &self.geometry {
             let screen: Vec<Option<DVec2>> = mesh.positions.iter().map(project).collect();
-            let whole = |out: &mut Vec<EntityRef>, body| {
+            let whole = |out: &mut Vec<EntityRef>, (body, copy): (BodyId, u32)| {
                 if filter.allows(EntityKind::Body)
                     && triangles_hit(&screen, &mut mesh.indices.chunks_exact(3))
                 {
-                    out.push(EntityRef::new(EntityKind::Body, body_node(body)));
+                    out.push(EntityRef::new(EntityKind::Body, body_node(body)).on_instance(copy));
                 }
             };
             if let Some(&body) = self.meshes.get(instance) {
                 whole(&mut out, body);
                 continue;
             }
-            let Some(&body) = self.bodies.get(instance) else {
+            let Some(&(body, copy)) = self.bodies.get(instance) else {
                 continue;
             };
             if !topo {
-                whole(&mut out, body);
+                whole(&mut out, (body, copy));
                 continue;
             }
             if filter.allows(EntityKind::Face) {
@@ -336,7 +369,7 @@ impl SceneSync {
                 for (face, tris) in faces {
                     let mut tris = tris.iter().map(|&t| &mesh.indices[3 * t..3 * t + 3]);
                     if triangles_hit(&screen, &mut tris) {
-                        out.push(topo_ref(EntityKind::Face, body, face));
+                        out.push(topo_ref(EntityKind::Face, body, face).on_instance(copy));
                     }
                 }
             }
@@ -352,14 +385,14 @@ impl SceneSync {
                         all_inside(&mut pts.into_iter())
                     };
                     if hit {
-                        out.push(topo_ref(EntityKind::Edge, body, edge.id));
+                        out.push(topo_ref(EntityKind::Edge, body, edge.id).on_instance(copy));
                     }
                 }
             }
             if filter.allows(EntityKind::Vertex) {
                 for v in &mesh.vertices {
                     if project(&v.position).is_some_and(inside) {
-                        out.push(topo_ref(EntityKind::Vertex, body, v.id));
+                        out.push(topo_ref(EntityKind::Vertex, body, v.id).on_instance(copy));
                     }
                 }
             }
@@ -371,11 +404,12 @@ impl SceneSync {
     pub fn item(&self, entity: EntityRef) -> Option<SceneItem> {
         match entity.kind {
             EntityKind::Body => Some(SceneItem::Body(
-                self.instance(design::node_body(entity.id)?)?,
+                self.instance_of(design::node_body(entity.id)?, entity.instance)?,
             )),
+            EntityKind::Component => None,
             EntityKind::Face | EntityKind::Edge | EntityKind::Vertex => {
                 let (body, index) = topo_of(entity)?;
-                let instance = self.instance(body)?;
+                let instance = self.instance_of(body, entity.instance)?;
                 Some(match entity.kind {
                     EntityKind::Face => SceneItem::Face {
                         instance,
@@ -539,6 +573,51 @@ fn profile_mesh(geometry: &c360_model::SketchGeometry) -> Option<MeshData> {
         }
     }
     (!mesh.indices.is_empty()).then_some(mesh)
+}
+
+/// The shown placed copies of a component, as (pick tag, offset from where its bodies
+/// are stored). The first copy has tag 0.
+fn placed_copies(shell: &Shell, component: c360_model::ComponentId) -> Vec<(u32, Transform3)> {
+    let regen = &shell.regen;
+    let Some(primary) = regen.primary_instance(component) else {
+        return Vec::new();
+    };
+    regen
+        .instances_of(component)
+        .filter(|(_, i)| shell.design.instance_visible(i))
+        .map(|(index, _)| {
+            let tag = if index == primary { 0 } else { index as u32 };
+            let offset = regen.instance_offset(component, index);
+            (tag, nalgebra_affine(&offset))
+        })
+        .collect()
+}
+
+fn nalgebra_affine(iso: &c360_core_math::Rigid3) -> Transform3 {
+    Transform3::from_matrix_unchecked(iso.to_homogeneous())
+}
+
+/// A copy of a mesh moved by `xf` (for window selection, which works on what is drawn).
+fn transformed(mesh: &MeshData, xf: &Transform3) -> MeshData {
+    if *xf == Transform3::identity() {
+        return mesh.clone();
+    }
+    let mut out = mesh.clone();
+    for p in &mut out.positions {
+        *p = xf * *p;
+    }
+    for n in &mut out.normals {
+        *n = xf * *n;
+    }
+    for e in &mut out.edges {
+        for p in &mut e.points {
+            *p = xf * *p;
+        }
+    }
+    for v in &mut out.vertices {
+        v.position = xf * v.position;
+    }
+    out
 }
 
 fn curve_id(id: SketchEntityId) -> u32 {

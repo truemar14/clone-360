@@ -82,12 +82,26 @@ pub struct EntityRef {
     pub kind: EntityKind,
     /// Opaque identifier, unique per kind.
     pub id: u64,
+    /// For bodies, faces, edges and vertices: which placed copy of the body's component
+    /// was picked, as an index into the regeneration's instances. 0 (the root instance)
+    /// stands for the component's first instance, where the body is stored.
+    #[serde(default)]
+    pub instance: u32,
 }
 
 impl EntityRef {
     /// Create a reference.
     pub const fn new(kind: EntityKind, id: u64) -> Self {
-        Self { kind, id }
+        Self {
+            kind,
+            id,
+            instance: 0,
+        }
+    }
+
+    /// The same entity on another placed copy of its component.
+    pub const fn on_instance(self, instance: u32) -> Self {
+        Self { instance, ..self }
     }
 }
 

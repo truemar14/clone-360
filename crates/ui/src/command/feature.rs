@@ -135,6 +135,16 @@ pub struct FeatureCommand {
 }
 
 impl FeatureCommand {
+    /// Whether the Operation is New Component.
+    fn new_component(&self) -> bool {
+        let field = match self.kind {
+            FeatureType::Extrude => ex::OPERATION,
+            FeatureType::Revolve => rv::OPERATION,
+            _ => return false,
+        };
+        self.form.choice(field) == super::assemble::NEW_COMPONENT
+    }
+
     /// A new feature of `kind`.
     pub fn new(spec: &'static CommandSpec, kind: FeatureType) -> Self {
         Self {
@@ -558,7 +568,7 @@ impl FeatureCommand {
                 .document
                 .add_feature(Feature {
                     name: String::new(),
-                    component: cx.document.root_component(),
+                    component: cx.document.active_component(),
                     kind,
                 })
                 .map(|id| {
@@ -611,7 +621,7 @@ pub(crate) fn axis_ref(e: EntityRef, doc: &Document, regen: &Regeneration) -> Op
     match design::origin_item(e.id) {
         Some(design::OriginItem::Axis(axis)) if e.kind == EntityKind::Construction => {
             Some(AxisRef::Origin {
-                component: doc.root_component(),
+                component: doc.active_component(),
                 axis,
             })
         }
@@ -720,6 +730,12 @@ impl Command for FeatureCommand {
         }
         self.validate(cx.design)?;
         self.drop_unused_params(cx.document);
+        if self.new_component()
+            && let Some(id) = self.preview
+            && let Err(e) = super::assemble::into_new_component(cx.document, id)
+        {
+            return Err(CommandError::Unavailable(sentence(&e.to_string())));
+        }
         if let Some(marker) = self.restore_marker.take() {
             let _ = cx
                 .document

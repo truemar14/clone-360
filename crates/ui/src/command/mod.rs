@@ -12,6 +12,7 @@
 //! in their spec, which say so on OK and change nothing. Extrude and Revolve are
 //! [`FeatureCommand`]s: the same dialog, building a real feature with a live preview.
 
+pub mod assemble;
 pub mod create;
 pub mod dialog;
 pub mod feature;
@@ -21,6 +22,7 @@ pub mod keymap;
 pub mod modify;
 pub mod registry;
 
+pub use assemble::{ComponentCommand, MoveCommand};
 pub use create::{CreateCommand, CreateType};
 pub use dialog::DialogCommand;
 pub(crate) use feature::plane_ref;
@@ -418,6 +420,10 @@ pub fn instantiate(spec: &'static CommandSpec) -> Result<Box<dyn Command>, Actio
                 Ok(Box::new(inspect::PropertiesCommand::new(spec)))
             }
             ("section_analysis", None) => Ok(Box::new(inspect::SectionCommand::new(spec))),
+            ("move_copy", None) => Ok(Box::new(MoveCommand::new(spec))),
+            ("new_component" | "create_components_from_bodies", None) => Ok(Box::new(
+                ComponentCommand::for_command(spec).expect("listed above"),
+            )),
             (id, None) => {
                 if let Some(kind) = ModifyType::for_command(id) {
                     Ok(Box::new(ModifyCommand::new(spec, kind)))

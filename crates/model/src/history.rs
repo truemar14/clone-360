@@ -51,6 +51,10 @@ pub(crate) enum Change {
         body: BodyId,
         name: Option<String>,
     },
+    SetBodyComponent {
+        body: BodyId,
+        component: Option<ComponentId>,
+    },
     SetSettings(DocumentSettings),
 }
 
@@ -177,6 +181,21 @@ impl Change {
                     None => data.body_names.remove(&body),
                 };
                 Change::SetBodyName { body, name: old }
+            }
+            Change::SetBodyComponent { body, component } => {
+                if let Some(c) = component
+                    && !data.components.contains(c)
+                {
+                    return Err(ComponentError::NotFound(c).into());
+                }
+                let old = match component {
+                    Some(c) => data.body_components.insert(body, c),
+                    None => data.body_components.remove(&body),
+                };
+                Change::SetBodyComponent {
+                    body,
+                    component: old,
+                }
             }
             Change::SetSettings(settings) => {
                 Change::SetSettings(std::mem::replace(&mut data.settings, settings))

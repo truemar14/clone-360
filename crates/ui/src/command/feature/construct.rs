@@ -55,7 +55,7 @@ pub(crate) fn plane_ref(
         && let Some(OriginItem::Plane(plane)) = design::origin_item(e.id)
     {
         return Ok(PlaneRef::Origin {
-            component: doc.root_component(),
+            component: doc.active_component(),
             plane,
         });
     }
@@ -115,7 +115,7 @@ pub(super) fn point_ref(
         };
     }
     if e.kind == EntityKind::Construction && design::origin_item(e.id) == Some(OriginItem::Point) {
-        return Ok(PointRef::Origin(doc.root_component()));
+        return Ok(PointRef::Origin(doc.active_component()));
     }
     match construction_feature(e).and_then(|f| Some((f, &doc.feature(f)?.feature.kind))) {
         Some((f, FeatureKind::ConstructionPoint(_))) => Ok(PointRef::Construction(f)),
@@ -191,7 +191,7 @@ fn point_entity(r: &PointRef) -> Option<EntityRef> {
 /// The plane a Plane at Angle turns from: the sketch plane of a sketch line, otherwise
 /// the origin plane that contains the axis direction best.
 fn hinge_plane(axis: &AxisRef, doc: &Document, regen: &Regeneration) -> Result<PlaneRef, String> {
-    let component = doc.root_component();
+    let component = doc.active_component();
     let origin = |plane| PlaneRef::Origin { component, plane };
     match axis {
         AxisRef::SketchLine { sketch, .. } => match doc.feature(*sketch).map(|n| &n.feature.kind) {

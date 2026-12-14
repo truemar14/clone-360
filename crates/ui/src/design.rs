@@ -12,7 +12,9 @@ use std::collections::BTreeMap;
 use c360_model::naming::{OriginAxis, OriginPlane};
 use c360_model::params::ParamKind;
 use c360_model::units::Unit;
-use c360_model::{BodyId, Document, FeatureId, FeatureStatus, Regeneration};
+use c360_model::{
+    BodyId, ComponentId, Document, FeatureId, FeatureStatus, OccurrenceId, Regeneration,
+};
 
 use crate::icons;
 use crate::selection::{EntityKind, EntityRef};
@@ -321,6 +323,10 @@ pub struct DesignView {
     pub parameters: Vec<Parameter>,
     /// Browser node of the sketch being edited, if any (shows the contextual Sketch tab).
     pub active_sketch: Option<NodeId>,
+    /// Browser row of the activated component (the root row when the root is active).
+    pub active_component: NodeId,
+    /// Rows of grounded occurrences (drawn with a pin).
+    pub grounded: Vec<NodeId>,
 }
 
 /// Browser node ids.
@@ -349,6 +355,32 @@ pub mod node {
     pub const FEATURE: NodeId = 1 << 40;
     /// Offset of body rows.
     pub const BODY: NodeId = 2 << 40;
+    /// Offset of occurrence rows: `OCCURRENCE + (occurrence id << 4)`, with that
+    /// occurrence's folders at `+ 1` (Bodies), `+ 2` (Sketches), `+ 3` (Construction).
+    pub const OCCURRENCE: NodeId = 3 << 40;
+}
+
+/// The browser row of a component occurrence.
+pub fn occurrence_node(occ: OccurrenceId) -> NodeId {
+    node::OCCURRENCE + (occ.0 << 4)
+}
+
+/// The occurrence behind an occurrence row (not its folders).
+pub fn node_occurrence(id: NodeId) -> Option<OccurrenceId> {
+    let rel = id.checked_sub(node::OCCURRENCE)?;
+    (rel & 0xf == 0).then_some(OccurrenceId(rel >> 4))
+}
+
+/// The occurrence a component pick stands for (`None` for the root component).
+pub fn component_occurrence(e: EntityRef) -> Option<OccurrenceId> {
+    (e.kind == EntityKind::Component)
+        .then(|| node_occurrence(e.id))
+        .flatten()
+}
+
+/// The component pick for an occurrence.
+pub fn component_ref(occ: OccurrenceId) -> EntityRef {
+    EntityRef::new(EntityKind::Component, occurrence_node(occ))
 }
 
 /// What an origin row stands for.
@@ -546,7 +578,9 @@ impl DesignView {
     /// parameters.
     pub fn project(doc: &Document, regen: &Regeneration, name: &str, states: &NodeStates) -> Self {
         let units = length_unit(doc.settings().length_unit);
-        let mut bodies = BrowserNode::new(node::BODIES, NodeKind::Folder, "Bodies");
+        let root_component = doc.root_component();
+        // Folders per component: bodies, sketches, construction.
+        let mut contents: BTreeMap<ComponentId, [Vec<BrowserNode>; 3]> = BTreeMap::new();
         for (i, body) in regen.bodies.iter().enumerate() {
             let name = doc
                 .data()
@@ -555,9 +589,11 @@ impl DesignView {
                 .cloned()
                 .or_else(|| doc.imported_body_name(body.id))
                 .unwrap_or_else(|| format!("Body{}", i + 1));
-            bodies
-                .children
-                .push(BrowserNode::new(body_node(body.id), NodeKind::Body, &name));
+            contents.entry(body.component).or_default()[0].push(BrowserNode::new(
+                body_node(body.id),
+                NodeKind::Body,
+                &name,
+            ));
         }
         for body in &regen.meshes {
             let name = doc
@@ -574,23 +610,20 @@ impl DesignView {
                     },
                 )
                 .unwrap_or_else(|| "Mesh".to_owned());
-            bodies.children.push(BrowserNode::new(
+            contents.entry(body.component).or_default()[0].push(BrowserNode::new(
                 body_node(body.id),
                 NodeKind::MeshBody,
                 &name,
             ));
         }
-        let mut sketches = BrowserNode::new(node::SKETCHES, NodeKind::Folder, "Sketches");
-        let mut construction =
-            BrowserNode::new(node::CONSTRUCTION, NodeKind::Folder, "Construction");
         let mut timeline = Vec::new();
         for &id in doc.timeline() {
             let Some(n) = doc.feature(id) else { continue };
             let kind = feature_kind(&n.feature.kind);
             let row = match kind {
-                FeatureKind::Sketch => Some((&mut sketches, NodeKind::Sketch)),
+                FeatureKind::Sketch => Some((1, NodeKind::Sketch)),
                 FeatureKind::Construction => Some((
-                    &mut construction,
+                    2,
                     match &n.feature.kind {
                         c360_model::FeatureKind::ConstructionAxis(_) => NodeKind::Axis,
                         c360_model::FeatureKind::ConstructionPoint(_) => NodeKind::Point,
@@ -601,7 +634,7 @@ impl DesignView {
             };
             let node = row.map(|(folder, node_kind)| {
                 let row = BrowserNode::new(feature_node(id), node_kind, &n.feature.name);
-                folder.children.push(row);
+                contents.entry(n.feature.component).or_default()[folder].push(row);
                 feature_node(id)
             });
             let status = regen.status(id);
@@ -621,6 +654,24 @@ impl DesignView {
                 node,
             });
         }
+        let folders = |contents: &mut BTreeMap<ComponentId, [Vec<BrowserNode>; 3]>,
+                       component: ComponentId,
+                       ids: [NodeId; 3]| {
+            let [bodies, sketches, construction] = contents.remove(&component).unwrap_or_default();
+            [
+                ("Bodies", bodies),
+                ("Sketches", sketches),
+                ("Construction", construction),
+            ]
+            .into_iter()
+            .zip(ids)
+            .map(|((name, children), id)| {
+                let mut folder = BrowserNode::new(id, NodeKind::Folder, name);
+                folder.children = children;
+                folder
+            })
+            .collect::<Vec<_>>()
+        };
         let mut root = BrowserNode::new(node::ROOT, NodeKind::Component, name);
         root.expanded = true;
         root.children = vec![
@@ -631,17 +682,40 @@ impl DesignView {
             ),
             BrowserNode::new(node::NAMED_VIEWS, NodeKind::NamedViews, "Named Views"),
             origin_folder(),
-            bodies,
-            sketches,
-            construction,
-            BrowserNode::new(node::JOINTS, NodeKind::Folder, "Joints"),
         ];
+        root.children.extend(folders(
+            &mut contents,
+            root_component,
+            [node::BODIES, node::SKETCHES, node::CONSTRUCTION],
+        ));
+        root.children
+            .push(BrowserNode::new(node::JOINTS, NodeKind::Folder, "Joints"));
+        // Component occurrences, each with its own folders. A component placed several
+        // times lists its contents under its first occurrence only.
+        let mut shown: std::collections::BTreeSet<ComponentId> = Default::default();
+        let mut ordinal: BTreeMap<ComponentId, usize> = BTreeMap::new();
+        let mut grounded = Vec::new();
+        root.children.extend(occurrence_rows(
+            doc,
+            root_component,
+            &mut contents,
+            &mut shown,
+            &mut ordinal,
+            &mut grounded,
+            &folders,
+        ));
         // Folders with content start open, like Fusion's.
-        for folder in &mut root.children {
-            if folder.kind == NodeKind::Folder && !folder.children.is_empty() {
-                folder.expanded = true;
+        fn open_folders(node: &mut BrowserNode) {
+            for child in &mut node.children {
+                if child.kind == NodeKind::Folder && !child.children.is_empty() {
+                    child.expanded = true;
+                }
+                if child.kind == NodeKind::Component {
+                    open_folders(child);
+                }
             }
         }
+        open_folders(&mut root);
         apply_states(&mut root, states);
 
         let parameters = doc
@@ -693,6 +767,8 @@ impl DesignView {
             marker: doc.marker(),
             parameters,
             active_sketch: None,
+            active_component: active_component_row(doc),
+            grounded,
         }
     }
 
@@ -718,6 +794,36 @@ impl DesignView {
             .iter()
             .find(|p| p.name == name)
             .and_then(|p| p.value.as_ref().ok().copied())
+    }
+
+    /// Whether a placed copy of a component is shown: every occurrence on its path that
+    /// has a row is visible there (with its parents).
+    pub fn instance_visible(&self, instance: &c360_model::regen::Instance) -> bool {
+        instance.visible
+            && instance.path.iter().all(|occ| {
+                let id = occurrence_node(*occ);
+                self.root.find(id).is_none() || self.is_visible(id)
+            })
+            && self.root.visible
+    }
+
+    /// Whether a row's own eye and those of its parents up to (not including) its
+    /// component row are open: visibility inside the component, which each placed copy
+    /// of the component combines with [`DesignView::instance_visible`].
+    pub fn is_visible_in_component(&self, id: NodeId) -> bool {
+        fn walk(node: &BrowserNode, id: NodeId) -> Option<bool> {
+            if node.id == id {
+                return Some(node.visible);
+            }
+            node.children.iter().find_map(|c| walk(c, id)).map(|v| {
+                if node.kind == NodeKind::Component {
+                    v
+                } else {
+                    v && (node.visible || !node.kind.has_visibility())
+                }
+            })
+        }
+        walk(&self.root, id).unwrap_or(false)
     }
 
     /// Whether a browser row is shown (its eye and every parent's eye are open).
@@ -818,6 +924,74 @@ fn apply_states(node: &mut BrowserNode, states: &NodeStates) {
     for c in &mut node.children {
         apply_states(c, states);
     }
+}
+
+/// The browser row of the activated component.
+fn active_component_row(doc: &Document) -> NodeId {
+    let active = doc.active_component();
+    if active == doc.root_component() {
+        return node::ROOT;
+    }
+    doc.components()
+        .flatten()
+        .into_iter()
+        .find(|(_, c, _)| *c == active)
+        .and_then(|(path, ..)| path.last().map(|o| occurrence_node(*o)))
+        .unwrap_or(node::ROOT)
+}
+
+type Folders<'a> = dyn Fn(
+        &mut BTreeMap<ComponentId, [Vec<BrowserNode>; 3]>,
+        ComponentId,
+        [NodeId; 3],
+    ) -> Vec<BrowserNode>
+    + 'a;
+
+/// Rows for the occurrences inside `component`, recursively.
+fn occurrence_rows(
+    doc: &Document,
+    component: ComponentId,
+    contents: &mut BTreeMap<ComponentId, [Vec<BrowserNode>; 3]>,
+    shown: &mut std::collections::BTreeSet<ComponentId>,
+    ordinal: &mut BTreeMap<ComponentId, usize>,
+    grounded: &mut Vec<NodeId>,
+    folders: &Folders<'_>,
+) -> Vec<BrowserNode> {
+    let Some(def) = doc.components().get(component) else {
+        return Vec::new();
+    };
+    let mut rows = Vec::new();
+    for occ in &def.occurrences {
+        let Some(child) = doc.components().get(occ.component) else {
+            continue;
+        };
+        let n = ordinal.entry(occ.component).or_default();
+        *n += 1;
+        let id = occurrence_node(occ.id);
+        let mut row = BrowserNode::new(id, NodeKind::Component, &format!("{}:{n}", child.name));
+        if occ.grounded {
+            grounded.push(id);
+        }
+        // Each component's contents show once, under its first occurrence; nested
+        // occurrences appear under it too (a cycle in loaded data stops here).
+        if shown.insert(occ.component) {
+            row.children = folders(contents, occ.component, [id + 1, id + 2, id + 3])
+                .into_iter()
+                .filter(|f| !f.children.is_empty())
+                .collect();
+            row.children.extend(occurrence_rows(
+                doc,
+                occ.component,
+                contents,
+                shown,
+                ordinal,
+                grounded,
+                folders,
+            ));
+        }
+        rows.push(row);
+    }
+    rows
 }
 
 fn origin_folder() -> BrowserNode {
