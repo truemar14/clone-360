@@ -18,6 +18,7 @@
 
 pub mod assembly;
 pub mod component;
+pub mod contact;
 pub mod document;
 pub mod expr;
 pub mod feature;

@@ -31,7 +31,8 @@ pub(super) fn show(shell: &mut Shell, ui: &mut egui::Ui) {
                     (Some(m), _) => m.text.clone(),
                     (None, Some(cmd)) => cmd.hint(),
                     (None, None) => shell
-                        .sketch_hint()
+                        .motion_status()
+                        .or_else(|| shell.sketch_hint())
                         .unwrap_or_else(|| "Select an object or choose a command".to_owned()),
                 };
                 ui.label(RichText::new(text).small().color(palette.text));

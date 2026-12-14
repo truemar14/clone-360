@@ -329,6 +329,10 @@ fn row(
                     actions.push(RowAction::Run(node.id, "drive_joints"));
                     ui.close();
                 }
+                if ui.button("Animate Joint").clicked() {
+                    actions.push(RowAction::Run(node.id, "animate_joint"));
+                    ui.close();
+                }
                 if ui.button("Motion Link").clicked() {
                     actions.push(RowAction::Run(node.id, "motion_link"));
                     ui.close();

@@ -171,6 +171,8 @@ pub enum Action {
     About,
     /// Delete the selection.
     Delete,
+    /// Play the selected joint's motion until Esc.
+    AnimateJoint,
     /// Open the selection filter menu.
     SelectionFilters,
     /// Return to plain selection: end the running command and explain window selection.
@@ -424,7 +426,7 @@ pub fn instantiate(spec: &'static CommandSpec) -> Result<Box<dyn Command>, Actio
             ("move_copy", None) => Ok(Box::new(MoveCommand::new(spec))),
             ("joint" | "as_built_joint", None) => Ok(Box::new(joints::JointCommand::new(spec))),
             ("drive_joints", None) => Ok(Box::new(joints::DriveCommand::new(spec))),
-            ("joint_origin" | "rigid_group" | "motion_link", None) => Ok(Box::new(
+            ("joint_origin" | "rigid_group" | "motion_link" | "contact_set", None) => Ok(Box::new(
                 joints::AssemblyFeatureCommand::for_command(spec).expect("listed above"),
             )),
             ("new_component" | "create_components_from_bodies", None) => Ok(Box::new(

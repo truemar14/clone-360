@@ -82,6 +82,20 @@ pub struct Assembly {
     pub links: Vec<SolverLink>,
     /// A typical size of the assembly in mm, to weigh rotations against translations.
     pub scale: f64,
+    /// Points being dragged (filled from [`Request::pulls`] while solving).
+    pub pulls: Vec<Pull>,
+}
+
+/// Drag a point of an occurrence toward a target: the solver moves the mechanism as far
+/// as its joints allow, as close to the target as it can get.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Pull {
+    /// The occurrence path dragged.
+    pub path: Vec<OccurrenceId>,
+    /// The grabbed point, in the dragged component's space.
+    pub point: c360_core_math::Point3,
+    /// Where the pointer wants it, in the world.
+    pub target: c360_core_math::Point3,
 }
 
 /// Move one motion of a joint by `delta` (mm or radians) from where it is.
@@ -102,6 +116,8 @@ pub struct Request {
     pub drives: Vec<Drive>,
     /// Occurrences that should move only if nothing else can.
     pub anchors: BTreeSet<OccurrenceId>,
+    /// Points to drag.
+    pub pulls: Vec<Pull>,
 }
 
 /// The result of a solve.
@@ -227,7 +243,12 @@ enum Term {
         dof: usize,
         target: f64,
     },
+    /// Pull `i` (weak: joints win).
+    Pull(usize),
 }
+
+/// How much a drag counts against the joints in the first, compromise pass.
+const PULL_WEIGHT: f64 = 0.05;
 
 /// Angle bookkeeping for one solve step: unwrapped values follow wrapped ones from a
 /// reference taken at the start of the step.
@@ -380,6 +401,11 @@ fn residuals(
                 out.push(0.0);
             }
         }
+        Term::Pull(i) => {
+            let p = &asm.pulls[i];
+            let d: Vector3 = world(placements, &p.path) * p.point - p.target;
+            out.extend(d.iter().map(|v| v * PULL_WEIGHT));
+        }
         Term::Hold { joint, dof, target } => {
             let j = &asm.joints[joint];
             let d = j.kind.dofs()[dof];
@@ -403,6 +429,7 @@ fn term_occurrences(asm: &Assembly, term: Term) -> Vec<OccurrenceId> {
             out.extend(asm.groups[g].members[0].iter().copied());
             out.extend(asm.groups[g].members[m].iter().copied());
         }
+        Term::Pull(i) => out.extend(asm.pulls[i].path.iter().copied()),
         Term::Link(i) => {
             for f in [asm.links[i].first.0, asm.links[i].second.0] {
                 if let Some(j) = asm.joints.iter().position(|j| j.id == f) {
@@ -464,9 +491,10 @@ pub fn solve(asm: &Assembly, request: &Request) -> Solution {
     let mut placements = asm.placements.clone();
     let scale = asm.scale.max(1.0);
     let asm_scaled;
-    let asm = if (asm.scale - scale).abs() > 0.0 {
+    let asm = if (asm.scale - scale).abs() > 0.0 || !request.pulls.is_empty() {
         asm_scaled = Assembly {
             scale,
+            pulls: request.pulls.clone(),
             ..asm.clone()
         };
         &asm_scaled
@@ -475,7 +503,13 @@ pub fn solve(asm: &Assembly, request: &Request) -> Solution {
     };
 
     let free = free_occurrences(asm);
-    let stiffness = stiffness(asm, &free, &request.anchors);
+    let mut stiffness = stiffness(asm, &free, &request.anchors);
+    // A dragged occurrence moves before anything else.
+    for p in &asm.pulls {
+        if let Some(i) = p.path.last().and_then(|o| free.iter().position(|f| f == o)) {
+            stiffness[i] *= 1e-3;
+        }
+    }
     // Rigid groups keep the relative placements they had before anything moved.
     let start = placements.clone();
     snap_misaligned(asm, &free, &stiffness, &mut placements);
@@ -562,6 +596,21 @@ pub fn solve(asm: &Assembly, request: &Request) -> Solution {
                 if !driven.contains(&(joint, dof)) {
                     all.push(Term::Hold { joint, dof, target });
                 }
+            }
+            if !asm.pulls.is_empty() {
+                // A compromise between the drag and the joints, then the joints exactly.
+                let mut pulled = all.clone();
+                pulled.extend((0..asm.pulls.len()).map(Term::Pull));
+                least_squares(
+                    asm,
+                    &pulled,
+                    &free,
+                    &stiffness,
+                    &start,
+                    &tracker,
+                    &origin,
+                    &mut placements,
+                );
             }
             least_squares(
                 asm,
@@ -682,6 +731,9 @@ fn free_occurrences(asm: &Assembly) -> Vec<OccurrenceId> {
         for m in &g.members {
             set.extend(m.last().copied());
         }
+    }
+    for p in &asm.pulls {
+        set.extend(p.path.last().copied());
     }
     set.into_iter()
         .filter(|o| !asm.grounded.contains(o) && asm.placements.contains_key(o))
@@ -848,7 +900,7 @@ fn least_squares(
     sys.eval(placements, start, tracker, origin, None, &mut r);
     let norm = |r: &[f64]| r.iter().map(|x| x * x).sum::<f64>();
     let mut cost = norm(&r);
-    let mut lambda = 1e-9;
+    let mut lambda = 1e-12;
     let h = 1e-7 * scale;
     for _ in 0..200 {
         if r.iter().all(|v| v.abs() < tol) {
@@ -874,21 +926,41 @@ fn least_squares(
         let rv = DVector::from_column_slice(&r);
         let jtj = jac.transpose() * &jac;
         let g = jac.transpose() * rv;
+        // Damping relative to the problem's own scale (Marquardt).
+        let mean = (jtj.trace() / n as f64).max(1e-300);
         let mut accepted = false;
-        for _ in 0..12 {
+        for _ in 0..24 {
             let mut a = jtj.clone();
             for i in 0..n {
-                a[(i, i)] += lambda;
+                a[(i, i)] += lambda * mean;
             }
             let Some(chol) = a.cholesky() else {
                 lambda *= 10.0;
                 continue;
             };
             let y = chol.solve(&(-&g));
+            let mut steps: Vec<[f64; 6]> = (0..sys.free.len())
+                .map(|k| std::array::from_fn(|c| y[6 * k + c] / sys.stiffness[k]))
+                .collect();
+            // Trust region: no occurrence turns more than half a radian or moves more
+            // than half the assembly's size in one step (Gauss-Newton overshoots arcs).
+            let biggest = steps
+                .iter()
+                .map(|d| {
+                    let t = Vector3::new(d[0], d[1], d[2]).norm() / scale;
+                    let r = Vector3::new(d[3], d[4], d[5]).norm() / scale;
+                    t.max(r)
+                })
+                .fold(0.0_f64, f64::max);
+            if biggest > 0.5 {
+                let f = 0.5 / biggest;
+                steps
+                    .iter_mut()
+                    .for_each(|d| d.iter_mut().for_each(|x| *x *= f));
+            }
             let before: Vec<Rigid3> = sys.free.iter().map(|o| placements[o]).collect();
             for (k, &occ) in sys.free.iter().enumerate() {
-                let d: Vec<f64> = (0..6).map(|c| y[6 * k + c] / sys.stiffness[k]).collect();
-                placements.insert(occ, perturb(&before[k], &d, scale));
+                placements.insert(occ, perturb(&before[k], &steps[k], scale));
             }
             let mut r2 = vec![0.0; m];
             sys.eval(placements, start, tracker, origin, None, &mut r2);
@@ -896,7 +968,7 @@ fn least_squares(
             if c2 < cost {
                 r = r2;
                 cost = c2;
-                lambda = (lambda / 10.0).max(1e-12);
+                lambda = (lambda / 10.0).max(1e-15);
                 accepted = true;
                 break;
             }
@@ -1194,6 +1266,47 @@ mod tests {
         // And the rigid joint (made flipped, so axes align) seats 2 on 1.
         let z = two.rotation * Vector3::z();
         assert!((z - Vector3::z()).norm() < 1e-6, "{z:?}");
+    }
+
+    #[test]
+    fn dragging_a_crank_turns_it_about_its_pivot() {
+        // A 10 mm arm on a revolute joint at the origin, dragged by its tip toward +Y.
+        let asm = Assembly {
+            placements: BTreeMap::from([
+                (occ(1), Rigid3::identity()),
+                (occ(2), Rigid3::identity()),
+            ]),
+            grounded: BTreeSet::from([occ(1)]),
+            joints: vec![revolute(
+                10,
+                2,
+                Rigid3::identity(),
+                vec![1],
+                Rigid3::identity(),
+            )],
+            scale: 20.0,
+            ..Assembly::default()
+        };
+        let s = solve(
+            &asm,
+            &Request {
+                pulls: vec![Pull {
+                    path: vec![occ(2)],
+                    point: c360_core_math::Point3::new(10.0, 0.0, 0.0),
+                    target: c360_core_math::Point3::new(0.0, 30.0, 0.0),
+                }],
+                ..Request::default()
+            },
+        );
+        assert!(s.failed.is_empty(), "{:?}", s.failed);
+        // The joint holds exactly and the arm points at the target.
+        let p = s.placements[&occ(2)];
+        assert!(p.translation.vector.norm() < 1e-7);
+        assert!(
+            (s.values[&FeatureId(10)][0] - FRAC_PI_2).abs() < 1e-3,
+            "{:?}",
+            s.values
+        );
     }
 
     #[test]

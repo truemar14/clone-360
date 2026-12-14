@@ -276,3 +276,10 @@ pub struct MotionLinkFeature {
     #[serde(default)]
     pub reverse: bool,
 }
+
+/// Components that may not pass through each other while dragged or animated.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ContactSetFeature {
+    /// The occurrence paths (two or more).
+    pub occurrences: Vec<Vec<OccurrenceId>>,
+}

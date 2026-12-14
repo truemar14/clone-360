@@ -10,11 +10,12 @@
 //! fits the view. Left click selects (Ctrl or Shift toggles), and the ViewCube in the
 //! corner turns to the clicked face, edge or corner or orbits when dragged.
 
+use std::collections::BTreeSet;
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use c360_render::glam::{DVec2, DVec3};
 use c360_render::{
-    Camera, FrameInput, Modifiers, NavAction, NavigationController, OrbitMode, PickHit,
+    Camera, FrameInput, InstanceId, Modifiers, NavAction, NavigationController, OrbitMode, PickHit,
     PickOptions, PointerButton, Projection, Scene, SceneItem, StandardView, ViewOptions,
     ViewportRenderer, VisualStyle, pick, view_cube_hit,
 };
@@ -42,6 +43,20 @@ pub struct ViewportResponse {
     pub cursor: Option<DVec2>,
     /// Viewport size in physical pixels.
     pub size: DVec2,
+    /// A left drag that moves a component (see [`ViewportPanel::draggable`]).
+    pub drag: Option<BodyDrag>,
+}
+
+/// A left drag on a draggable component. Rays are `(origin, unit direction)` in model
+/// space, through the pointer.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum BodyDrag {
+    /// The drag started on `hit`; `forward` is the camera's view direction.
+    Start { hit: PickHit, forward: DVec3 },
+    /// The pointer moved.
+    Move { ray: (DVec3, DVec3) },
+    /// The button was released.
+    End,
 }
 
 /// A rectangle dragged in the viewport to select what lies inside it.
@@ -90,6 +105,11 @@ pub struct ViewportPanel {
     window_start: Option<egui::Pos2>,
     /// The last pointer position of the window drag.
     window_end: Option<egui::Pos2>,
+    /// Scene instances that a left drag moves instead of starting a selection window
+    /// (bodies of components that are not grounded). The app keeps it up to date.
+    pub draggable: BTreeSet<InstanceId>,
+    /// A component drag is in progress.
+    body_drag: bool,
 }
 
 /// Inputs of the last hover pick.
@@ -134,6 +154,8 @@ impl ViewportPanel {
             window_select: true,
             window_start: None,
             window_end: None,
+            draggable: BTreeSet::new(),
+            body_drag: false,
         }
     }
 
@@ -327,6 +349,7 @@ impl ViewportPanel {
                 .flatten()
         });
         let mut click = None;
+        let mut drag = None;
 
         // Navigation drags.
         let button = [
@@ -347,9 +370,32 @@ impl ViewportPanel {
                 && self.window_select
             {
                 // From where the button went down, not where the drag was recognised.
-                self.window_start = ui
+                let origin = ui
                     .input(|i| i.pointer.press_origin())
                     .or(response.interact_pointer_pos());
+                // On a component that can move, the drag moves it.
+                let hit = (!self.draggable.is_empty())
+                    .then(|| origin.map(to_px))
+                    .flatten()
+                    .and_then(|c| {
+                        pick(
+                            &self.scene(),
+                            &self.camera,
+                            c,
+                            viewport,
+                            &PickOptions::default(),
+                        )
+                    })
+                    .filter(|h| item_instance(h.item).is_some_and(|i| self.draggable.contains(&i)));
+                if let Some(hit) = hit {
+                    self.body_drag = true;
+                    drag = Some(BodyDrag::Start {
+                        hit,
+                        forward: self.camera.forward(),
+                    });
+                } else {
+                    self.window_start = origin;
+                }
             } else {
                 // The navigation bar's mode turns a left drag into navigation.
                 let action = match (button, self.primary_drag) {
@@ -381,6 +427,21 @@ impl ViewportPanel {
             {
                 self.navigation.drag_end();
                 self.cube_drag = false;
+            }
+        }
+
+        if self.body_drag && drag.is_none() {
+            if response.dragged_by(egui::PointerButton::Primary) {
+                if let Some(c) = cursor
+                    && delta != DVec2::ZERO
+                {
+                    drag = Some(BodyDrag::Move {
+                        ray: self.camera.ray(c, viewport),
+                    });
+                }
+            } else {
+                self.body_drag = false;
+                drag = Some(BodyDrag::End);
             }
         }
 
@@ -535,7 +596,19 @@ impl ViewportPanel {
             window,
             cursor,
             size: viewport,
+            drag,
         }
+    }
+}
+
+/// The scene instance an item belongs to (curves belong to none).
+fn item_instance(item: SceneItem) -> Option<InstanceId> {
+    match item {
+        SceneItem::Body(i)
+        | SceneItem::Face { instance: i, .. }
+        | SceneItem::Edge { instance: i, .. }
+        | SceneItem::Vertex { instance: i, .. } => Some(i),
+        SceneItem::Curve { .. } => None,
     }
 }
 
