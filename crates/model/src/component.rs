@@ -85,9 +85,22 @@ pub struct Component {
     /// Physical material name (see [`crate::material`]); bodies without their own use it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub material: Option<String>,
+    /// Set when the component is another design inserted by reference.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<DesignLink>,
     /// Child occurrences in browser order.
     #[serde(default)]
     pub occurrences: Vec<Occurrence>,
+}
+
+/// Where a linked component's contents come from: another design file, and the version
+/// of it that was inserted (its design hash), so a newer version can be offered.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DesignLink {
+    /// The source design file.
+    pub path: String,
+    /// Design hash of the source when it was last inserted or updated.
+    pub version: String,
 }
 
 /// Errors from editing the component tree.
@@ -130,6 +143,7 @@ impl ComponentTree {
             name: name.into(),
             part_number: String::new(),
             material: None,
+            link: None,
             occurrences: Vec::new(),
         };
         Self {
@@ -314,6 +328,7 @@ mod tests {
             name: name.into(),
             part_number: String::new(),
             material: None,
+            link: None,
             occurrences: Vec::new(),
         }
     }

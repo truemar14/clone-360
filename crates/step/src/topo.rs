@@ -67,6 +67,82 @@ pub fn exchange_from_bodies(
     bodies: &[BodyRef<'_>],
 ) -> Result<BrepExchange, StepError> {
     let mut out = BrepExchange::default();
+    let solids = add_bodies(&mut out, bodies)?;
+    if solids.is_empty() {
+        return Err(StepError::Invalid("nothing to write: no bodies".into()));
+    }
+    out.add_product(Product {
+        id: product_name.to_string(),
+        name: product_name.to_string(),
+        description: String::new(),
+        solids,
+    });
+    Ok(out)
+}
+
+/// A part or sub-assembly to export: its own bodies, in its own coordinates.
+#[derive(Debug, Clone)]
+pub struct ProductRef<'a> {
+    /// Part number (written as the product id; the name is used when empty).
+    pub id: &'a str,
+    /// Display name.
+    pub name: &'a str,
+    /// Bodies of the product itself.
+    pub bodies: Vec<BodyRef<'a>>,
+}
+
+/// A placed copy of `child` inside `parent` (indices into the products).
+#[derive(Debug, Clone, PartialEq)]
+pub struct OccurrenceRef {
+    /// The containing product.
+    pub parent: usize,
+    /// The product placed.
+    pub child: usize,
+    /// Child coordinates to parent coordinates.
+    pub placement: c360_core_math::Rigid3,
+    /// Instance name.
+    pub name: String,
+}
+
+/// An assembly: products with their own bodies, placed in each other by `occurrences`.
+pub fn exchange_from_assembly(
+    products: &[ProductRef<'_>],
+    occurrences: &[OccurrenceRef],
+) -> Result<BrepExchange, StepError> {
+    let mut out = BrepExchange::default();
+    let mut any = false;
+    for p in products {
+        let solids = add_bodies(&mut out, &p.bodies)?;
+        any |= !solids.is_empty();
+        out.add_product(Product {
+            id: p.id.to_string(),
+            name: p.name.to_string(),
+            description: String::new(),
+            solids,
+        });
+    }
+    if !any {
+        return Err(StepError::Invalid("nothing to write: no bodies".into()));
+    }
+    for o in occurrences {
+        if o.parent >= products.len() || o.child >= products.len() || o.parent == o.child {
+            return Err(StepError::Invalid(format!(
+                "occurrence {} places product {} in {}",
+                o.name, o.child, o.parent
+            )));
+        }
+        out.occurrences.push(Occurrence {
+            parent: ProductId(o.parent as u32),
+            child: ProductId(o.child as u32),
+            placement: o.placement,
+            name: o.name.clone(),
+        });
+    }
+    Ok(out)
+}
+
+/// Convert bodies into `out` (one solid per lump); returns the new solids.
+fn add_bodies(out: &mut BrepExchange, bodies: &[BodyRef<'_>]) -> Result<Vec<SolidId>, StepError> {
     let mut solids = Vec::new();
     for body in bodies {
         let lumps = body.solid.lump_count();
@@ -76,7 +152,7 @@ pub fn exchange_from_bodies(
             } else {
                 body.name.to_string()
             };
-            let mut ex = Exporter::new(body.solid, &mut out);
+            let mut ex = Exporter::new(body.solid, out);
             let mut shells = Vec::new();
             let mut all_closed = true;
             for &sh in &lump.shells {
@@ -104,16 +180,7 @@ pub fn exchange_from_bodies(
             }));
         }
     }
-    if solids.is_empty() {
-        return Err(StepError::Invalid("nothing to write: no bodies".into()));
-    }
-    out.add_product(Product {
-        id: product_name.to_string(),
-        name: product_name.to_string(),
-        description: String::new(),
-        solids,
-    });
-    Ok(out)
+    Ok(solids)
 }
 
 /// Whether every edge of the shell is used exactly twice by the shell's own faces.

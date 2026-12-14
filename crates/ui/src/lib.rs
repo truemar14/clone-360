@@ -36,6 +36,7 @@ pub mod export;
 pub mod file;
 pub mod icons;
 pub mod inspect;
+pub mod link;
 pub mod prefs;
 pub mod scene_sync;
 pub mod selection;
@@ -244,6 +245,7 @@ impl Clone360App {
                     bodies, settings, ..
                 } => self.shell.export_to(ctx, &path, &bodies, &settings),
                 export::MeshFileRequest::BomCsv { .. } => self.shell.save_bom_csv(ctx, &path),
+                export::MeshFileRequest::InsertDesign => self.shell.insert_design(ctx, &path),
             }
         }
         if let Some(answer) = self.file.show(ctx) {
@@ -365,6 +367,7 @@ fn record_graphics(cc: &eframe::CreationContext<'_>, render_state: &egui_wgpu::R
 impl eframe::App for Clone360App {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.shell.sync();
+        self.shell.poll_links(ui.ctx());
         self.shell.show_panels(ui);
         if self
             .scene

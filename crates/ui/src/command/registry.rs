@@ -1257,6 +1257,24 @@ const COMMANDS: &[Builder] = &[
     )
     .tip("Adds a mesh body from an STL, OBJ or 3MF file."),
     spec(
+        "insert_design",
+        "Insert into Current Design",
+        i::LINK,
+        SHARED,
+        "INSERT",
+        action(Action::InsertDesign),
+    )
+    .tip("Places another design file as a linked component; it can be updated when that file changes."),
+    spec(
+        "update_links",
+        "Update Linked Designs",
+        i::ARROW_CLOCKWISE,
+        SHARED,
+        "INSERT",
+        action(Action::UpdateLinks),
+    )
+    .tip("Brings linked components up to date with their source designs."),
+    spec(
         "import_step",
         "Import STEP",
         i::DOWNLOAD_SIMPLE,

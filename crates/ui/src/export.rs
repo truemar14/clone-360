@@ -175,6 +175,8 @@ pub enum MeshFileRequest {
         /// Suggested file name, with extension.
         file_name: String,
     },
+    /// Insert into Current Design: ask for a design file.
+    InsertDesign,
     /// Bill of Materials › Export CSV: ask where to write it.
     BomCsv {
         /// Suggested file name.
@@ -209,6 +211,10 @@ pub fn pick_file(frame: &eframe::Frame, request: &MeshFileRequest) -> Option<Pat
                 .set_file_name(file_name)
                 .save_file()
         }
+        MeshFileRequest::InsertDesign => dialog
+            .set_title("Insert into Current Design")
+            .add_filter("Clone 360 design", &["c360"])
+            .pick_file(),
         MeshFileRequest::BomCsv { file_name } => dialog
             .set_title("Export Bill of Materials")
             .add_filter("CSV", &["csv", "CSV"])
@@ -361,6 +367,140 @@ pub fn step_document(
     let refs: Vec<(&str, &Solid)> = solids.iter().map(|(n, s)| (n.as_str(), s)).collect();
     let doc =
         c360_io::step::document_from_bodies(document_name, &refs).map_err(|e| e.to_string())?;
+    Ok((doc, skipped))
+}
+
+/// Like [`step_document`], but keeping the component structure: one product per
+/// component holding its own picked bodies in its own coordinates, placed by its
+/// occurrences where the design shows them (joint positions included). Components with
+/// no picked bodies anywhere below them are left out.
+pub fn step_assembly_document(
+    doc: &c360_model::Document,
+    regen: &Regeneration,
+    bodies: &[BodyId],
+    up: UpAxis,
+    document_name: &str,
+    name: impl Fn(BodyId) -> String,
+) -> Result<(ExchangeDocument, Vec<String>), String> {
+    use c360_model::ComponentId;
+    use std::collections::BTreeMap;
+    let to_file = if up == UpAxis::Z {
+        z_up_to_model().inverse()
+    } else {
+        Similarity3::identity()
+    };
+    let root = doc.root_component();
+    let mut own: BTreeMap<ComponentId, Vec<(String, Solid)>> = BTreeMap::new();
+    let mut skipped = Vec::new();
+    for &id in bodies {
+        if let Some(body) = regen.body(id) {
+            // Bodies are stored where the component's first copy is; take them back to
+            // the component's own space (the root's in file axes).
+            let mut back = Similarity3::from_isometry(body.placement.inverse(), 1.0);
+            if body.component == root {
+                back = to_file * back;
+            }
+            let mut solid = body.solid.clone();
+            solid
+                .transform(&back)
+                .map_err(|e| format!("could not place {}: {e}", name(id)))?;
+            own.entry(body.component)
+                .or_default()
+                .push((name(id), solid));
+        } else if regen.mesh(id).is_some() {
+            skipped.push(name(id));
+        } else {
+            return Err(format!("{} no longer exists", name(id)));
+        }
+    }
+    if own.is_empty() {
+        return Err("STEP holds exact bodies only, and mesh bodies cannot be written to it".into());
+    }
+    let tree = doc.components();
+    // Which components hold picked bodies themselves or below them.
+    fn keep(
+        tree: &c360_model::ComponentTree,
+        c: ComponentId,
+        own: &BTreeMap<ComponentId, Vec<(String, Solid)>>,
+        memo: &mut BTreeMap<ComponentId, bool>,
+    ) -> bool {
+        if let Some(&k) = memo.get(&c) {
+            return k;
+        }
+        memo.insert(c, false);
+        // Visit every child (no short-circuit) so each gets its own answer.
+        let mut k = own.contains_key(&c);
+        if let Some(d) = tree.get(c) {
+            for o in &d.occurrences {
+                k |= keep(tree, o.component, own, memo);
+            }
+        }
+        memo.insert(c, k);
+        k
+    }
+    let mut memo = BTreeMap::new();
+    keep(tree, root, &own, &mut memo);
+    let placements = regen.assembly(doc).placements;
+    // Products in depth-first order from the root, each component once.
+    let mut order: Vec<ComponentId> = Vec::new();
+    let mut stack = vec![root];
+    while let Some(c) = stack.pop() {
+        if order.contains(&c) || !memo.get(&c).copied().unwrap_or(false) {
+            continue;
+        }
+        order.push(c);
+        if let Some(d) = tree.get(c) {
+            stack.extend(d.occurrences.iter().rev().map(|o| o.component));
+        }
+    }
+    let index: BTreeMap<ComponentId, usize> =
+        order.iter().enumerate().map(|(i, c)| (*c, i)).collect();
+    let mut occurrences = Vec::new();
+    let mut counts: BTreeMap<ComponentId, usize> = BTreeMap::new();
+    for &c in &order {
+        for o in &tree.get(c).expect("listed").occurrences {
+            let Some(&child) = index.get(&o.component) else {
+                continue;
+            };
+            let mut placement = placements
+                .get(&o.id)
+                .copied()
+                .unwrap_or_else(|| o.placement.to_isometry());
+            if c == root {
+                placement = to_file.isometry * placement;
+            }
+            let n = counts.entry(o.component).or_insert(0);
+            *n += 1;
+            let child_name = tree.get(o.component).map_or("", |d| d.name.as_str());
+            occurrences.push(c360_io::step::OccurrenceRef {
+                parent: index[&c],
+                child,
+                placement,
+                name: format!("{child_name}:{n}"),
+            });
+        }
+    }
+    let empty = Vec::new();
+    let products: Vec<c360_io::step::AssemblyProduct<'_>> = order
+        .iter()
+        .map(|c| {
+            let d = tree.get(*c).expect("listed");
+            let product_name = if *c == root {
+                document_name
+            } else {
+                d.name.as_str()
+            };
+            let bodies = own
+                .get(c)
+                .unwrap_or(&empty)
+                .iter()
+                .map(|(n, s)| (n.as_str(), s))
+                .collect();
+            (d.part_number.as_str(), product_name, bodies)
+        })
+        .collect();
+    let doc = c360_io::step::document_from_assembly(document_name, &products, &occurrences)
+        .map_err(|e| e.to_string())?;
     Ok((doc, skipped))
 }
 

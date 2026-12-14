@@ -22,6 +22,7 @@ mod browser;
 mod command_dialog;
 mod dialogs;
 mod exchange;
+mod links;
 pub mod motion;
 mod navbar;
 mod palette;
@@ -172,6 +173,7 @@ pub struct Shell {
     /// A component drag or joint animation in progress.
     motion: Option<motion::Motion>,
     bom: bom::BomState,
+    links: links::LinkState,
 }
 
 impl Default for Shell {
@@ -227,6 +229,7 @@ impl Shell {
             section: None,
             motion: None,
             bom: bom::BomState::default(),
+            links: links::LinkState::default(),
         }
     }
 
@@ -237,6 +240,7 @@ impl Shell {
         self.reset_exchange();
         self.section = None;
         self.motion = None;
+        self.links = links::LinkState::default();
         self.selection.clear();
         self.sketch = None;
         self.plane_pick = None;
@@ -283,6 +287,7 @@ impl Shell {
             &self.document_name,
             &self.node_states,
         );
+        self.mark_links();
         // Leave sketch mode if the sketch went away (undo, delete, another file).
         if let Some(s) = &self.sketch
             && !matches!(
@@ -918,6 +923,8 @@ impl Shell {
             Action::Preferences => self.dialogs.preferences = true,
             Action::Shortcuts => self.dialogs.shortcuts = true,
             Action::BillOfMaterials => self.open_bom(),
+            Action::InsertDesign => self.request_insert_design(),
+            Action::UpdateLinks => self.update_links(ctx, None),
             Action::About => self.about.open = true,
             Action::NotAvailable => {
                 self.notify(ctx, "Not available yet");

@@ -4,7 +4,7 @@
 //! [`Exporter`] traits and converts between kernel bodies and [`ExchangeDocument`]s.
 
 use c360_step::topo::{self, BodyRef, ImportResult};
-pub use c360_step::topo::{AssemblyImport, ImportedOccurrence, ImportedPart};
+pub use c360_step::topo::{AssemblyImport, ImportedOccurrence, ImportedPart, OccurrenceRef};
 use c360_step::{Schema, StepError, StepUnit, WriteOptions};
 use c360_topology::Solid;
 
@@ -110,6 +110,40 @@ pub fn document_from_bodies(
         })
         .collect();
     let brep = topo::exchange_from_bodies(name, &refs).map_err(io_error)?;
+    Ok(ExchangeDocument {
+        name: name.to_string(),
+        brep,
+        ..Default::default()
+    })
+}
+
+/// A product to export with [`document_from_assembly`]: part number, name, and its own
+/// named bodies in its own coordinates.
+pub type AssemblyProduct<'a> = (&'a str, &'a str, Vec<(&'a str, &'a Solid)>);
+
+/// An exchange document holding an assembly: `products` placed in each other by
+/// `occurrences` (indices into `products`). Products nothing places are the roots.
+pub fn document_from_assembly(
+    name: &str,
+    products: &[AssemblyProduct<'_>],
+    occurrences: &[OccurrenceRef],
+) -> Result<ExchangeDocument, IoError> {
+    let refs: Vec<topo::ProductRef<'_>> = products
+        .iter()
+        .map(|(id, product, bodies)| topo::ProductRef {
+            id,
+            name: product,
+            bodies: bodies
+                .iter()
+                .map(|(n, s)| BodyRef {
+                    name: n,
+                    solid: s,
+                    color: None,
+                })
+                .collect(),
+        })
+        .collect();
+    let brep = topo::exchange_from_assembly(&refs, occurrences).map_err(io_error)?;
     Ok(ExchangeDocument {
         name: name.to_string(),
         brep,

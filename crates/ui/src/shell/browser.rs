@@ -45,6 +45,8 @@ enum RowAction {
     Edit(NodeId),
     /// Lock or unlock a joint.
     Lock(NodeId, bool),
+    /// Update a linked component to its source design.
+    UpdateLink(NodeId),
 }
 
 pub(super) fn show(shell: &mut Shell, ui: &mut egui::Ui) {
@@ -277,6 +279,21 @@ fn row(
             if design.active_sketch == Some(node.id) {
                 row_ui.label(RichText::new("(editing)").small().color(palette.accent));
             }
+            match design.linked.get(&node.id) {
+                Some(true) => {
+                    row_ui
+                        .label(
+                            RichText::new("(out of date)")
+                                .small()
+                                .color(palette.warning),
+                        )
+                        .on_hover_text("The source design changed: right-click › Update");
+                }
+                Some(false) => {
+                    row_ui.label(RichText::new("(linked)").small().color(palette.text_weak));
+                }
+                None => {}
+            }
         }
     }
 
@@ -293,6 +310,14 @@ fn row(
         if node.kind == crate::design::NodeKind::Component {
             if design.active_component != node.id && ui.button("Activate Component").clicked() {
                 actions.push(RowAction::Activate(node.id));
+                ui.close();
+            }
+            if let Some(&outdated) = design.linked.get(&node.id)
+                && ui
+                    .add_enabled(outdated, egui::Button::new("Update"))
+                    .clicked()
+            {
+                actions.push(RowAction::UpdateLink(node.id));
                 ui.close();
             }
             if node.id != crate::design::node::ROOT {
@@ -479,6 +504,14 @@ fn apply(shell: &mut Shell, ctx: &egui::Context, actions: Vec<RowAction>) {
                         crate::command::joints::set_locked(d, feature, locked)
                             .map_err(c360_model::ModelError::Invalid)
                     });
+                }
+            }
+            RowAction::UpdateLink(id) => {
+                if let Some(c) = crate::design::node_occurrence(id)
+                    .and_then(|o| shell.document.occurrence(o))
+                    .map(|o| o.component)
+                {
+                    shell.update_links(ctx, Some(c));
                 }
             }
             RowAction::Ground(id, grounded) => {

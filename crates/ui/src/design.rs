@@ -330,6 +330,9 @@ pub struct DesignView {
     /// Rows of joints (not rigid groups, links or joint origins), and whether each is
     /// locked.
     pub locked_joints: BTreeMap<NodeId, bool>,
+    /// Occurrence rows of linked components, and whether the source has changed (set by
+    /// the shell, which watches the files).
+    pub linked: BTreeMap<NodeId, bool>,
 }
 
 /// Browser node ids.
@@ -792,6 +795,7 @@ impl DesignView {
             active_component: active_component_row(doc),
             grounded,
             locked_joints,
+            linked: BTreeMap::new(),
         }
     }
 

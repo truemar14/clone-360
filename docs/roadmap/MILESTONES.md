@@ -257,16 +257,21 @@ bill of materials, linked external components.
 - [x] Rigid Group locks several components together.
 - [x] Enable contact between two components and they stop instead of
       passing through each other while dragged.
-- [ ] Insert another native design as a linked component. Edit the source
+- [x] Insert another native design as a linked component. Edit the source
       design, and the assembly offers to update to the new version.
-- [ ] `tests/models/four_bar` (a four-bar linkage) and
+- [x] `tests/models/four_bar` (a four-bar linkage) and
       `tests/models/gearbox` move correctly when driven.
 - [x] Bill of materials lists components, quantities, materials and mass,
       and exports to CSV.
-- [ ] Export the assembly to STEP with its hierarchy; it imports into
+- [x] Export the assembly to STEP with its hierarchy; it imports into
       FreeCAD with the same structure and positions.
 - [ ] An assembly of 300 components with 1 million triangles stays at
       30 fps or better while orbiting on a mid-range laptop.
+      Status: `cargo run --release -p c360-render --example bench` measures it
+      ("300 components": 300 meshes, about 940k triangles, 604 draw calls). On
+      the CPU rasterizer of a cloud machine (llvmpipe, 1920×1080, 4x MSAA) it
+      takes 274 ms a frame, the same as one 1M-triangle mesh (272 ms), so draw
+      calls are not the bottleneck; it still needs a run on laptop GPU hardware.
 
 ---
 

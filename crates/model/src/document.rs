@@ -653,6 +653,7 @@ impl Document {
                     name: name.to_string(),
                     part_number: String::new(),
                     material: None,
+                    link: None,
                     occurrences: Vec::new(),
                 })),
             )?;
@@ -837,6 +838,22 @@ impl Document {
             .clone();
         def.material = material.map(str::to_string);
         self.apply("Physical material", Change::ReplaceComponent(Box::new(def)))
+    }
+
+    /// Mark a component as linked to another design (or unlink it).
+    pub fn set_component_link(
+        &mut self,
+        id: ComponentId,
+        link: Option<crate::component::DesignLink>,
+    ) -> Result<(), ModelError> {
+        let mut def = self
+            .data
+            .components
+            .get(id)
+            .ok_or(ComponentError::NotFound(id))?
+            .clone();
+        def.link = link;
+        self.apply("Link design", Change::ReplaceComponent(Box::new(def)))
     }
 
     /// Set a component's part number (shown in the bill of materials).

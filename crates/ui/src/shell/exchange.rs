@@ -130,9 +130,26 @@ impl Shell {
                 || self.document_name.clone(),
                 |s| s.to_string_lossy().into_owned(),
             );
-            let result = export::step_document(&self.regen, bodies, settings.up, &stem, |b| {
-                self.body_name(b)
-            })
+            // A design with components keeps its structure.
+            let assembly = self
+                .document
+                .components()
+                .get(self.document.root_component())
+                .is_some_and(|r| !r.occurrences.is_empty());
+            let result = if assembly {
+                export::step_assembly_document(
+                    &self.document,
+                    &self.regen,
+                    bodies,
+                    settings.up,
+                    &stem,
+                    |b| self.body_name(b),
+                )
+            } else {
+                export::step_document(&self.regen, bodies, settings.up, &stem, |b| {
+                    self.body_name(b)
+                })
+            }
             .and_then(|(doc, skipped)| {
                 export::write(&path, &doc, settings)
                     .map(|()| (bodies.len().saturating_sub(skipped.len()), skipped))
@@ -849,6 +866,79 @@ mod tests {
         let mut empty = Shell::default();
         empty.run_id(&ctx, "export");
         assert_eq!(empty.exchange.export, None, "nothing to export");
+    }
+
+    /// The centre of every placed copy of every body, sorted (for comparing layouts).
+    fn placed_centres(shell: &Shell) -> Vec<[i64; 3]> {
+        let mut out = Vec::new();
+        for body in &shell.regen.bodies {
+            let b = body.solid.bounding_box();
+            let c = c360_core_math::Point3::from((b.min.coords + b.max.coords) * 0.5);
+            for (i, _) in shell.regen.instances_of(body.component) {
+                let p = shell.regen.instance_offset(body.component, i) * c;
+                out.push([p.x, p.y, p.z].map(|v| (v * 1000.0).round() as i64));
+            }
+        }
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn step_export_keeps_components_and_their_placements() {
+        let ctx = egui::Context::default();
+        let mut shell = Shell::new(crate::shell::tests::two_component_document(), "Rig");
+        let root = shell.document.root_component();
+        let post = shell.document.components().get(root).unwrap().occurrences[1].component;
+        shell
+            .document
+            .add_occurrence(
+                root,
+                post,
+                c360_model::Placement::from_isometry(&c360_core_math::Rigid3::from_parts(
+                    c360_core_math::nalgebra::Translation3::new(-50.0, 0.0, 20.0),
+                    c360_core_math::nalgebra::UnitQuaternion::from_axis_angle(
+                        &c360_core_math::Vector3::y_axis(),
+                        0.5,
+                    ),
+                )),
+            )
+            .unwrap();
+        shell.document.set_part_number(post, "PST-1").unwrap();
+        shell.sync();
+        let before = placed_centres(&shell);
+        assert_eq!(before.len(), 3);
+        let path = temp("rig.step");
+        shell.export_to(
+            &ctx,
+            &path,
+            &shell.export_bodies(),
+            &ExportSettings {
+                format: ExportFormat::StepAp242,
+                ..ExportSettings::default()
+            },
+        );
+        let written = export::with_extension(&path, ExportFormat::StepAp242);
+        let text = std::fs::read_to_string(&written).expect("written");
+        assert_eq!(text.matches("NEXT_ASSEMBLY_USAGE_OCCURRENCE").count(), 3);
+        assert!(text.contains("'PST-1'"));
+
+        let mut back = Shell::new(c360_model::Document::new(), "Empty");
+        back.begin_import_step(&ctx, &written);
+        std::fs::remove_file(&written).ok();
+        assert!(back.exchange.step.as_ref().unwrap().0.assembly.is_some());
+        back.finish_import_step(&ctx);
+        let names: Vec<&str> = back
+            .document
+            .components()
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect();
+        for n in ["Base", "Post"] {
+            assert!(names.contains(&n), "{names:?}");
+        }
+        // Two bodies, the post's stored once and placed twice, where they were.
+        assert_eq!(back.regen.bodies.len(), 2);
+        assert_eq!(placed_centres(&back), before);
     }
 
     #[test]
