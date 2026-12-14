@@ -472,8 +472,14 @@ impl Autosave {
         };
         if !design.unsaved {
             self.pending_since = None;
-            if self.written.take().is_some() && self.writer.is_none() {
-                store.clear();
+            if self.written.is_some() || self.writer.is_some() {
+                // Saved since the last autosave: wait for a write still in flight so it
+                // cannot recreate the file after it is removed.
+                self.finish_write();
+                self.written = None;
+                if let Some(store) = &self.store {
+                    store.clear();
+                }
             }
             return None;
         }
