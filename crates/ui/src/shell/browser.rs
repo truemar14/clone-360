@@ -41,6 +41,10 @@ enum RowAction {
     Duplicate(NodeId),
     /// Run a command with this row selected.
     Run(NodeId, &'static str),
+    /// Edit the feature behind a row in its dialog.
+    Edit(NodeId),
+    /// Lock or unlock a joint.
+    Lock(NodeId, bool),
 }
 
 pub(super) fn show(shell: &mut Shell, ui: &mut egui::Ui) {
@@ -315,6 +319,31 @@ fn row(
             }
             ui.separator();
         }
+        if node.kind == crate::design::NodeKind::Joint {
+            if let Some(locked) = design.locked_joints.get(&node.id) {
+                if ui.button("Edit Joint").clicked() {
+                    actions.push(RowAction::Edit(node.id));
+                    ui.close();
+                }
+                if ui.button("Drive Joint").clicked() {
+                    actions.push(RowAction::Run(node.id, "drive_joints"));
+                    ui.close();
+                }
+                if ui.button("Motion Link").clicked() {
+                    actions.push(RowAction::Run(node.id, "motion_link"));
+                    ui.close();
+                }
+                if ui.button(if *locked { "Unlock" } else { "Lock" }).clicked() {
+                    actions.push(RowAction::Lock(node.id, !locked));
+                    ui.close();
+                }
+            }
+            if ui.button("Delete").clicked() {
+                actions.push(RowAction::Run(node.id, "delete"));
+                ui.close();
+            }
+            ui.separator();
+        }
         if matches!(
             node.kind,
             crate::design::NodeKind::Body | crate::design::NodeKind::MeshBody
@@ -431,6 +460,19 @@ fn apply(shell: &mut Shell, ctx: &egui::Context, actions: Vec<RowAction>) {
             }
             RowAction::CancelRename => shell.browser.renaming = None,
             RowAction::Activate(id) => shell.activate_component_row(ctx, id),
+            RowAction::Edit(id) => {
+                if let Some(feature) = crate::design::node_feature(id) {
+                    shell.edit_feature(ctx, feature);
+                }
+            }
+            RowAction::Lock(id, locked) => {
+                if let Some(feature) = crate::design::node_feature(id) {
+                    shell.edit_document(ctx, |d| {
+                        crate::command::joints::set_locked(d, feature, locked)
+                            .map_err(c360_model::ModelError::Invalid)
+                    });
+                }
+            }
             RowAction::Ground(id, grounded) => {
                 if let Some(occ) = crate::design::node_occurrence(id) {
                     shell.edit_document(ctx, |d| d.set_occurrence_grounded(occ, grounded));

@@ -350,7 +350,8 @@ impl MoveCommand {
             };
             let dir =
                 c360_core_math::UnitVector3::try_new(dir, 1e-12).ok_or("the axis has no length")?;
-            let turn = UnitQuaternion::from_axis_angle(&dir, value(mv::ANGLE)?);
+            // Angle fields evaluate in degrees.
+            let turn = UnitQuaternion::from_axis_angle(&dir, value(mv::ANGLE)?.to_radians());
             let o = origin.coords;
             Ok(Rigid3::translation(o.x, o.y, o.z)
                 * Rigid3::from_parts(Default::default(), turn)

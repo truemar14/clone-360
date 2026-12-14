@@ -14,6 +14,10 @@ const fn key(k: Key) -> KeyboardShortcut {
     KeyboardShortcut::new(Modifiers::NONE, k)
 }
 
+const fn shift(k: Key) -> KeyboardShortcut {
+    KeyboardShortcut::new(Modifiers::SHIFT, k)
+}
+
 const fn cmd(k: Key) -> KeyboardShortcut {
     KeyboardShortcut::new(Modifiers::COMMAND, k)
 }
@@ -53,6 +57,7 @@ impl Keymap {
             (key(Key::H), "hole"),
             (key(Key::F), "fillet"),
             (key(Key::J), "joint"),
+            (shift(Key::J), "as_built_joint"),
             (key(Key::A), "appearance"),
             (key(Key::I), "measure"),
             (key(Key::Delete), "delete"),

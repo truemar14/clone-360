@@ -1031,12 +1031,12 @@ impl Shell {
             self.notify(ctx, "Select something to delete");
             return;
         }
-        // Sketches and construction features delete their timeline feature.
+        // Sketches, construction features and joints delete their timeline feature.
         let features: Vec<_> = targets
             .iter()
             .filter(|e| {
                 use crate::selection::EntityKind as K;
-                matches!(e.kind, K::Sketch | K::Construction)
+                matches!(e.kind, K::Sketch | K::Construction | K::Joint)
             })
             .filter_map(|e| crate::design::node_feature(e.id))
             .filter(|f| self.document.feature(*f).is_some())
@@ -1203,6 +1203,60 @@ pub(crate) mod tests {
             component: doc.root_component(),
             kind: c360_model::FeatureKind::Sketch(data),
         })
+        .unwrap();
+        doc
+    }
+
+    /// Two components: a grounded 40 × 40 × 10 base at the origin and a 10 × 10 × 20
+    /// post off to the side at (100, 3, 7), each a block standing on its ground plane.
+    pub(crate) fn two_component_document() -> Document {
+        use c360_model::feature::{BodyOperation, ExtrudeExtent, ExtrudeFeature, ExtrudeStart};
+        use c360_model::naming::OriginPlane;
+        use c360_model::sketch::SketchData;
+        let mut doc = Document::new();
+        let root = doc.root_component();
+        let block = |doc: &mut Document, name: &str, w: f64, h: &str| {
+            let (component, occ) = doc.add_component(root, name).unwrap();
+            let mut data = SketchData::new(c360_model::PlaneRef::Origin {
+                component,
+                plane: OriginPlane::XZ,
+            });
+            data.add_rectangle([0.0, 0.0], [w, w]);
+            let sketch = doc
+                .add_feature(c360_model::Feature {
+                    name: String::new(),
+                    component,
+                    kind: c360_model::FeatureKind::Sketch(data),
+                })
+                .unwrap();
+            let regen = c360_model::regenerate(doc, &RustKernel);
+            let profile = regen.sketches[&sketch].regions[0].reference.clone();
+            let distance = doc.length(h).unwrap();
+            doc.add_feature(c360_model::Feature {
+                name: String::new(),
+                component,
+                kind: c360_model::FeatureKind::Extrude(ExtrudeFeature {
+                    profiles: vec![profile],
+                    start: ExtrudeStart::Profile,
+                    extent: ExtrudeExtent::Distance { distance },
+                    flip: false,
+                    taper: None,
+                    operation: BodyOperation::NewBody,
+                    targets: Vec::new(),
+                }),
+            })
+            .unwrap();
+            occ
+        };
+        let base = block(&mut doc, "Base", 40.0, "10 mm");
+        let post = block(&mut doc, "Post", 10.0, "20 mm");
+        doc.set_occurrence_grounded(base, true).unwrap();
+        doc.set_occurrence_placement(
+            post,
+            c360_model::Placement::from_isometry(&c360_core_math::Rigid3::translation(
+                100.0, 3.0, 7.0,
+            )),
+        )
         .unwrap();
         doc
     }

@@ -18,6 +18,7 @@ pub mod dialog;
 pub mod feature;
 pub mod fuzzy;
 pub mod inspect;
+pub mod joints;
 pub mod keymap;
 pub mod modify;
 pub mod registry;
@@ -421,6 +422,11 @@ pub fn instantiate(spec: &'static CommandSpec) -> Result<Box<dyn Command>, Actio
             }
             ("section_analysis", None) => Ok(Box::new(inspect::SectionCommand::new(spec))),
             ("move_copy", None) => Ok(Box::new(MoveCommand::new(spec))),
+            ("joint" | "as_built_joint", None) => Ok(Box::new(joints::JointCommand::new(spec))),
+            ("drive_joints", None) => Ok(Box::new(joints::DriveCommand::new(spec))),
+            ("joint_origin" | "rigid_group" | "motion_link", None) => Ok(Box::new(
+                joints::AssemblyFeatureCommand::for_command(spec).expect("listed above"),
+            )),
             ("new_component" | "create_components_from_bodies", None) => Ok(Box::new(
                 ComponentCommand::for_command(spec).expect("listed above"),
             )),
@@ -447,6 +453,11 @@ pub fn edit_command(
 ) -> Option<Box<dyn Command>> {
     use c360_model::FeatureKind as K;
     let kind = &doc.feature(id)?.feature.kind;
+    if let K::Joint(_) = kind {
+        let spec = registry::find("joint")?;
+        return joints::JointCommand::edit(spec, id, doc, regen)
+            .map(|c| Box::new(c) as Box<dyn Command>);
+    }
     if let Some(command) = CreateType::command_for(kind) {
         let spec = registry::find(command)?;
         return CreateCommand::edit(spec, id, doc, regen).map(|c| Box::new(c) as Box<dyn Command>);

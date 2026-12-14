@@ -105,7 +105,8 @@ fn planar_normal(s: &Solid, f: FaceId) -> Option<(Frame3, Vector3)> {
 }
 
 /// The joint frame a face gives.
-pub(super) fn face_frame(s: &Solid, f: FaceId, snap: Snap) -> Result<Rigid3, String> {
+/// (In the face's solid's space.)
+pub fn face_frame(s: &Solid, f: FaceId, snap: Snap) -> Result<Rigid3, String> {
     let surface = s.face_surface(f).ok_or("the face has no surface")?;
     match &surface {
         FaceSurface::Plane(_) => {
@@ -144,7 +145,8 @@ pub(super) fn face_frame(s: &Solid, f: FaceId, snap: Snap) -> Result<Rigid3, Str
 }
 
 /// The joint frame an edge gives.
-pub(super) fn edge_frame(s: &Solid, e: EdgeId, snap: Snap) -> Result<Rigid3, String> {
+/// (In the edge's solid's space.)
+pub fn edge_frame(s: &Solid, e: EdgeId, snap: Snap) -> Result<Rigid3, String> {
     let edge = s.edge(e);
     let at = |t: f64| edge.curve.point_at(t);
     let end_point = |start: bool| {

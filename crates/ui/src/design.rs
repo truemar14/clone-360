@@ -327,6 +327,9 @@ pub struct DesignView {
     pub active_component: NodeId,
     /// Rows of grounded occurrences (drawn with a pin).
     pub grounded: Vec<NodeId>,
+    /// Rows of joints (not rigid groups, links or joint origins), and whether each is
+    /// locked.
+    pub locked_joints: BTreeMap<NodeId, bool>,
 }
 
 /// Browser node ids.
@@ -618,6 +621,8 @@ impl DesignView {
             ));
         }
         let mut timeline = Vec::new();
+        let mut joints = Vec::new();
+        let mut locked_joints = BTreeMap::new();
         for &id in doc.timeline() {
             let Some(n) = doc.feature(id) else { continue };
             let kind = feature_kind(&n.feature.kind);
@@ -633,11 +638,22 @@ impl DesignView {
                 )),
                 _ => None,
             };
-            let node = row.map(|(folder, node_kind)| {
+            let mut node = row.map(|(folder, node_kind)| {
                 let row = BrowserNode::new(feature_node(id), node_kind, &n.feature.name);
                 contents.entry(n.feature.component).or_default()[folder].push(row);
                 feature_node(id)
             });
+            if let c360_model::FeatureKind::Joint(j) = &n.feature.kind {
+                locked_joints.insert(feature_node(id), j.locked);
+            }
+            if kind == FeatureKind::Joint {
+                joints.push(BrowserNode::new(
+                    feature_node(id),
+                    NodeKind::Joint,
+                    &n.feature.name,
+                ));
+                node = Some(feature_node(id));
+            }
             let status = regen.status(id);
             let health = match status {
                 FeatureStatus::Error(_) => Health::Error,
@@ -689,8 +705,9 @@ impl DesignView {
             root_component,
             [node::BODIES, node::SKETCHES, node::CONSTRUCTION],
         ));
-        root.children
-            .push(BrowserNode::new(node::JOINTS, NodeKind::Folder, "Joints"));
+        let mut joints_folder = BrowserNode::new(node::JOINTS, NodeKind::Folder, "Joints");
+        joints_folder.children = joints;
+        root.children.push(joints_folder);
         // Component occurrences, each with its own folders. A component placed several
         // times lists its contents under its first occurrence only.
         let mut shown: std::collections::BTreeSet<ComponentId> = Default::default();
@@ -770,6 +787,7 @@ impl DesignView {
             active_sketch: None,
             active_component: active_component_row(doc),
             grounded,
+            locked_joints,
         }
     }
 
