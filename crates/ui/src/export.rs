@@ -175,6 +175,11 @@ pub enum MeshFileRequest {
         /// Suggested file name, with extension.
         file_name: String,
     },
+    /// Bill of Materials › Export CSV: ask where to write it.
+    BomCsv {
+        /// Suggested file name.
+        file_name: String,
+    },
 }
 
 /// Ask for a mesh file with the platform's dialog.
@@ -204,6 +209,11 @@ pub fn pick_file(frame: &eframe::Frame, request: &MeshFileRequest) -> Option<Pat
                 .set_file_name(file_name)
                 .save_file()
         }
+        MeshFileRequest::BomCsv { file_name } => dialog
+            .set_title("Export Bill of Materials")
+            .add_filter("CSV", &["csv", "CSV"])
+            .set_file_name(file_name)
+            .save_file(),
     }
 }
 

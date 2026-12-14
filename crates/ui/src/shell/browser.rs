@@ -308,6 +308,10 @@ fn row(
                     actions.push(RowAction::Run(node.id, "move_copy"));
                     ui.close();
                 }
+                if ui.button("Physical Material").clicked() {
+                    actions.push(RowAction::Run(node.id, "physical_material"));
+                    ui.close();
+                }
                 if ui.button("Copy and Paste").clicked() {
                     actions.push(RowAction::Duplicate(node.id));
                     ui.close();

@@ -55,6 +55,10 @@ pub(crate) enum Change {
         body: BodyId,
         component: Option<ComponentId>,
     },
+    SetBodyMaterial {
+        body: BodyId,
+        material: Option<String>,
+    },
     SetSettings(DocumentSettings),
 }
 
@@ -181,6 +185,16 @@ impl Change {
                     None => data.body_names.remove(&body),
                 };
                 Change::SetBodyName { body, name: old }
+            }
+            Change::SetBodyMaterial { body, material } => {
+                let old = match material {
+                    Some(m) => data.body_materials.insert(body, m),
+                    None => data.body_materials.remove(&body),
+                };
+                Change::SetBodyMaterial {
+                    body,
+                    material: old,
+                }
             }
             Change::SetBodyComponent { body, component } => {
                 if let Some(c) = component

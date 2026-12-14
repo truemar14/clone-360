@@ -243,6 +243,7 @@ impl Clone360App {
                 export::MeshFileRequest::Export {
                     bodies, settings, ..
                 } => self.shell.export_to(ctx, &path, &bodies, &settings),
+                export::MeshFileRequest::BomCsv { .. } => self.shell.save_bom_csv(ctx, &path),
             }
         }
         if let Some(answer) = self.file.show(ctx) {
@@ -384,7 +385,10 @@ impl eframe::App for Clone360App {
                 .active_command()
                 .is_none_or(|c| c.window_selection());
         // Components that a left drag moves, and the joint animation.
-        let key = (self.shell.scene_epoch(), self.viewport.window_select);
+        let key = (
+            self.shell.scene_epoch(),
+            self.viewport.window_select && self.shell.active_command().is_none(),
+        );
         if self.draggable_for != Some(key) {
             self.draggable_for = Some(key);
             self.viewport.draggable = if key.1 {

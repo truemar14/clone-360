@@ -34,7 +34,7 @@ pub(super) struct ExchangeState {
     insert: Option<(LoadedMesh, MeshPlacement)>,
     /// A STEP file read for Import STEP, waiting for its up axis.
     step: Option<(LoadedStep, UpAxis)>,
-    request: Option<MeshFileRequest>,
+    pub(super) request: Option<MeshFileRequest>,
 }
 
 impl Shell {
