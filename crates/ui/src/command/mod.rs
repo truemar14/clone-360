@@ -176,6 +176,10 @@ pub enum Action {
     AnimateJoint,
     /// Show the bill of materials.
     BillOfMaterials,
+    /// Insert another design file as a linked component.
+    InsertDesign,
+    /// Update linked components whose source designs changed.
+    UpdateLinks,
     /// Open the selection filter menu.
     SelectionFilters,
     /// Return to plain selection: end the running command and explain window selection.

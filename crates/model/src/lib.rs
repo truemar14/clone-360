@@ -36,7 +36,7 @@ pub mod sketch_tools;
 pub mod threads;
 pub mod units;
 
-pub use component::{Component, ComponentTree, Occurrence, Placement};
+pub use component::{Component, ComponentTree, DesignLink, Occurrence, Placement};
 pub use document::{Document, DocumentData, DocumentSettings, FeatureNode, ModelError};
 pub use feature::{Feature, FeatureKind};
 pub use history::UndoStack;

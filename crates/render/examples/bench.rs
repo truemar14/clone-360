@@ -4,8 +4,9 @@
 //! cargo run --release -p c360-render --example bench -- [triangles] [width height] [frames]
 //! ```
 //!
-//! Two scenes with the same triangle budget are measured: one big mesh, and the same
-//! budget spread over 64 instances of one mesh (instanced in a single draw). Frame times
+//! Three scenes with the same triangle budget are measured: one big mesh, the same budget
+//! spread over 64 instances of one mesh (instanced in a single draw), and an assembly of
+//! 300 different components (300 meshes, one draw each; the M4 performance check). Frame times
 //! include waiting for the GPU, so they are an upper bound on what a windowed app sees.
 
 use std::time::Instant;
@@ -161,6 +162,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &mut renderer,
         "64 instances",
         &many,
+        [width, height],
+        frames,
+    );
+
+    // 300 components, each its own mesh (no instancing), on a 20 × 15 grid.
+    let mut assembly = Scene::new();
+    for i in 0..300u32 {
+        let (x, z) = (f64::from(i % 20) * 25.0, f64::from(i / 20) * 25.0);
+        assembly.add_body(&sphere(Point3::new(x, 10.0, z), 10.0, triangles / 300))?;
+    }
+    measure(
+        &mut renderer,
+        "300 components",
+        &assembly,
         [width, height],
         frames,
     );

@@ -234,6 +234,28 @@ impl SceneSync {
                 i.transform = nalgebra_affine(&(world * stored.world.inverse()));
             }
         }
+        // Sketches of moving components: profiles move along, curves (which have no
+        // transform) hide until the motion ends and the scene is rebuilt.
+        let sketch_motion = |feature: FeatureId| {
+            let component = shell.document.feature(feature)?.feature.component;
+            let primary = regen.primary_instance(component)?;
+            let (world, stored) = (worlds.get(primary)?, regen.instances.get(primary)?);
+            Some(world * stored.world.inverse())
+        };
+        for (&instance, &feature) in &self.profiles {
+            if let Some(delta) = sketch_motion(feature)
+                && let Some(i) = scene.instance_mut(instance)
+            {
+                i.transform = nalgebra_affine(&delta);
+            }
+        }
+        for (&set, &feature) in &self.sketches {
+            let moved = sketch_motion(feature)
+                .is_some_and(|d| d.translation.vector.norm() > 1e-9 || d.rotation.angle() > 1e-9);
+            if moved {
+                scene.set_curves_visible(set, false);
+            }
+        }
         true
     }
 
