@@ -98,6 +98,18 @@ const fn text(label: &'static str, default: &'static str) -> InputSpec {
 }
 
 const PLANE: &[K] = &[K::Construction, K::Face];
+/// What a joint origin can be taken from (a joint row picks a Joint Origin feature).
+const JOINT_ORIGIN: &[K] = &[K::Face, K::Edge, K::Vertex, K::Joint];
+/// Joint motion types, in `c360_model::joint::JointType::ALL` order.
+pub(crate) const JOINT_TYPES: &[&str] = &[
+    "Rigid",
+    "Revolute",
+    "Slider",
+    "Cylindrical",
+    "Pin-slot",
+    "Planar",
+    "Ball",
+];
 const AXIS: &[K] = &[K::Edge, K::Construction, K::SketchEntity];
 const POINT: &[K] = &[K::Vertex, K::Construction, K::SketchEntity];
 const OBJECTS: &[K] = &[K::Body, K::Component, K::Face];
@@ -857,24 +869,14 @@ const COMMANDS: &[Builder] = &[
         feature(
             F::Joint,
             &[
-                one("Component 1", &[K::Face, K::Edge, K::Vertex]),
-                one("Component 2", &[K::Face, K::Edge, K::Vertex]),
-                choice(
-                    "Motion Type",
-                    &[
-                        "Rigid",
-                        "Revolute",
-                        "Slider",
-                        "Cylindrical",
-                        "Pin-slot",
-                        "Planar",
-                        "Ball",
-                    ],
-                    0,
-                ),
+                one("Component 1", JOINT_ORIGIN),
+                one("Component 2", JOINT_ORIGIN),
+                choice("Motion Type", JOINT_TYPES, 0),
                 ang("Angle", "0 deg"),
                 len("Offset Z", "0 mm"),
                 toggle("Flip", false),
+                text("Minimum", ""),
+                text("Maximum", ""),
             ],
         ),
     )
@@ -890,24 +892,12 @@ const COMMANDS: &[Builder] = &[
             F::Joint,
             &[
                 sel("Components", &[K::Component], 2, Some(2)),
-                choice(
-                    "Type",
-                    &[
-                        "Rigid",
-                        "Revolute",
-                        "Slider",
-                        "Cylindrical",
-                        "Pin-slot",
-                        "Planar",
-                        "Ball",
-                    ],
-                    0,
-                ),
-                one("Position", &[K::Vertex, K::Edge, K::Face]),
+                choice("Motion Type", JOINT_TYPES, 0),
+                one("Position", JOINT_ORIGIN),
             ],
         ),
     )
-    .promoted(),
+    .tip("Joins two components where they are now."),
     spec(
         "joint_origin",
         "Joint Origin",
@@ -915,13 +905,16 @@ const COMMANDS: &[Builder] = &[
         SOLID,
         "ASSEMBLE",
         feature(
-            F::Construction,
+            F::Joint,
             &[
                 one("Snap", &[K::Vertex, K::Edge, K::Face]),
                 ang("Angle", "0 deg"),
+                len("Offset Z", "0 mm"),
+                toggle("Flip", false),
             ],
         ),
-    ),
+    )
+    .tip("A named point and direction on a component for joints to snap to."),
     spec(
         "rigid_group",
         "Rigid Group",
@@ -935,15 +928,21 @@ const COMMANDS: &[Builder] = &[
                 toggle("Include Child Components", true),
             ],
         ),
-    ),
+    )
+    .tip("Locks components together so they move as one."),
     spec(
         "drive_joints",
         "Drive Joints",
         i::ENGINE,
         SOLID,
         "ASSEMBLE",
-        inspect(&[one("Joint", &[K::Joint]), ang("Rotation", "90 deg")]),
-    ),
+        inspect(&[
+            one("Joint", &[K::Joint]),
+            ang("Rotation", "0 deg"),
+            len("Distance", "0 mm"),
+        ]),
+    )
+    .tip("Sets a joint's angle or distance; the rest of the mechanism follows."),
     spec(
         "motion_link",
         "Motion Link",
@@ -954,11 +953,13 @@ const COMMANDS: &[Builder] = &[
             F::Joint,
             &[
                 sel("Joints", &[K::Joint], 2, Some(2)),
-                ang("Angle", "90 deg"),
+                text("First", "360 deg"),
+                text("Second", "360 deg"),
                 toggle("Reverse", false),
             ],
         ),
-    ),
+    )
+    .tip("Couples two joints: gears, rack and pinion, lead screws."),
     // ---------------------------------------------------------------- CONSTRUCT
     spec(
         "offset_plane",
