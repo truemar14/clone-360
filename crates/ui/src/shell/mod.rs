@@ -135,6 +135,8 @@ pub struct Shell {
     pub theme: ThemeChoice,
     /// Length unit for new designs.
     pub default_units: LengthUnit,
+    /// Minutes between autosaves; 0 is off.
+    pub autosave_minutes: u32,
     /// Keyboard shortcuts.
     pub keymap: Keymap,
     /// Recently run command ids, newest first (ranks the command palette).
@@ -205,6 +207,7 @@ impl Shell {
             pending_view: None,
             theme: ThemeChoice::default(),
             default_units: LengthUnit::Mm,
+            autosave_minutes: crate::recovery::DEFAULT_MINUTES,
             keymap: Keymap::default(),
             recent: Vec::new(),
             saved_prefs: None,
@@ -391,6 +394,7 @@ impl Shell {
         theme::set_choice(ctx, prefs.theme);
         ctx.set_zoom_factor(prefs.ui_scale);
         self.default_units = prefs.default_units;
+        self.autosave_minutes = prefs.autosave_minutes;
         self.panels = prefs.panels.into();
         self.recent.clone_from(&prefs.recent_commands);
     }
@@ -401,6 +405,7 @@ impl Shell {
             theme: self.theme,
             ui_scale: ctx.zoom_factor(),
             default_units: self.default_units,
+            autosave_minutes: self.autosave_minutes,
             panels: self.panels.into(),
             recent_commands: self.recent.clone(),
         }
@@ -1819,6 +1824,7 @@ pub(crate) mod tests {
                 comments: true,
                 ..Default::default()
             },
+            autosave_minutes: 7,
             recent_commands: vec!["hole".into()],
         };
         shell.apply_preferences(&ctx, &prefs);

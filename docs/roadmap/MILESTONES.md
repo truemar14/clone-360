@@ -303,9 +303,9 @@ recovery, installers and packages.
 - [ ] Scripting: a Python or Rhai script in the scripts panel can create a
       sketch, add constraints, extrude it and set parameters; the API is
       documented.
-- [ ] Autosave writes recovery data every few minutes; killing the app with
+- [x] Autosave writes recovery data every few minutes; killing the app with
       `kill -9` and restarting offers to recover the unsaved work.
-- [ ] Opening a native file written by M2, M3 or M4 builds still works
+- [x] Opening a native file written by M2, M3 or M4 builds still works
       (file format versioning and migrations).
 - [ ] Packages install and launch: Flatpak, AppImage, `.deb`, `.rpm`, a
       Windows installer and a signed macOS `.dmg`.

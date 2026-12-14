@@ -410,6 +410,33 @@ fn preferences(shell: &mut Shell, ctx: &egui::Context, viewport: egui::Rect) {
                         });
                     ui.end_row();
 
+                    ui.label("Autosave");
+                    ui.horizontal(|ui| {
+                        let mut on = shell.autosave_minutes > 0;
+                        if ui.checkbox(&mut on, "Every").changed() {
+                            shell.autosave_minutes = if on {
+                                crate::recovery::DEFAULT_MINUTES
+                            } else {
+                                0
+                            };
+                        }
+                        ui.add_enabled_ui(on, |ui| {
+                            let mut minutes = shell.autosave_minutes.max(1);
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut minutes)
+                                        .range(1..=crate::recovery::MAX_MINUTES)
+                                        .suffix(" min"),
+                                )
+                                .changed()
+                                && on
+                            {
+                                shell.autosave_minutes = minutes;
+                            }
+                        });
+                    });
+                    ui.end_row();
+
                     ui.label("Panels");
                     ui.vertical(|ui| {
                         ui.checkbox(&mut shell.panels.browser, "Browser");

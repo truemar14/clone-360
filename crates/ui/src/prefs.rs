@@ -64,6 +64,8 @@ pub struct Preferences {
     pub default_units: LengthUnit,
     /// Panel visibility.
     pub panels: PanelPrefs,
+    /// Minutes between autosaves of unsaved work; 0 turns autosave off.
+    pub autosave_minutes: u32,
     /// Recently run command ids, newest first.
     pub recent_commands: Vec<String>,
 }
@@ -75,6 +77,7 @@ impl Default for Preferences {
             ui_scale: 1.0,
             default_units: LengthUnit::Mm,
             panels: PanelPrefs::default(),
+            autosave_minutes: crate::recovery::DEFAULT_MINUTES,
             recent_commands: Vec::new(),
         }
     }
@@ -112,6 +115,7 @@ impl Preferences {
             1.0
         };
         self.recent_commands.truncate(Self::RECENT_LIMIT);
+        self.autosave_minutes = self.autosave_minutes.min(crate::recovery::MAX_MINUTES);
         self
     }
 

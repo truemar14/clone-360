@@ -21,3 +21,18 @@ c360-io --test assembly_models` after changing the models.
 
 The bracket reference sketch (`sketch_bracket`) is built in code in
 `crates/sketch/tests/editing.rs` until the native file format can store sketches.
+
+## Older native files (`legacy/`)
+
+Designs written by earlier milestone builds, kept byte for byte so that
+`crates/io/tests/legacy_files.rs` can check every later build still opens and rebuilds
+them (the M5 "file format versioning" check). Never rewrite these; a change that breaks
+one needs a migration in `c360_io::native::MIGRATIONS`.
+
+- `m2-plate-and-ring.c360`: written by a43c7db (PR #34). A 40 × 20 plate extruded by the
+  user parameter `depth` (12 mm) and a ring revolved about Z.
+- `m3-drilled-block.c360`: written by 70886fb (PR #44). A 40 × 40 × 10 block with a
+  through hole patterned 3 × 2.
+- `m3-tray.c360`: written by the fillet/shell/draft work (PR #38). Fillets and a shell;
+  its feature 10 already failed in that build.
+- `m4-four-bar.c360`: a frozen copy of `four_bar.c360` as written by c02c46e (PR #50).
