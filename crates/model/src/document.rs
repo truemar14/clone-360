@@ -122,6 +122,14 @@ pub struct DocumentData {
     /// from bodies, Create Components from Bodies), as `{body, component}` pairs.
     #[serde(default, with = "body_component_pairs")]
     pub body_components: BTreeMap<BodyId, ComponentId>,
+    /// Physical materials assigned to single bodies (overriding their component's), as
+    /// `{body, name}` pairs.
+    #[serde(
+        default,
+        with = "body_name_pairs",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub body_materials: BTreeMap<BodyId, String>,
     /// The component new features go into (Fusion's activated component); `None` or a
     /// component that no longer exists means the root.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -202,6 +210,7 @@ impl DocumentData {
             marker: 0,
             body_names: BTreeMap::new(),
             body_components: BTreeMap::new(),
+            body_materials: BTreeMap::new(),
             active_component: None,
             ids,
         }
@@ -643,6 +652,7 @@ impl Document {
                     id,
                     name: name.to_string(),
                     part_number: String::new(),
+                    material: None,
                     occurrences: Vec::new(),
                 })),
             )?;
@@ -813,6 +823,38 @@ impl Document {
         self.apply("Rename component", Change::ReplaceComponent(Box::new(def)))
     }
 
+    /// Set a component's physical material (`None` goes back to the default).
+    pub fn set_component_material(
+        &mut self,
+        id: ComponentId,
+        material: Option<&str>,
+    ) -> Result<(), ModelError> {
+        let mut def = self
+            .data
+            .components
+            .get(id)
+            .ok_or(ComponentError::NotFound(id))?
+            .clone();
+        def.material = material.map(str::to_string);
+        self.apply("Physical material", Change::ReplaceComponent(Box::new(def)))
+    }
+
+    /// Set a component's part number (shown in the bill of materials).
+    pub fn set_part_number(
+        &mut self,
+        id: ComponentId,
+        part_number: &str,
+    ) -> Result<(), ModelError> {
+        let mut def = self
+            .data
+            .components
+            .get(id)
+            .ok_or(ComponentError::NotFound(id))?
+            .clone();
+        def.part_number = part_number.to_string();
+        self.apply("Part number", Change::ReplaceComponent(Box::new(def)))
+    }
+
     /// Move an occurrence.
     pub fn set_occurrence_placement(
         &mut self,
@@ -904,6 +946,21 @@ impl Document {
             Change::SetBodyName {
                 body,
                 name: name.map(str::to_string),
+            },
+        )
+    }
+
+    /// Give one body its own physical material (`None`: use its component's).
+    pub fn set_body_material(
+        &mut self,
+        body: BodyId,
+        material: Option<&str>,
+    ) -> Result<(), ModelError> {
+        self.apply(
+            "Physical material",
+            Change::SetBodyMaterial {
+                body,
+                material: material.map(str::to_string),
             },
         )
     }

@@ -20,6 +20,7 @@ pub mod fuzzy;
 pub mod inspect;
 pub mod joints;
 pub mod keymap;
+pub mod material;
 pub mod modify;
 pub mod registry;
 
@@ -173,6 +174,8 @@ pub enum Action {
     Delete,
     /// Play the selected joint's motion until Esc.
     AnimateJoint,
+    /// Show the bill of materials.
+    BillOfMaterials,
     /// Open the selection filter menu.
     SelectionFilters,
     /// Return to plain selection: end the running command and explain window selection.
@@ -425,6 +428,7 @@ pub fn instantiate(spec: &'static CommandSpec) -> Result<Box<dyn Command>, Actio
             ("section_analysis", None) => Ok(Box::new(inspect::SectionCommand::new(spec))),
             ("move_copy", None) => Ok(Box::new(MoveCommand::new(spec))),
             ("joint" | "as_built_joint", None) => Ok(Box::new(joints::JointCommand::new(spec))),
+            ("physical_material", None) => Ok(Box::new(material::MaterialCommand::new(spec))),
             ("drive_joints", None) => Ok(Box::new(joints::DriveCommand::new(spec))),
             ("joint_origin" | "rigid_group" | "motion_link" | "contact_set", None) => Ok(Box::new(
                 joints::AssemblyFeatureCommand::for_command(spec).expect("listed above"),

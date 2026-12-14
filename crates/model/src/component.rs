@@ -82,6 +82,9 @@ pub struct Component {
     /// Optional part number for BOMs.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub part_number: String,
+    /// Physical material name (see [`crate::material`]); bodies without their own use it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub material: Option<String>,
     /// Child occurrences in browser order.
     #[serde(default)]
     pub occurrences: Vec<Occurrence>,
@@ -126,6 +129,7 @@ impl ComponentTree {
             id: root,
             name: name.into(),
             part_number: String::new(),
+            material: None,
             occurrences: Vec::new(),
         };
         Self {
@@ -309,6 +313,7 @@ mod tests {
             id: ComponentId(id),
             name: name.into(),
             part_number: String::new(),
+            material: None,
             occurrences: Vec::new(),
         }
     }

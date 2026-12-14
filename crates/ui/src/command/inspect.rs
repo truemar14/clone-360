@@ -32,17 +32,7 @@ const FILTERS: [(&str, &[K]); 2] = [
 /// Decimal places offered by the Precision drop-down.
 const PRECISIONS: [usize; 5] = [0, 1, 2, 3, 4];
 
-/// A material for mass: name and density in g/cm³.
-pub const MATERIALS: [(&str, f64); 8] = [
-    ("Steel", 7.85),
-    ("Stainless Steel", 8.00),
-    ("Aluminum 6061", 2.70),
-    ("Brass", 8.50),
-    ("Titanium", 4.43),
-    ("ABS Plastic", 1.04),
-    ("PLA Plastic", 1.24),
-    ("Water", 1.00),
-];
+use c360_model::material::LIBRARY as MATERIALS;
 
 /// The browser name of a body or construction entity.
 fn entity_name(design: &DesignView, e: EntityRef) -> String {
@@ -456,6 +446,18 @@ impl PropertiesCommand {
         }
         self.key = Some(key);
         (self.summary, self.failed) = inspect::mass_summary(cx.regen, &RustKernel, &bodies);
+        // Start from the bodies' assigned material (the first one's when they differ).
+        let assigned = bodies.first().and_then(|&b| {
+            let component = cx
+                .regen
+                .body(b)
+                .map(|x| x.component)
+                .or_else(|| cx.regen.mesh(b).map(|m| m.component))?;
+            Some(c360_model::material::of_body(&*cx.document, b, component).name)
+        });
+        if let Some(i) = assigned.and_then(|n| MATERIALS.iter().position(|m| m.name == n)) {
+            self.material = i;
+        }
         self.bodies = bodies;
     }
 
@@ -466,7 +468,7 @@ impl PropertiesCommand {
 
     /// The chosen material's density in g/cm³.
     pub fn density(&self) -> f64 {
-        MATERIALS[self.material].1
+        MATERIALS[self.material].density
     }
 }
 
@@ -494,13 +496,13 @@ impl Command for PropertiesCommand {
                 ui.label("Material");
                 egui::ComboBox::from_id_salt("properties-material")
                     .width(170.0)
-                    .selected_text(MATERIALS[self.material].0)
+                    .selected_text(MATERIALS[self.material].name)
                     .show_ui(ui, |ui| {
-                        for (i, (name, density)) in MATERIALS.iter().enumerate() {
+                        for (i, m) in MATERIALS.iter().enumerate() {
                             ui.selectable_value(
                                 &mut self.material,
                                 i,
-                                format!("{name} ({density} g/cm³)"),
+                                format!("{} ({} g/cm³)", m.name, m.density),
                             );
                         }
                     });

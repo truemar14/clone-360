@@ -17,6 +17,7 @@
 //! - The document is UI-agnostic: `ui` observes it, `io` wraps its serialized form.
 
 pub mod assembly;
+pub mod bom;
 pub mod component;
 pub mod contact;
 pub mod document;
@@ -26,6 +27,7 @@ pub mod history;
 pub mod ids;
 pub mod import;
 pub mod joint;
+pub mod material;
 pub mod naming;
 pub mod params;
 pub mod regen;

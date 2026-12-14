@@ -125,6 +125,23 @@ const FEATURE_OPERATION: InputSpec = choice(
     &["Join", "Cut", "Intersect", "New Body", "New Component"],
     3,
 );
+/// Physical materials offered by Physical Material; must match
+/// `c360_model::material::LIBRARY` (unit test).
+pub const MATERIAL_NAMES: &[&str] = &[
+    "Steel",
+    "Stainless Steel",
+    "Aluminum 6061",
+    "Brass",
+    "Copper",
+    "Titanium",
+    "ABS Plastic",
+    "PLA Plastic",
+    "Nylon 6/6",
+    "Polycarbonate",
+    "Oak",
+    "Water",
+];
+
 /// The sizes in [`c360_model::threads::SIZES`], in the same order.
 pub const THREAD_SIZES: &[&str] = &[
     "M1.6x0.35",
@@ -804,14 +821,11 @@ const COMMANDS: &[Builder] = &[
         SOLID,
         "MODIFY",
         inspect(&[
-            many("Bodies", &[K::Body, K::Component]),
-            choice(
-                "Material",
-                &["Steel", "Aluminum 6061", "ABS Plastic", "Brass", "Oak"],
-                1,
-            ),
+            many("Objects", &[K::Body, K::Component]),
+            choice("Material", MATERIAL_NAMES, 2),
         ]),
-    ),
+    )
+    .tip("Sets the engineering material of bodies or components, used for mass and the bill of materials."),
     spec(
         "appearance",
         "Appearance",
@@ -970,6 +984,15 @@ const COMMANDS: &[Builder] = &[
         action(Action::AnimateJoint),
     )
     .tip("Plays the selected joint's motion back and forth; Esc stops it."),
+    spec(
+        "bill_of_materials",
+        "Bill of Materials",
+        i::TABLE,
+        SOLID,
+        "ASSEMBLE",
+        action(Action::BillOfMaterials),
+    )
+    .tip("Lists every component with its quantity, material and mass; exports CSV."),
     spec(
         "contact_set",
         "New Contact Set",

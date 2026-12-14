@@ -261,7 +261,7 @@ bill of materials, linked external components.
       design, and the assembly offers to update to the new version.
 - [ ] `tests/models/four_bar` (a four-bar linkage) and
       `tests/models/gearbox` move correctly when driven.
-- [ ] Bill of materials lists components, quantities, materials and mass,
+- [x] Bill of materials lists components, quantities, materials and mass,
       and exports to CSV.
 - [ ] Export the assembly to STEP with its hierarchy; it imports into
       FreeCAD with the same structure and positions.

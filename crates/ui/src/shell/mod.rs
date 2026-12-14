@@ -17,6 +17,7 @@
 
 mod about;
 mod app_bar;
+mod bom;
 mod browser;
 mod command_dialog;
 mod dialogs;
@@ -170,6 +171,7 @@ pub struct Shell {
     section: Option<command::SectionDef>,
     /// A component drag or joint animation in progress.
     motion: Option<motion::Motion>,
+    bom: bom::BomState,
 }
 
 impl Default for Shell {
@@ -224,6 +226,7 @@ impl Shell {
             exchange: exchange::ExchangeState::default(),
             section: None,
             motion: None,
+            bom: bom::BomState::default(),
         }
     }
 
@@ -914,6 +917,7 @@ impl Shell {
             Action::Parameters => self.dialogs.parameters = true,
             Action::Preferences => self.dialogs.preferences = true,
             Action::Shortcuts => self.dialogs.shortcuts = true,
+            Action::BillOfMaterials => self.open_bom(),
             Action::About => self.about.open = true,
             Action::NotAvailable => {
                 self.notify(ctx, "Not available yet");
@@ -1130,6 +1134,7 @@ impl Shell {
         }
         dialogs::show(self, ctx, viewport);
         exchange::show(self, ctx, viewport);
+        bom::show(self, ctx, viewport);
         about::show(self, ctx, viewport);
         palette::show(self, ctx, viewport);
         self.typing = ctx.text_edit_focused();
