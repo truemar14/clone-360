@@ -28,6 +28,7 @@
 //! - [`scene_sync`]: keeps the viewport's render scene in step with the document.
 //! - [`file`]: New, Open, Save, Save As and the unsaved-changes prompt (`.c360` files).
 //! - [`export`]: mesh export (STL, OBJ, 3MF) and Insert Mesh.
+//! - [`recovery`]: autosave and recovering unsaved work after a crash.
 
 pub mod command;
 pub mod design;
@@ -38,6 +39,7 @@ pub mod icons;
 pub mod inspect;
 pub mod link;
 pub mod prefs;
+pub mod recovery;
 pub mod scene_sync;
 pub mod selection;
 pub mod shell;
@@ -71,6 +73,8 @@ pub struct Clone360App {
     ctx: egui::Context,
     /// The scene epoch and selection state the viewport's draggable set was built for.
     draggable_for: Option<(u64, bool)>,
+    /// Recovery data written while the design has unsaved changes.
+    autosave: recovery::Autosave,
 }
 
 impl Clone360App {
@@ -87,6 +91,8 @@ impl Clone360App {
         theme::apply(&cc.egui_ctx, shell.theme);
         let prefs = prefs::Preferences::load();
         shell.apply_preferences(&cc.egui_ctx, &prefs);
+        let autosave =
+            recovery::Autosave::new(recovery::RecoveryStore::for_user(), prefs.autosave_minutes);
         shell.mark_preferences_saved(prefs);
         Ok(Self {
             file: file::FileState::new(&shell.document),
@@ -96,6 +102,7 @@ impl Clone360App {
             scene: SceneSync::default(),
             ctx: cc.egui_ctx.clone(),
             draggable_for: None,
+            autosave,
         })
     }
 
@@ -252,13 +259,19 @@ impl Clone360App {
             let mut dialogs = file::NativeDialogs { frame };
             effects.extend(self.file.answer(answer, &self.shell.document, &mut dialogs));
         }
+        if self.file.pending_prompt().is_none() && self.file.error().is_none() {
+            effects.extend(self.recovery_dialog(ctx, unsaved));
+        }
         if !effects.is_empty() {
             ctx.request_repaint();
         }
         let refresh = !effects.is_empty();
         for effect in effects {
             match effect {
-                file::Effect::Replace(document) => self.replace_document(*document),
+                file::Effect::Replace(document) => {
+                    self.autosave.reset();
+                    self.replace_document(*document);
+                }
                 file::Effect::Close => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
                 file::Effect::Message(text) => self.shell.notify(ctx, text),
             }
@@ -273,10 +286,49 @@ impl Clone360App {
             unsaved = self.file.is_dirty(&self.shell.document);
         }
         self.shell.unsaved = unsaved;
+        self.autosave.set_minutes(self.shell.autosave_minutes);
+        let name = self.file.display_name();
+        let design = recovery::DesignState {
+            document: &self.shell.document,
+            unsaved,
+            path: self.file.path(),
+            name: &name,
+        };
+        if let Some(wait) = self.autosave.tick(design, std::time::Instant::now()) {
+            ctx.request_repaint_after(wait);
+        }
         let title = self.file.window_title(self.shell.unsaved);
         if title != self.title {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
             self.title = title;
+        }
+    }
+
+    /// Offer work left by a window that crashed, and recover or discard it.
+    fn recovery_dialog(&mut self, ctx: &egui::Context, unsaved: bool) -> Vec<file::Effect> {
+        let action = recovery::show_dialog(ctx, self.autosave.orphans(), !unsaved);
+        match action {
+            None => Vec::new(),
+            Some(recovery::DialogAction::Later) => {
+                self.autosave.defer_orphans();
+                Vec::new()
+            }
+            Some(recovery::DialogAction::Discard(i)) => {
+                self.autosave.discard(i);
+                Vec::new()
+            }
+            Some(recovery::DialogAction::Recover(i)) => {
+                let original = self.autosave.orphans()[i].note.original.clone();
+                match self.autosave.recover(i) {
+                    Some(Ok(recovered)) => self.file.recovered(recovered, original),
+                    Some(Err(e)) => {
+                        self.file
+                            .show_error(format!("Could not recover this design.\n\n{e}"));
+                        Vec::new()
+                    }
+                    None => Vec::new(),
+                }
+            }
         }
     }
 
@@ -515,5 +567,7 @@ impl eframe::App for Clone360App {
 
     fn on_exit(&mut self) {
         self.shell.save_preferences(&self.ctx);
+        // A normal exit: unsaved changes were saved or discarded at the prompt.
+        self.autosave.close();
     }
 }

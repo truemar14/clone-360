@@ -23,6 +23,7 @@ egui-wgpu.workspace = true
 log.workspace = true
 rfd.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 spade.workspace = true
 thiserror.workspace = true
 toml.workspace = true

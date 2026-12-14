@@ -204,6 +204,34 @@ impl FileState {
         self.error.as_deref()
     }
 
+    /// Show `message` in the error dialog.
+    pub fn show_error(&mut self, message: String) {
+        self.error = Some(message);
+    }
+
+    /// Adopt a design recovered after a crash. It keeps the file it came from, so Save
+    /// writes there, and counts as unsaved unless it matches that file.
+    pub fn recovered(&mut self, file: NativeFile, original: Option<PathBuf>) -> Vec<Effect> {
+        let document = file.into_document();
+        *self = Self::new(&Document::new());
+        if let Some(path) = original {
+            match native::load(&path) {
+                Ok(on_disk) => {
+                    self.manifest = on_disk.manifest.clone();
+                    self.saved = on_disk.into_document().data().clone();
+                }
+                Err(e) => log::warn!("recovered design's file {}: {e}", path.display()),
+            }
+            self.path = Some(path);
+        }
+        let name = self.display_name();
+        log::info!("recovered unsaved work for {name}");
+        vec![
+            Effect::Replace(Box::new(document)),
+            Effect::Message(format!("Recovered unsaved changes to {name}")),
+        ]
+    }
+
     /// Dismiss the error dialog.
     pub fn clear_error(&mut self) {
         self.error = None;
