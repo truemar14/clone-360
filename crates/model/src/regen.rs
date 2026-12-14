@@ -35,6 +35,7 @@ pub mod names;
 
 use names::{FaceNames, Named};
 mod features;
+pub mod joints;
 
 use crate::document::Document;
 use crate::feature::{
@@ -282,6 +283,20 @@ pub struct Regeneration {
     pub status: BTreeMap<FeatureId, FeatureStatus>,
     /// Every placed copy of every component, depth first from the root (index 0).
     pub instances: Vec<Instance>,
+    /// Every joint that computed, with its origins resolved.
+    pub joints: BTreeMap<FeatureId, joints::ResolvedJoint>,
+    /// Every joint origin feature's frame, in its component's space.
+    pub joint_origins: BTreeMap<FeatureId, Rigid3>,
+    /// Every rigid group that computed.
+    pub groups: BTreeMap<FeatureId, crate::assembly::SolverGroup>,
+    /// Every motion link that computed.
+    pub links: BTreeMap<FeatureId, crate::assembly::SolverLink>,
+    /// Occurrences the joints moved away from their stored placement (in their parent).
+    pub solved: BTreeMap<crate::ids::OccurrenceId, Rigid3>,
+    /// The value of every motion of every joint, in the order of `JointType::dofs`.
+    pub joint_values: BTreeMap<FeatureId, Vec<f64>>,
+    /// A typical size of the design (mm), for the joint solver.
+    pub assembly_scale: f64,
 }
 
 impl Body {
@@ -800,6 +815,10 @@ pub fn regenerate(doc: &Document, kernel: &dyn ModelingKernel) -> Regeneration {
                 FeatureKind::CircularPattern(p) => regen.circular_pattern(id, component, p),
                 FeatureKind::Mirror(m) => regen.mirror(id, component, m),
                 FeatureKind::Move(m) => regen.move_bodies(id, component, m),
+                FeatureKind::Joint(j) => regen.joint(id, j),
+                FeatureKind::JointOrigin(o) => regen.joint_origin(id, component, o),
+                FeatureKind::RigidGroup(g) => regen.rigid_group(id, g),
+                FeatureKind::MotionLink(l) => regen.motion_link(id, l),
                 other => Err(format!("{} is not supported yet", other.type_name())),
             };
             match result {
@@ -810,35 +829,49 @@ pub fn regenerate(doc: &Document, kernel: &dyn ModelingKernel) -> Regeneration {
         };
         regen.out.status.insert(id, status);
     }
+    regen.solve_assembly();
     regen.place_bodies();
     regen.out
 }
 
 /// Every placed copy of every component, from the document's occurrence placements.
 fn instances(doc: &Document) -> Vec<Instance> {
+    instances_with(doc, &BTreeMap::new())
+}
+
+/// [`instances`] with some occurrences placed elsewhere (in their parent).
+pub(crate) fn instances_with(
+    doc: &Document,
+    placements: &BTreeMap<crate::ids::OccurrenceId, Rigid3>,
+) -> Vec<Instance> {
     let tree = doc.components();
-    tree.flatten()
-        .into_iter()
-        .map(|(path, component, world)| {
-            let mut visible = true;
-            let mut grounded = path.is_empty();
-            for (i, occ) in path.iter().enumerate() {
-                if let Some(o) = doc.occurrence(*occ) {
-                    visible &= o.visible;
-                    if i + 1 == path.len() {
-                        grounded = o.grounded;
-                    }
+    tree.flatten_with(&|o| {
+        placements
+            .get(&o.id)
+            .copied()
+            .unwrap_or_else(|| o.placement.to_isometry())
+    })
+    .into_iter()
+    .map(|(path, component, world)| {
+        let mut visible = true;
+        let mut grounded = path.is_empty();
+        for (i, occ) in path.iter().enumerate() {
+            if let Some(o) = doc.occurrence(*occ) {
+                visible &= o.visible;
+                if i + 1 == path.len() {
+                    grounded = o.grounded;
                 }
             }
-            Instance {
-                path,
-                component,
-                world,
-                visible,
-                grounded,
-            }
-        })
-        .collect()
+        }
+        Instance {
+            path,
+            component,
+            world,
+            visible,
+            grounded,
+        }
+    })
+    .collect()
 }
 
 type Outcome = Result<Vec<String>, String>;

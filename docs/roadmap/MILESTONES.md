@@ -243,7 +243,7 @@ bill of materials, linked external components.
 
 - [x] Create components, nest them, and see the hierarchy in the browser.
       Activate a component to edit it in context.
-- [ ] Ground a component; it stays fixed while others move.
+- [x] Ground a component; it stays fixed while others move.
 - [ ] Create each joint type between two components: rigid, revolute,
       slider, cylindrical, pin-slot, planar and ball. Picking joint origins
       snaps to edge centers, face centers and vertices, with flip and offset.

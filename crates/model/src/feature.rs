@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::component::Placement;
 use crate::ids::{BodyId, ComponentId, FeatureId, ParamId, SketchEntityId};
 use crate::import::{ImportFeature, ImportPayload};
+use crate::joint::{JointFeature, JointOriginFeature, MotionLinkFeature, RigidGroupFeature};
 use crate::naming::{AxisRef, PlaneRef, PointRef, TopoRef};
 use crate::sketch::{ProfileRef, SketchData};
 use crate::units::Dimension;
@@ -653,6 +654,14 @@ pub enum FeatureKind {
     ConstructionPoint(PointDefinition),
     /// Geometry read from another file (Insert Mesh).
     Import(ImportFeature),
+    /// A joint between two components.
+    Joint(JointFeature),
+    /// A named joint origin in a component.
+    JointOrigin(JointOriginFeature),
+    /// Components that move as one.
+    RigidGroup(RigidGroupFeature),
+    /// Two joint motions coupled at a ratio.
+    MotionLink(MotionLinkFeature),
 }
 
 impl FeatureKind {
@@ -682,6 +691,11 @@ impl FeatureKind {
                 ImportPayload::Mesh(_) => "Mesh",
                 ImportPayload::Step(_) => "STEP",
             },
+            FeatureKind::Joint(j) if j.as_built => "AsBuiltJoint",
+            FeatureKind::Joint(_) => "Joint",
+            FeatureKind::JointOrigin(_) => "JointOrigin",
+            FeatureKind::RigidGroup(_) => "RigidGroup",
+            FeatureKind::MotionLink(_) => "MotionLink",
         }
     }
 }
@@ -974,6 +988,30 @@ impl Feature {
                 }
             },
             FeatureKind::Import(_) => {}
+            FeatureKind::Joint(j) => {
+                c.features.extend(j.one.geometry.features());
+                c.features.extend(j.two.geometry.features());
+                if let Some(a) = j.angle {
+                    c.angle(a);
+                }
+                if let Some(o) = j.offset {
+                    c.length(o);
+                }
+            }
+            FeatureKind::JointOrigin(o) => {
+                c.features.extend(o.geometry.features());
+                if let Some(a) = o.angle {
+                    c.angle(a);
+                }
+                if let Some(off) = o.offset {
+                    c.length(off);
+                }
+            }
+            FeatureKind::RigidGroup(_) => {}
+            FeatureKind::MotionLink(l) => {
+                c.features.insert(l.first.joint);
+                c.features.insert(l.second.joint);
+            }
         }
         c
     }

@@ -253,8 +253,23 @@ impl ComponentTree {
     /// World placement of every occurrence path, depth first from the root. Each entry is
     /// the chain of occurrences from the root and the accumulated placement.
     pub fn flatten(&self) -> Vec<(Vec<OccurrenceId>, ComponentId, Rigid3)> {
+        self.flatten_with(&|o| o.placement.to_isometry())
+    }
+
+    /// [`ComponentTree::flatten`] with each occurrence placed by `placement` instead of
+    /// its stored placement.
+    pub fn flatten_with(
+        &self,
+        placement: &dyn Fn(&Occurrence) -> Rigid3,
+    ) -> Vec<(Vec<OccurrenceId>, ComponentId, Rigid3)> {
         let mut out = Vec::new();
-        self.flatten_into(self.root, Vec::new(), Rigid3::identity(), &mut out);
+        self.flatten_into(
+            self.root,
+            Vec::new(),
+            Rigid3::identity(),
+            placement,
+            &mut out,
+        );
         out
     }
 
@@ -262,10 +277,11 @@ impl ComponentTree {
         &self,
         component: ComponentId,
         path: Vec<OccurrenceId>,
-        placement: Rigid3,
+        world: Rigid3,
+        placement: &dyn Fn(&Occurrence) -> Rigid3,
         out: &mut Vec<(Vec<OccurrenceId>, ComponentId, Rigid3)>,
     ) {
-        out.push((path.clone(), component, placement));
+        out.push((path.clone(), component, world));
         if let Some(c) = self.components.get(&component) {
             for o in &c.occurrences {
                 // Loaded data is not validated for cycles; never recurse into a component
@@ -278,7 +294,7 @@ impl ComponentTree {
                 }
                 let mut p = path.clone();
                 p.push(o.id);
-                self.flatten_into(o.component, p, placement * o.placement.to_isometry(), out);
+                self.flatten_into(o.component, p, world * placement(o), placement, out);
             }
         }
     }
